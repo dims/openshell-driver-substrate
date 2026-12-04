@@ -2,9 +2,11 @@
 # OpenShell's conformance program against the harness gateway: builds
 # openshell-conformance at the commit the gateway runs, registers the gateway
 # in a CLI config directory of its own, opens the port-forward, waits for the
-# gateway, then runs the tests the filters select. Needs gateway-up.sh. The
-# last line printed is CONFORMANCE_EXIT=<rc>: 0 every test passed, 1 a test
-# failed, 2 tests could not run.
+# gateway, then runs the tests the filters select. Needs gateway-up.sh. Most
+# tests need the Ubuntu image of harness/conformance/build.sh, built before
+# gateway-up.sh so that it is the gateway's default image. The last line
+# printed is CONFORMANCE_EXIT=<rc>: 0 every test passed, 1 a test failed,
+# 2 tests could not run.
 #
 #   harness/scripts/conformance.sh [FILTER]...     (default: smoke::)
 #
@@ -14,7 +16,7 @@
 # ate-openshell-microvm), OPENSHELL_VERSION (a commit; default the one
 # Cargo.toml pins), GATEWAY_LOCAL_PORT (default 17670),
 # OPENSHELL_TEST_BASE_IMAGE and OPENSHELL_TEST_PYTHON_IMAGE (by digest;
-# default the runtime image).
+# default the image of out/conformance.env, otherwise the runtime image).
 set -u -o pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${WORK:-$HOME/openshell-substrate}
@@ -44,6 +46,9 @@ for t in cargo git kubectl openssl ssh ssh-keygen openshell; do command -v "$t" 
 [ -f "$REPO/out/runtime.env" ] || fail "no out/runtime.env: run runtime/build.sh"
 # shellcheck source=/dev/null  # RUNTIME_IMAGE
 . "$REPO/out/runtime.env"
+# shellcheck source=/dev/null  # CONFORMANCE_IMAGE
+[ ! -f "$REPO/out/conformance.env" ] || . "$REPO/out/conformance.env"
+TEST_IMAGE=${CONFORMANCE_IMAGE:-$RUNTIME_IMAGE}
 mkdir -p "$OUT"
 
 step "openshell-conformance at $OPENSHELL_VERSION"
@@ -78,8 +83,9 @@ printf '{"name":"%s","gateway_endpoint":"https://127.0.0.1:%s","is_remote":false
 export OPENSHELL_GATEWAY=$NAME
 OPENSHELL_BIN=$(command -v openshell)
 export OPENSHELL_BIN
-export OPENSHELL_TEST_BASE_IMAGE=${OPENSHELL_TEST_BASE_IMAGE:-$RUNTIME_IMAGE}
-export OPENSHELL_TEST_PYTHON_IMAGE=${OPENSHELL_TEST_PYTHON_IMAGE:-$RUNTIME_IMAGE}
+export OPENSHELL_TEST_BASE_IMAGE=${OPENSHELL_TEST_BASE_IMAGE:-$TEST_IMAGE}
+export OPENSHELL_TEST_PYTHON_IMAGE=${OPENSHELL_TEST_PYTHON_IMAGE:-$TEST_IMAGE}
+echo "test images: base $OPENSHELL_TEST_BASE_IMAGE, python $OPENSHELL_TEST_PYTHON_IMAGE"
 
 step "port-forward"
 kubectl -n "$ATESPACE" port-forward svc/openshell-gateway "$GW_PORT:17670" > "$OUT/port-forward.log" 2>&1 &
