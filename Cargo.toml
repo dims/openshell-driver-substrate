@@ -6,7 +6,7 @@ name = "openshell-driver-substrate"
 description = "Agent Substrate compute driver for OpenShell"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/dims/openshell-driver-substrate"
 build = "build.rs"
@@ -21,10 +21,10 @@ path = "src/main.rs"
 # launch authentication (jwt). No default features: they add telemetry and an
 # HTTP client nothing here uses. The driver registers out of process
 # (ComputeDriverServer over a socket), so no gateway code or fork is needed.
-openshell-core = { git = "https://github.com/NVIDIA/OpenShell", rev = "5d25211b25a8fc887e8d5c606d57d6ab22f1d76c", default-features = false, features = ["jwt"] }
+openshell-core = { git = "https://github.com/ai-openshell/openshell", rev = "a043bc5bbc873bdb503d7481e38aedf5239546a7", default-features = false, features = ["jwt"] }
 # The boundary and descriptor types the bundles are built from.
-openshell-sandbox-backend = { git = "https://github.com/NVIDIA/OpenShell", rev = "5d25211b25a8fc887e8d5c606d57d6ab22f1d76c" }
-openshell-isolation-interface = { git = "https://github.com/NVIDIA/OpenShell", rev = "5d25211b25a8fc887e8d5c606d57d6ab22f1d76c" }
+openshell-sandbox-backend = { git = "https://github.com/ai-openshell/openshell", rev = "a043bc5bbc873bdb503d7481e38aedf5239546a7" }
+openshell-isolation-interface = { git = "https://github.com/ai-openshell/openshell", rev = "a043bc5bbc873bdb503d7481e38aedf5239546a7" }
 
 clap = { version = "4", features = ["derive", "env"] }
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "fs", "net", "time", "sync"] }

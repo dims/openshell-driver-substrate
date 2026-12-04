@@ -1,7 +1,7 @@
 # openshell-driver-substrate
 
 An [Agent Substrate](https://github.com/agent-substrate/substrate) compute
-driver for [NVIDIA OpenShell](https://github.com/NVIDIA/OpenShell), plus the
+driver for [NVIDIA OpenShell](https://github.com/ai-openshell/openshell), plus the
 harness to reproduce a working run.
 
 OpenShell's per-request sandbox becomes a Substrate actor, so it can be
@@ -147,7 +147,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Needs rustc ≥ 1.94 (OpenShell's floor). The cluster tests are
+Needs rustc ≥ 1.95 (OpenShell's floor). The cluster tests are
 `harness/scripts/gateway-test.sh` and `soak.sh` below.
 
 `proto/ateapi.proto` is a verbatim copy of Substrate's
@@ -163,7 +163,8 @@ curl -fsSL "https://raw.githubusercontent.com/agent-substrate/substrate/$(cat pr
 Bumping the OpenShell pin in `Cargo.toml` is not a one-line change:
 `src/bundle.rs` builds `BoundaryConfig` and `SandboxRuntimeDescriptor` by
 hand and reads the gateway's `SandboxLaunchAuthentication`, and those types
-move between releases. Budget that work with every bump.
+move between releases. Budget that work with every bump. The harness scripts
+default `OPENSHELL_VERSION` to the same commit, so move them together.
 
 ---
 
@@ -216,15 +217,21 @@ for it, so the launcher in `runtime/` sets it itself.
 REGISTRY=localhost:5001 examples/helpdesk/build.sh
 ```
 
-This builds the runtime image first (`runtime/build.sh`: the release's
-`sandbox` and `supervisor` images mirrored from `ghcr.io/nvidia/openshell`
+This builds the runtime image first (`runtime/build.sh`: OpenShell's
+`sandbox` and `supervisor` images mirrored from `quay.io/ai-openshell`
 into the registry, python and the launcher; its digest goes to
 `out/runtime.env`), then the helpdesk image on top of it, and writes the
 digests to `out/helpdesk.env`. Only this platform's manifest is mirrored, so
 build on the architecture the cluster runs. Substrate's API requires image
 digests, and Docker's own `RepoDigests` name the upstream index for a
 mirrored tag, so the digests come from the registry. Knobs: `REGISTRY`
-(required), `OPENSHELL_VERSION`.
+(required), `OPENSHELL_VERSION`, `OPENSHELL_REGISTRY`.
+
+`OPENSHELL_VERSION` is an image tag: a release version, or the full commit
+hash of a main build, which is the default. A main build has images for both
+architectures, but its CLI is only in the rolling `dev` release until the
+next push to main. Save that tarball and `openshell-checksums-sha256.txt`
+when you take a pin, and name the directory in `OPENSHELL_CLI_DIR`.
 
 ### 3. The gateway and the driver
 
@@ -232,7 +239,7 @@ mirrored tag, so the digests come from the registry. Knobs: `REGISTRY`
 harness/scripts/gateway-up.sh
 ```
 
-This puts the release's `openshell-gateway` image and this driver in one pod
+This puts OpenShell's `openshell-gateway` image and this driver in one pod
 in the atespace, as OpenShell's own e2e runs an external driver: the driver
 serves `ComputeDriver` on a socket in a shared `emptyDir` and its launch
 endpoint on a port, with two Services, `openshell-gateway:17670` and
@@ -241,10 +248,12 @@ makes the gateway's TLS pair and Ed25519 JWT keys, renders
 `harness/gateway/*.tmpl`, the actor fragment and the egress rules among them,
 into ConfigMaps, labels the namespace for API access, gives the driver's
 ServiceAccount the `editor` role on the atespace, and installs the `openshell`
-CLI under `$WORK/bin`. Rerun it after `build.sh` or a driver change:
+CLI under `$WORK/bin`. It fails when the CLI on `PATH` is not
+`OPENSHELL_VERSION`. Rerun it after `build.sh` or a driver change:
 the pod restarts, its database, its credential key and the driver's bundles
 are on volumes, and the supervisors reconnect. Knobs: `WORK`, `REGISTRY`,
-`ATESPACE`, `OPENSHELL_VERSION`, `MODEL_HOST`, `MODEL_PORT`.
+`ATESPACE`, `OPENSHELL_VERSION`, `OPENSHELL_REGISTRY`, `OPENSHELL_CLI_DIR`,
+`MODEL_HOST`, `MODEL_PORT`.
 
 Then, with a port-forward to the gateway:
 
