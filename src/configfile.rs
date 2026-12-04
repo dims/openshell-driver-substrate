@@ -22,6 +22,9 @@ struct File {
     /// the first resume. They must let the actor reach the launch endpoint,
     /// with the actor JWT put on the request, and the gateway.
     egress_policy_file: PathBuf,
+    /// The image of a sandbox whose spec names none, pinned by digest. It
+    /// must meet runtime/README.md like any sandbox image.
+    default_image: Option<String>,
     /// The launch endpoint the launchers poll.
     launch: LaunchSettings,
     /// The gateway the supervisors dial, put into every bundle.
@@ -57,6 +60,7 @@ pub struct Loaded {
     pub egress_rules: Vec<ateapi::EgressRule>,
     pub launch: LaunchSettings,
     pub gateway: launch::Gateway,
+    pub default_image: String,
 }
 
 /// Read a TOML file; paths in it are relative to its directory.
@@ -83,6 +87,13 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
     if policy.rules.is_empty() {
         return Err(format!("{}: no rules", p.display()));
     }
+    let default_image = file.default_image.unwrap_or_default();
+    if !default_image.is_empty() && !default_image.contains("@sha256:") {
+        return Err(format!(
+            "{}: default_image {default_image:?} is not pinned by digest",
+            path.display()
+        ));
+    }
     let mut launch = file.launch;
     launch.state_dir = dir.join(&launch.state_dir);
     launch.jwks_ca_file = dir.join(&launch.jwks_ca_file);
@@ -99,6 +110,7 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
         egress_rules: policy.rules,
         launch,
         gateway,
+        default_image,
     })
 }
 
@@ -111,7 +123,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("driver.toml"),
-            "template_file = \"template.yaml\"\negress_policy_file = \"egress.yaml\"\n\n[launch]\nlisten = \"127.0.0.1:0\"\nstate_dir = \"state\"\nissuer = \"https://idp.ate-system.svc\"\naudience = \"driver\"\njwks_url = \"https://idp.ate-system.svc/openid/v1/jwks\"\njwks_ca_file = \"idp-ca.pem\"\n\n[gateway]\nendpoint = \"gateway.example:17670\"\ntls_ca_file = \"gateway-ca.pem\"\n",
+            "template_file = \"template.yaml\"\negress_policy_file = \"egress.yaml\"\ndefault_image = \"runtime@sha256:d\"\n\n[launch]\nlisten = \"127.0.0.1:0\"\nstate_dir = \"state\"\nissuer = \"https://idp.ate-system.svc\"\naudience = \"driver\"\njwks_url = \"https://idp.ate-system.svc/openid/v1/jwks\"\njwks_ca_file = \"idp-ca.pem\"\n\n[gateway]\nendpoint = \"gateway.example:17670\"\ntls_ca_file = \"gateway-ca.pem\"\n",
         )
         .unwrap();
         std::fs::write(dir.path().join("gateway-ca.pem"), "PEM").unwrap();
@@ -131,6 +143,18 @@ mod tests {
         assert_eq!(loaded.launch.state_dir, dir.path().join("state"));
         assert_eq!(loaded.launch.jwks_ca_file, dir.path().join("idp-ca.pem"));
         assert_eq!(loaded.gateway.tls_ca_pem.as_deref(), Some("PEM"));
+        assert_eq!(loaded.default_image, "runtime@sha256:d");
+
+        let text = std::fs::read_to_string(dir.path().join("driver.toml")).unwrap();
+        std::fs::write(
+            dir.path().join("driver.toml"),
+            text.replace("runtime@sha256:d", "runtime:latest"),
+        )
+        .unwrap();
+        assert!(
+            load(&dir.path().join("driver.toml")).is_err(),
+            "a default image with no digest"
+        );
 
         std::fs::write(dir.path().join("driver.toml"), "templte_file = \"x\"\n").unwrap();
         assert!(load(&dir.path().join("driver.toml")).is_err());

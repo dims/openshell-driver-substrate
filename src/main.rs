@@ -130,6 +130,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             template_fragment: loaded.template_fragment,
             egress_rules: loaded.egress_rules,
             gateway: loaded.gateway,
+            default_image: loaded.default_image,
             ..Default::default()
         },
         store,

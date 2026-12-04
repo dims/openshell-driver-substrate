@@ -1,8 +1,9 @@
 # The driver beside the gateway: the helpdesk shape, the egress rules every
-# actor gets, the launch endpoint the launchers poll, and the gateway the
-# supervisors dial.
+# actor gets, the image of a sandbox that names none, the launch endpoint the
+# launchers poll, and the gateway the supervisors dial.
 template_file = "template.yaml"
 egress_policy_file = "egress-policy.yaml"
+default_image = "${DEFAULT_IMAGE}"
 
 [launch]
 listen = "0.0.0.0:${LAUNCH_PORT}"

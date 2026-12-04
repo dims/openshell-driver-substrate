@@ -14,7 +14,8 @@
 # openshell-checksums-sha256.txt, in place of the download), MODEL_HOST and
 # MODEL_PORT (default the Ollama Service examples/helpdesk/model-up.sh deploys
 # in the atespace, 11434): the one host the egress rules let a workload reach
-# besides the gateway and the driver.
+# besides the gateway and the driver, DEFAULT_IMAGE (the image of a sandbox
+# that names none, by digest; default the runtime image).
 set -o errexit -o nounset -o pipefail
 shopt -s inherit_errexit
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
@@ -42,6 +43,7 @@ set -o allexport
 # shellcheck source=/dev/null
 . "$REPO/out/runtime.env"
 set +o allexport
+export DEFAULT_IMAGE=${DEFAULT_IMAGE:-$RUNTIME_IMAGE}
 CRANE=$REPO/out/bin/crane
 [ -x "$CRANE" ] || GOBIN=$REPO/out/bin go install github.com/google/go-containerregistry/cmd/crane@v0.22.1
 
