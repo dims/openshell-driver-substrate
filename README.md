@@ -305,6 +305,11 @@ To tear everything down:
 kind delete cluster && docker rm -f kind-registry && rm -rf "${WORK:-$HOME/openshell-substrate}" out
 ```
 
+`harness/scripts/rerun-all.sh` does that teardown and then steps 1 to 4 in
+one run. Each step must leave its evidence line in `$WORK/logs`, and the last
+line is `RERUN_PASS` or `RERUN_FAIL <step>`. `WITH_MODEL=1` adds the model
+and a lifecycle run with it.
+
 ---
 
 ## Debugging
