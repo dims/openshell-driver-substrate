@@ -30,7 +30,7 @@ use openshell_core::proto::compute::v1::{
     WatchSandboxesDeletedEvent, WatchSandboxesEvent, WatchSandboxesRequest,
     WatchSandboxesSandboxEvent, compute_driver_server::ComputeDriver, watch_sandboxes_event,
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::metadata::MetadataValue;
 use tonic::service::{Interceptor, interceptor::InterceptedService};
@@ -76,6 +76,9 @@ const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Bounded channel capacity for the watch stream.
 const WATCH_CHANNEL_BUFFER: usize = 64;
+
+/// How many deletes a watch loop can fall behind between two polls.
+const DELETING_CHANNEL_BUFFER: usize = 1024;
 
 /// `ListActors` page size. ate-api-server caps a page at 1000 and treats 0
 /// as that cap, so this is the largest page it serves.
@@ -258,6 +261,10 @@ pub struct SubstrateComputeDriver {
     /// One lock per actor around a stop, a start and the suspend of an actor
     /// resumed behind the gateway's stop, so they do not interleave.
     locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// The sandboxes `delete_sandbox` was asked to delete, for the watch
+    /// loops: one created and deleted between two polls is in no snapshot,
+    /// and the gateway waits for its deleted event.
+    deleting: broadcast::Sender<String>,
 }
 
 impl std::fmt::Debug for SubstrateComputeDriver {
@@ -277,6 +284,7 @@ impl SubstrateComputeDriver {
             stopped: Arc::new(std::sync::Mutex::new(bundles.stopped().clone())),
             bundles,
             locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            deleting: broadcast::channel(DELETING_CHANNEL_BUFFER).0,
         }
     }
 
@@ -863,6 +871,37 @@ fn validate_substrate_sandbox(
     Ok(())
 }
 
+/// The events one poll owes the gateway: a deleted event for each sandbox of
+/// `prior` that `current` lacks, then a sandbox event for each new or changed
+/// one.
+fn watch_events(
+    prior: &HashMap<String, DriverSandbox>,
+    current: &HashMap<String, DriverSandbox>,
+) -> Vec<WatchSandboxesEvent> {
+    let deleted = prior
+        .keys()
+        .filter(|id| !current.contains_key(*id))
+        .map(|id| {
+            watch_sandboxes_event::Payload::Deleted(WatchSandboxesDeletedEvent {
+                sandbox_id: id.clone(),
+            })
+        });
+    let changed = current
+        .iter()
+        .filter(|(id, sandbox)| prior.get(*id) != Some(*sandbox))
+        .map(|(_, sandbox)| {
+            watch_sandboxes_event::Payload::Sandbox(WatchSandboxesSandboxEvent {
+                sandbox: Some(sandbox.clone()),
+            })
+        });
+    deleted
+        .chain(changed)
+        .map(|payload| WatchSandboxesEvent {
+            payload: Some(payload),
+        })
+        .collect()
+}
+
 /// True when the watch stream's receiver went away during the poll interval.
 async fn sleep_or_closed<T>(tx: &mpsc::Sender<T>) -> bool {
     tokio::select! {
@@ -1227,6 +1266,9 @@ impl ComputeDriver for SubstrateComputeDriver {
     ) -> Result<Response<DeleteSandboxResponse>, Status> {
         let req = request.into_inner();
         let actor_name = require_actor_name(&req.sandbox_id, &req.name)?;
+        // Before the delete, so the poll that finds the actor gone already
+        // knows the sandbox. No watch loop is an error to ignore.
+        let _ = self.deleting.send(actor_name.clone());
         let mut client = self.control_client().await?;
         // Substrate deletes a running or a suspended actor alike. The
         // template stays: other actors may share it.
@@ -1264,7 +1306,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             let atespace = driver.config.atespace.clone();
             let mut client: Option<ControlClient> = None;
             let mut prior: HashMap<String, DriverSandbox> = HashMap::new();
-            let mut bootstrapped = false;
+            let mut deleting = driver.deleting.subscribe();
             loop {
                 if tx.is_closed() {
                     return;
@@ -1314,36 +1356,26 @@ impl ComputeDriver for SubstrateComputeDriver {
                     })
                     .collect();
 
-                if bootstrapped {
-                    for id in prior.keys().filter(|id| !current.contains_key(*id)) {
-                        let evt = WatchSandboxesEvent {
-                            payload: Some(watch_sandboxes_event::Payload::Deleted(
-                                WatchSandboxesDeletedEvent {
-                                    sandbox_id: id.clone(),
-                                },
-                            )),
-                        };
-                        if tx.send(Ok(evt)).await.is_err() {
-                            return;
+                loop {
+                    match deleting.try_recv() {
+                        Ok(id) => {
+                            prior.entry(id.clone()).or_insert_with(|| DriverSandbox {
+                                id,
+                                ..Default::default()
+                            });
                         }
+                        Err(broadcast::error::TryRecvError::Lagged(missed)) => {
+                            tracing::warn!(missed, "the watch loop missed deleted sandboxes");
+                        }
+                        Err(_) => break,
                     }
                 }
-                for (id, sandbox) in &current {
-                    if prior.get(id) != Some(sandbox) {
-                        let evt = WatchSandboxesEvent {
-                            payload: Some(watch_sandboxes_event::Payload::Sandbox(
-                                WatchSandboxesSandboxEvent {
-                                    sandbox: Some(sandbox.clone()),
-                                },
-                            )),
-                        };
-                        if tx.send(Ok(evt)).await.is_err() {
-                            return;
-                        }
+                for evt in watch_events(&prior, &current) {
+                    if tx.send(Ok(evt)).await.is_err() {
+                        return;
                     }
                 }
                 prior = current;
-                bootstrapped = true;
                 if sleep_or_closed(&tx).await {
                     return;
                 }
@@ -1702,6 +1734,51 @@ mod tests {
                 .expect("more pages requested than exist");
             Box::pin(async move { Ok(page) })
         }
+    }
+
+    #[test]
+    fn watch_events_report_a_deleted_sandbox_no_poll_saw() {
+        let listed = actor_to_driver_sandbox(&actor("listed"), &HashMap::new(), &HashSet::new());
+        // What the watch loop holds once delete_sandbox named both.
+        let named = |id: &str| DriverSandbox {
+            id: id.to_string(),
+            ..Default::default()
+        };
+        let prior = HashMap::from([
+            ("listed".to_string(), named("listed")),
+            ("gone".to_string(), named("gone")),
+        ]);
+        let current = HashMap::from([("listed".to_string(), listed.clone())]);
+
+        let events = watch_events(&prior, &current);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(matches!(
+            &events[0].payload,
+            Some(watch_sandboxes_event::Payload::Deleted(d)) if d.sandbox_id == "gone"
+        ));
+        assert!(matches!(
+            &events[1].payload,
+            Some(watch_sandboxes_event::Payload::Sandbox(s)) if s.sandbox.as_ref() == Some(&listed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn delete_sandbox_names_the_sandbox_to_the_watch_loops() {
+        // Nothing listens on this port: the delete fails after the watch
+        // loops were told.
+        let (_dir, driver) = driver(SubstrateComputeConfig {
+            api_endpoint: "127.0.0.1:1".to_string(),
+            ..Default::default()
+        });
+        let mut deleting = driver.deleting.subscribe();
+        let result = driver
+            .delete_sandbox(Request::new(DeleteSandboxRequest {
+                sandbox_id: "s1".to_string(),
+                ..Default::default()
+            }))
+            .await;
+        assert!(result.is_err());
+        assert_eq!(deleting.try_recv().unwrap(), "s1");
     }
 
     #[tokio::test]

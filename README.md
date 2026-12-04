@@ -72,9 +72,9 @@ Substrate's actor lifecycle:
 | `create_sandbox` | `CreateActorTemplate` (reused by content hash), `CreateActor`, `CreateActorEgressPolicy`, store the bundle bound to the actor's uid, `ResumeActor` |
 | `start_sandbox` | store the bundle of the new generation, clear the stopped mark, `ResumeActor` |
 | `stop_sandbox`, `suspend_sandbox` | set the stopped mark, then `SuspendActor` with synchronous durability; `RevertActor` for a `CRASHED` actor |
-| `delete_sandbox` | `DeleteActor`, drop the bundle and the mark |
+| `delete_sandbox` | name the sandbox to the watch loop, `DeleteActor`, drop the bundle and the mark |
 | `get_sandbox` / `list_sandboxes` | `GetActor` / `ListActors`, the actors of `oshl-` templates |
-| `watch_sandboxes` | polls `ListActors` every 2 s (Substrate has no watch RPC); suspends again a stopped actor Substrate resumed |
+| `watch_sandboxes` | polls `ListActors` every 2 s (Substrate has no watch RPC); suspends again a stopped actor Substrate resumed; reports a sandbox `delete_sandbox` named as deleted when no list holds it, also one that no poll saw |
 | `ensure_workspace` | `GetAtespace`, then `CreateAtespace` when it is missing |
 | `delete_workspace` | no-op: one atespace serves every workspace |
 

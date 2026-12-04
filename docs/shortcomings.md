@@ -294,11 +294,11 @@ upstream and what to fix first here.
 
 ## Tests
 
-1. **CI runs no cluster.** `cargo test --lib` (26 pure tests), fmt, clippy,
+1. **CI runs no cluster.** `cargo test --lib` (29 pure tests), fmt, clippy,
    the proto diff, shellcheck and `py_compile` (`.github/workflows/ci.yml`).
 2. **Untested in the unit tests:** `src/bundle.rs`, the launch handler
    (401, 403, 204, 200, the generation and uid checks), `ActorJwtVerifier`,
-   the watch diff, `suspend_again` and the per-actor lock, `checkpoint`'s
+   the watch loop around its diff, `suspend_again` and the per-actor lock, `checkpoint`'s
    revert of a crashed actor, the create sequence, and all of `launcher.py`.
 3. **The gateway path runs only by hand.** `harness/scripts/gateway-test.sh`
    drives two sandboxes start to finish, a resume behind a stop, a gateway
