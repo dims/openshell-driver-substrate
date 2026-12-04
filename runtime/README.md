@@ -17,6 +17,7 @@ REGISTRY=localhost:5001 runtime/build.sh
 | `python:3.12-slim`, with `setpriv` | the launcher is Python; `setpriv --no-new-privs` sets the flag Substrate has no field for |
 | `USER 65532:65532`, `/etc` owned by that user | the identity every bundle names; the launcher rewrites `resolv.conf` without root |
 | `/.openshell/channel/sandbox`, mode 700, owned by 65532 | where the sandbox's bootstrap and TLS pair are written and consumed |
+| `WORKDIR`, when a workload image sets one, owned by 65532 | the workload's workspace: its working directory and `HOME`, and the one directory besides `/tmp` that the gateway's default policy lets it write |
 | no setuid binary | `openshell-sandbox` refuses any privilege |
 | `GET /healthz` on 17901 (supervisor launcher) and 17902 (sandbox launcher) | Substrate's wakeup probes; an activation completes only when they answer, and the golden snapshot is taken as soon as they do |
 
@@ -56,7 +57,10 @@ mount at `/run/ate`, long-polls `$LAUNCH_URL/v1/launch/<atespace>/<name>`
 files under its own `/tmp`, lays the sandbox's bootstrap and TLS pair out
 under `/run/openshell/bundle/<generation>` on the shared durable dir, starts
 `openshell-supervisor`, and publishes the generation in
-`/run/openshell/current`. The sandbox role waits for that file, copies the
+`/run/openshell/current`. It passes the sandbox container's working
+directory, which the sandbox role writes to `/run/openshell/workdir`, as
+`--workdir`, unless that is `/`. The sandbox role waits for the generation
+file, copies the
 files into the channel directory, removes them from the shared dir and starts
 `openshell-sandbox` under `setpriv --no-new-privs`. A newer generation, which
 every gateway `start` and `resume` brings, replaces both processes.

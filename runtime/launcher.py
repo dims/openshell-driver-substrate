@@ -26,6 +26,7 @@ ROLE = sys.argv[1] if len(sys.argv) > 1 else ""
 LAUNCH_URL = os.environ.get("LAUNCH_URL", "").rstrip("/")
 SHARED = "/run/openshell"                   # durable dir, both containers
 CURRENT = f"{SHARED}/current"               # the generation laid out below
+WORKDIR = f"{SHARED}/workdir"               # the sandbox container's working directory
 SANDBOX_BUNDLES = f"{SHARED}/bundle"        # <generation>/bootstrap.json, server.crt, server.key
 # The supervisor's tokens stay in its own container, away from the workload.
 SUPERVISOR_DIR = "/tmp/openshell-supervisor"  # <generation>/runtime-descriptor.json, auth.json
@@ -109,6 +110,17 @@ def start_supervisor(args, env):
     log(f"supervisor pid {child.pid}")
 
 
+def sandbox_workdir():
+    """The sandbox container's working directory, which its launcher publishes."""
+    for _ in range(60):
+        try:
+            return read(WORKDIR).strip()
+        except FileNotFoundError:
+            time.sleep(0.5)
+    log("the sandbox launcher published no working directory")
+    sys.exit(1)
+
+
 def apply_bundle(bundle, running):
     """Lay the generation out, replace the supervisor, then publish it to the sandbox."""
     gen = bundle["generation"]
@@ -134,16 +146,19 @@ def apply_bundle(bundle, running):
         env["OPENSHELL_TLS_CA"] = f"{sup}/gateway-ca.pem"
     if bundle["gateway"].get("tls_server_name"):
         env["OPENSHELL_GATEWAY_TLS_SERVER_NAME"] = bundle["gateway"]["tls_server_name"]
+    args = ["--backend-descriptor-file", f"{sup}/runtime-descriptor.json",
+            "--auth-bundle-file", f"{sup}/auth.json"]
+    # The image's WorkingDir is the workload's workspace: its working
+    # directory and home, and writable under OpenShell's default policy.
+    workdir = sandbox_workdir()
+    if workdir != "/":
+        args += ["--workdir", workdir]
     # No current generation while the listener changes hands, so the sandbox
     # role does not start on the old files against the new supervisor.
     if running:
         os.unlink(CURRENT)
     terminate(child, f"the supervisor of generation {running}")
-    start_supervisor(
-        ["--backend-descriptor-file", f"{sup}/runtime-descriptor.json",
-         "--auth-bundle-file", f"{sup}/auth.json"],
-        env,
-    )
+    start_supervisor(args, env)
     if not wait_for_listener(30):
         log("the new supervisor never listened on 169.254.17.2:17777")
         sys.exit(1)
@@ -224,6 +239,8 @@ def sandbox_role():
         if child is not None and child.poll() is not None:
             log(f"openshell-sandbox exited with {child.returncode}")
             sys.exit(1)
+        if not os.path.exists(WORKDIR):
+            write_private(WORKDIR, os.getcwd())
         try:
             gen = read(CURRENT).strip()
         except FileNotFoundError:
