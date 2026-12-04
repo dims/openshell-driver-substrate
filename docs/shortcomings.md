@@ -28,7 +28,12 @@ upstream and what to fix first here.
    replaces only the `sandbox` container's image (`src/template.rs`);
    `gateway-up.sh` freezes that fragment into a ConfigMap. Nothing checks
    that the request image's `openshell-sandbox` and the runtime image's
-   `openshell-supervisor` are the same release.
+   `openshell-supervisor` are the same release, or that the two launchers
+   are the same version. The supervisor's launcher waits 30 s for the working
+   directory that the sandbox's launcher publishes and then exits, so a
+   workload image built on an older runtime image ends in the gateway's
+   provisioning timeout. `gateway-test.sh` checks this for the helpdesk
+   image only.
 4. **No GPUs, no user namespaces.** `validate_substrate_sandbox` in
    `src/lib.rs` rejects both. Substrate's `Control` API has no GPU field to
    map a request to.

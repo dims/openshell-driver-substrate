@@ -121,8 +121,11 @@ trap finish EXIT
 
 for t in kubectl kubectl-ate openshell jq; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
 [ -f "$REPO/out/helpdesk.env" ] || fail "no out/helpdesk.env: run examples/helpdesk/build.sh"
-# shellcheck source=/dev/null  # SANDBOX_IMAGE
+# shellcheck source=/dev/null  # SANDBOX_IMAGE, and the RUNTIME_IMAGE it is built on
 . "$REPO/out/helpdesk.env"
+# The two launchers must be one version: the supervisor's waits for a file the sandbox's writes.
+grep -qx "RUNTIME_IMAGE=$RUNTIME_IMAGE" "$REPO/out/runtime.env" ||
+  fail "the helpdesk image is built on another runtime image than out/runtime.env names: run examples/helpdesk/build.sh"
 "$REPO/harness/scripts/render.sh" "$REPO/examples/helpdesk/data.yaml.tmpl" > "$TMP/policy.yaml"
 
 step "port-forward"; port_forward
