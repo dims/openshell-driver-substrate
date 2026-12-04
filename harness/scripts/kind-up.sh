@@ -7,14 +7,16 @@
 #
 # Environment: WORK (default $HOME/openshell-substrate; the Substrate clone,
 # bin/ and logs/ live under it), SUBSTRATE_REF (default upstream/main),
-# ATESPACE (default ate-openshell-microvm), POST_KIND_HOOK (a script run once
-# the cluster exists, for a host firewall that blocks the kind bridge).
+# ATESPACE (default ate-openshell-microvm), POOL_REPLICAS (the workers of a
+# new pool, default 2; each runs one sandbox), POST_KIND_HOOK (a script run
+# once the cluster exists, for a host firewall that blocks the kind bridge).
 set -o errexit -o nounset -o pipefail
 shopt -s inherit_errexit
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${WORK:-$HOME/openshell-substrate}
 SUBSTRATE_REF=${SUBSTRATE_REF:-upstream/main}
 export ATESPACE=${ATESPACE:-ate-openshell-microvm}
+export POOL_REPLICAS=${POOL_REPLICAS:-2}
 POST_KIND_HOOK=${POST_KIND_HOOK:+$(realpath "$POST_KIND_HOOK")}
 INGRESS_CLIENT_ID=spiffe://cluster.local/ns/ate-system/sa/atenet-client
 POOL=openshell-microvm
@@ -93,8 +95,8 @@ else
 fi
 kubectl-ate get atespace "$ATESPACE" >/dev/null 2>&1 || kubectl-ate create atespace "$ATESPACE" >/dev/null
 active() { kubectl-ate get workers 2>/dev/null | awk -v pool="$POOL" '$2 == pool && $3 == "WORKER_STATE_ACTIVE"' | wc -l; }
-workers_active() { [ "$(active)" -ge 2 ]; }
-wait_for 600 "two active workers" workers_active
+workers_active() { [ "$(active)" -ge "$POOL_REPLICAS" ]; }
+wait_for 600 "$POOL_REPLICAS active workers" workers_active
 echo "workers: $(active) active"
 
 step "done"

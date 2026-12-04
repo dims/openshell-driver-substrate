@@ -245,10 +245,10 @@ upstream and what to fix first here.
 
 1. **kind only.** `kind-up.sh` makes a single-node cluster with rustfs. GKE
    and multi-node clusters are untested in this version.
-2. **Two sandboxes at a time.** The pool has two workers of two cores and the
-   fragment asks for two cores (`harness/manifests`,
-   `harness/gateway/template.yaml.tmpl`). The soak runs are sequential; there
-   is no load test.
+2. **Two sandboxes at a time.** The pool has two workers of two cores unless
+   `POOL_REPLICAS` asks `kind-up.sh` for more, and the fragment asks for two
+   cores (`harness/manifests`, `harness/gateway/template.yaml.tmpl`). The soak
+   runs are sequential; there is no load test.
 3. **Build on the target architecture.** `runtime/build.sh` mirrors one
    platform's manifests and `gateway-up.sh` wraps a host-built glibc binary in
    an Ubuntu 24.04 image, so a host with a newer glibc yields a driver that
