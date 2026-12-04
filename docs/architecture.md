@@ -374,7 +374,7 @@ revert the actor, and the next `start` restores it.
 The gateway's own suspend (`openshell sandbox suspend`) goes through
 `suspend_sandbox` and shows as phase Suspended; `resume` and `start` mint a
 new generation and restore the actor. Inside, the launcher replaces the
-supervisor and the sandbox, so the workload restarts: OpenShell v0.1.7 gives a
+supervisor and the sandbox, so the workload restarts: OpenShell (`main` of 2026-12-03) gives a
 new-generation supervisor no way onto a running sandbox (the sandbox keeps its
 first TLS identity and session id in memory, and `openshell-sandbox` does not
 implement `SuspendBoundary`). The restore itself is still a restore, not a

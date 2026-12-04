@@ -5,9 +5,10 @@ driver for [NVIDIA OpenShell](https://github.com/ai-openshell/openshell), plus t
 harness to reproduce a working run.
 
 OpenShell's per-request sandbox becomes a Substrate actor, so it can be
-snapshotted and resumed instead of cold-started. Stock OpenShell v0.1.7 runs
-on Substrate's **micro-VM** sandbox class from upstream `main`, with no patch
-to either project. A stock `openshell-gateway` drives the driver over its
+snapshotted and resumed instead of cold-started. Stock OpenShell (`main` of
+2026-12-03, commit `a043bc5bb`) runs on Substrate's **micro-VM** sandbox class
+(`main` of the same day, commit `09501b6b5`), with no patch to either project.
+A stock `openshell-gateway` drives the driver over its
 socket: `openshell sandbox create` reaches `Ready` in a few seconds, and
 `exec`, `logs`, `suspend`, `resume`, `stop`, `start` and `delete` work. The
 workload in [`examples/helpdesk`](examples/helpdesk) runs inside a real
@@ -36,7 +37,7 @@ flowchart TB
 
   cli["openshell CLI"]
   kate["kubectl-ate"]
-  gw["openshell-gateway<br/>stock v0.1.7"]
+  gw["openshell-gateway<br/>stock, main a043bc5bb"]
   drv["openshell-driver-substrate<br/>this repository"]
   api["ate-api-server"]
   worker["worker pod<br/>ateworker-microvm"]
