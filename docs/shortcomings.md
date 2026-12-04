@@ -1,7 +1,7 @@
 # Shortcomings
 
 What this implementation does not do, does only in the harness, or does
-because OpenShell v0.1.7 or Substrate leaves it no other way. Each item names
+because OpenShell (`main` of 2026-12-03) or Substrate leaves it no other way. Each item names
 the file that decides it. The last two sections say what needs a change
 upstream and what to fix first here.
 
@@ -255,7 +255,7 @@ upstream and what to fix first here.
    does not start. No image is published.
 4. **The OpenShell pin is expensive to move.** `src/bundle.rs` builds
    `BoundaryConfig` and `SandboxRuntimeDescriptor` by hand and reads the
-   gateway's `SandboxLaunchAuthentication`, all against rev 5d25211.
+   gateway's `SandboxLaunchAuthentication`, all against rev a043bc5bb.
 5. **The boundary address is written twice.** `169.254.17.2:17777` lives in
    `src/bundle.rs` and, as a hex pattern for `/proc/net/tcp`, in
    `launcher.py`; the health ports 17901 and 17902 in the launcher and the
