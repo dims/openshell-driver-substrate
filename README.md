@@ -130,12 +130,14 @@ runtime/              the image every workload starts from: the OpenShell binari
 examples/helpdesk/    the example workload: a Python agent on the runtime image, and the optional model endpoint
 harness/
   gateway/            the gateway and driver pod: Deployment, gateway.toml, driver.toml, the actor fragment, the egress rules, access policy
+  conformance/        the image and the filter list for OpenShell's conformance tests
   manifests/          the WorkerPool
   scripts/prep-host.sh  packages, Docker, Go, kind, kubectl and Rust on Ubuntu 24.04
   scripts/kind-up.sh    Substrate on kind, the pool and the atespace
   scripts/gateway-up.sh the stock gateway and this driver in the cluster, the openshell CLI
   scripts/gateway-test.sh two sandboxes through the gateway, start to finish
   scripts/soak.sh       gateway-test.sh N times in a row
+  scripts/conformance.sh OpenShell's conformance tests against the gateway
   scripts/render.sh     renders a .tmpl from the environment
 ```
 
@@ -149,7 +151,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Needs rustc ≥ 1.95 (OpenShell's floor). The cluster tests are
-`harness/scripts/gateway-test.sh` and `soak.sh` below.
+`harness/scripts/gateway-test.sh`, `soak.sh` and `conformance.sh` below.
 
 `proto/ateapi.proto` is a verbatim copy of Substrate's
 `api/ateapi/v1/ateapi.proto` at the commit in `proto/upstream-rev`; CI diffs
@@ -206,7 +208,7 @@ registry at `localhost:5001`, installs `ate-system` with the micro-VM class
 bundled credential provider), and creates the pool of two micro-VM workers
 and the atespace `ate-openshell-microvm`. Steps already done are skipped. The
 install log is `$WORK/logs/install.log`. Knobs: `WORK`, `SUBSTRATE_REF`,
-`ATESPACE`, `POST_KIND_HOOK`.
+`ATESPACE`, `POOL_REPLICAS` (the workers of a new pool), `POST_KIND_HOOK`.
 
 Substrate, OpenShell and kata run unmodified. One gap stays: micro-VM
 containers run without `no_new_privileges`, and `SecurityContext` has no field
@@ -310,6 +312,30 @@ kind delete cluster && docker rm -f kind-registry && rm -rf "${WORK:-$HOME/opens
 one run. Each step must leave its evidence line in `$WORK/logs`, and the last
 line is `RERUN_PASS` or `RERUN_FAIL <step>`. `WITH_MODEL=1` adds the model
 and a lifecycle run with it.
+
+### 5. OpenShell's conformance tests
+
+```sh
+REGISTRY=localhost:5001 harness/conformance/build.sh   # the image the tests start their sandboxes from
+harness/scripts/gateway-up.sh                          # again: that image is now the gateway's default image
+harness/scripts/conformance.sh                         # about ten minutes
+```
+
+`conformance.sh` builds OpenShell's `openshell-conformance` program at the
+pinned commit, registers the harness gateway in a CLI config directory of
+its own, and runs the tests that `harness/conformance/filters.txt` selects,
+one at a time: 66 of the suite's 92. The other 26 start a server on the test
+machine that the sandbox must reach as `host.openshell.internal`, and this
+driver gives a sandbox no route to it
+([`docs/shortcomings.md`](docs/shortcomings.md)). An argument is a filter
+and runs a part of the suite: `harness/scripts/conformance.sh smoke::`. The
+last line is `CONFORMANCE_EXIT=<rc>`, and the report is
+`$WORK/logs/conformance/<time>/junit.xml`.
+
+One test holds four sandboxes at once and a worker runs one sandbox, so
+create the pool with `POOL_REPLICAS=5` in step 1. The image is Ubuntu 24.04
+with the content of OpenShell's own test image and the runtime layer, and
+its sandbox user has uid and gid 65532 (`harness/conformance/Dockerfile`).
 
 ---
 

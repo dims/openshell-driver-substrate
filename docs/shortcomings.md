@@ -59,12 +59,15 @@ upstream and what to fix first here.
    sandbox bootstrap authenticator stays off. `rootfs_tar_staging_dir` is
    empty, so the gateway's rootfs-tar path is off too.
 10. **No ingress but the gateway's.** The workload is reached with `openshell
-    sandbox exec` and `connect` over the supervisor's SSH relay;
-    `openshell forward start <port>` uses the same relay and has not been
-    tried through this driver. Substrate's router cannot reach it: the
-    sandbox's network broker refuses `accept(2)` from a non-loopback peer,
-    and the gateway's loopback service endpoint, which would publish a port,
-    is not wired up.
+    sandbox exec` and `connect` over the supervisor's SSH relay, and
+    `openshell forward start <port>` uses the same relay. Substrate's router
+    cannot reach it: the sandbox's network broker refuses `accept(2)` from a
+    non-loopback peer, and the gateway's loopback service endpoint, which
+    would publish a port, is not wired up.
+11. **No `host.openshell.internal`.** `src/bundle.rs` sets no
+    `host_gateway_ip`, and Substrate's egress rules take DNS names only, with
+    no IP address and no port, so a sandbox cannot reach a server on the
+    machine that runs the CLI.
 
 ## Lifecycle
 
@@ -306,6 +309,12 @@ upstream and what to fix first here.
    repeats it, but CI has no cluster, so neither runs there. Nothing
    interrupts a lifecycle step, races a stop with a start, or recreates an
    actor under the same name.
+4. **26 of OpenShell's 92 conformance tests cannot run.**
+   `harness/scripts/conformance.sh` runs the 66 that
+   `harness/conformance/filters.txt` selects, by hand. They pass at the pins
+   on amd64; arm64 is not run. The others need `host.openshell.internal`
+   (What a gateway user loses, item 11): all of `network_egress` and
+   `network_l7`, 7 of `credential_gating` and 3 of `provider_credentials`.
 
 ## What needs a change upstream
 
