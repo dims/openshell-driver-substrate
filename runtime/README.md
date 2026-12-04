@@ -41,9 +41,9 @@ so the workload uses fully qualified names.
 The workload is reached through the gateway: `openshell sandbox exec` runs a
 command inside the sandbox over the supervisor's SSH relay, `openshell
 sandbox ssh-config` prints an SSH host entry for the same relay, and
-`openshell forward start <port>` forwards a local port over it (not tried
-through this driver yet). Substrate's router cannot reach it: the sandbox's
-network broker refuses `accept(2)` from a non-loopback peer.
+`openshell forward start <port>` forwards a local port over it. Substrate's
+router cannot reach it: the sandbox's network broker refuses `accept(2)` from
+a non-loopback peer.
 
 ## The launcher
 
