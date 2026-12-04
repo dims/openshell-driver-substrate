@@ -157,6 +157,9 @@ pub struct SubstrateComputeConfig {
     pub egress_rules: Vec<ateapi::EgressRule>,
     /// The gateway the supervisors dial, put into every bundle.
     pub gateway: launch::Gateway,
+    /// The image of a sandbox whose spec names none, pinned by digest. Empty
+    /// means there is no default and such a create is rejected.
+    pub default_image: String,
 }
 
 impl Default for SubstrateComputeConfig {
@@ -179,6 +182,7 @@ impl Default for SubstrateComputeConfig {
             template_fragment: template::Fragment::default(),
             egress_rules: Vec::new(),
             gateway: launch::Gateway::default(),
+            default_image: String::new(),
         }
     }
 }
@@ -969,9 +973,9 @@ impl ComputeDriver for SubstrateComputeDriver {
             .acknowledgement(),
             driver_name: String::from(DRIVER_NAME),
             driver_version: String::from(env!("CARGO_PKG_VERSION")),
-            // No default: a sandbox names its own image, and
-            // validate_sandbox_create rejects an empty one.
-            default_image: String::new(),
+            // Empty when the operator set none: validate_sandbox_create
+            // then rejects a sandbox that names no image.
+            default_image: self.config.default_image.clone(),
             gateway_manages_lifecycle: false,
             supports_sandbox_authentication: false,
             driver_reports_runtime_readiness: false,
@@ -1522,6 +1526,24 @@ mod tests {
         assert!(caps.extension.is_some());
         assert!(caps.resource_capabilities.is_some());
         assert!(caps.resource_admission_policy.starts_with("v1:"));
+        assert_eq!(caps.default_image, "");
+    }
+
+    #[tokio::test]
+    async fn capabilities_carry_the_configured_default_image() {
+        use openshell_core::extension_protocol::{ExtensionFamily, gateway_metadata};
+        let (_dir, driver) = driver(SubstrateComputeConfig {
+            default_image: "registry.example/runtime@sha256:d".to_string(),
+            ..Default::default()
+        });
+        let caps = driver
+            .get_capabilities(Request::new(GetCapabilitiesRequest {
+                gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(caps.default_image, "registry.example/runtime@sha256:d");
     }
 
     #[test]
