@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# Build and push the image OpenShell's conformance tests run their sandboxes
-# from, and write its digest to out/conformance.env. Needs the runtime image
-# of runtime/build.sh.
+# Build the runtime image, then the image OpenShell's conformance tests run
+# their sandboxes from on top of it, and write its digest to
+# out/conformance.env.
 #
 #   REGISTRY=localhost:5001 harness/conformance/build.sh
+#
+# Knobs: REGISTRY (required), OPENSHELL_VERSION and OPENSHELL_REGISTRY (as
+# runtime/build.sh).
 set -o errexit -o nounset -o pipefail
 shopt -s inherit_errexit
 REGISTRY=${REGISTRY:?e.g. localhost:5001}
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "${HERE}/../.." && pwd)
 OUT=${REPO}/out
-[ -f "${OUT}/runtime.env" ] || { echo "no out/runtime.env: run runtime/build.sh" >&2; exit 1; }
+REGISTRY=${REGISTRY} "${REPO}/runtime/build.sh"
 # shellcheck source=/dev/null  # RUNTIME_IMAGE
 . "${OUT}/runtime.env"
 CRANE=${OUT}/bin/crane  # installed by runtime/build.sh
