@@ -8,10 +8,12 @@
 # printed is CONFORMANCE_EXIT=<rc>: 0 every test passed, 1 a test failed,
 # 2 tests could not run.
 #
-#   harness/scripts/conformance.sh [FILTER]...     (default: smoke::)
+#   harness/scripts/conformance.sh [FILTER]...
 #
-# A filter selects the tests whose name contains it. The report is
-# $WORK/logs/conformance/<UTC time>/junit.xml, beside run.log and list.txt.
+# A filter selects the tests whose name contains it. With no filter, the
+# filters of harness/conformance/filters.txt: the tests this driver can run.
+# The report is $WORK/logs/conformance/<UTC time>/junit.xml, beside run.log
+# and list.txt.
 # Environment: WORK (default $HOME/openshell-substrate), ATESPACE (default
 # ate-openshell-microvm), OPENSHELL_VERSION (a commit; default the one
 # Cargo.toml pins), GATEWAY_LOCAL_PORT (default 17670),
@@ -29,7 +31,6 @@ SRC=$WORK/openshell
 OUT=$WORK/logs/conformance/$(date -u +%Y%m%dT%H%M%SZ)
 export PATH=$WORK/bin:$PATH
 rc=2 PF=''
-[ $# -gt 0 ] || set -- smoke::
 
 step() { printf '\n== %s %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
 fail() { echo "FAILED: $*" >&2; exit 2; }
@@ -39,6 +40,11 @@ finish() {
   exit "$rc"
 }
 trap finish EXIT
+
+if [ $# -eq 0 ]; then
+  while read -r f; do set -- "$@" "$f"; done < <(grep -v '^#' "$REPO/harness/conformance/filters.txt")
+  [ $# -gt 0 ] || fail "no filter in harness/conformance/filters.txt"
+fi
 
 step "tools"
 for t in cargo git kubectl openssl ssh ssh-keygen openshell; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
