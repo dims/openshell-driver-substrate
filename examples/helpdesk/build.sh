@@ -4,14 +4,15 @@
 #
 #   REGISTRY=localhost:5001 examples/helpdesk/build.sh
 #
-# Knobs: REGISTRY (required), OPENSHELL_VERSION (default 0.1.7).
+# Knobs: REGISTRY (required), OPENSHELL_VERSION and OPENSHELL_REGISTRY (as
+# runtime/build.sh).
 set -o errexit -o nounset -o pipefail
 shopt -s inherit_errexit
 # Same inputs, same digests: BuildKit stamps the build time into the image and
 # records file mtimes, and a new digest means a new template. See --provenance below.
 export SOURCE_DATE_EPOCH=0
 REGISTRY=${REGISTRY:?e.g. localhost:5001}
-export OPENSHELL_VERSION=${OPENSHELL_VERSION:-0.1.7}
+export OPENSHELL_VERSION=${OPENSHELL_VERSION:-a043bc5bbc873bdb503d7481e38aedf5239546a7}
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "${HERE}/../.." && pwd)

@@ -43,7 +43,7 @@ REGISTRY=localhost:5001 examples/helpdesk/build.sh
 Builds the runtime image (`runtime/build.sh`), then `helpdesk-sandbox`, the
 runtime image plus `agent.py`, pushes it and writes the digests to
 `out/helpdesk.env` as `SANDBOX_IMAGE` and `RUNTIME_IMAGE`. Knobs: `REGISTRY`
-(required), `OPENSHELL_VERSION` (`0.1.7`).
+(required), `OPENSHELL_VERSION` and `OPENSHELL_REGISTRY` (as `runtime/build.sh`).
 
 ## The model, optional
 

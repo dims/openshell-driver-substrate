@@ -4,16 +4,19 @@
 #
 #   REGISTRY=localhost:5001 runtime/build.sh
 #
-# The OpenShell sandbox and supervisor images are mirrored from ghcr.io into
-# REGISTRY for this platform only, so build on the architecture the cluster
-# runs. Knobs: REGISTRY (required), OPENSHELL_VERSION (default 0.1.7).
+# The OpenShell sandbox and supervisor images are mirrored from
+# OPENSHELL_REGISTRY into REGISTRY for this platform only, so build on the
+# architecture the cluster runs. Knobs: REGISTRY (required), OPENSHELL_VERSION
+# (an image tag: a release version, or the commit of a main build; default the
+# commit Cargo.toml pins), OPENSHELL_REGISTRY (default quay.io/ai-openshell).
 set -o errexit -o nounset -o pipefail
 shopt -s inherit_errexit
 # Same inputs, same digest: BuildKit stamps the build time into the image and
 # records file mtimes, and a new digest means a new template.
 export SOURCE_DATE_EPOCH=0
 REGISTRY=${REGISTRY:?e.g. localhost:5001}
-OPENSHELL_VERSION=${OPENSHELL_VERSION:-0.1.7}
+OPENSHELL_VERSION=${OPENSHELL_VERSION:-a043bc5bbc873bdb503d7481e38aedf5239546a7}
+OPENSHELL_REGISTRY=${OPENSHELL_REGISTRY:-quay.io/ai-openshell}
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "${HERE}/.." && pwd)
@@ -30,7 +33,7 @@ digest() { echo "$1@$("${CRANE}" digest "$1")"; }
 
 PLATFORM=linux/$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
 for img in sandbox supervisor; do
-  "${CRANE}" copy --platform "${PLATFORM}" "ghcr.io/nvidia/openshell/${img}:${OPENSHELL_VERSION}" \
+  "${CRANE}" copy --platform "${PLATFORM}" "${OPENSHELL_REGISTRY}/${img}:${OPENSHELL_VERSION}" \
     "${REGISTRY}/openshell-${img}:${OPENSHELL_VERSION}" >/dev/null
 done
 

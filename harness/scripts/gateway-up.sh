@@ -8,9 +8,13 @@
 #
 # Environment: WORK (default $HOME/openshell-substrate), REGISTRY (default
 # localhost:5001), ATESPACE (default ate-openshell-microvm), OPENSHELL_VERSION
-# (default 0.1.7), MODEL_HOST and MODEL_PORT (default the Ollama Service
-# examples/helpdesk/model-up.sh deploys in the atespace, 11434): the one host
-# the egress rules let a workload reach besides the gateway and the driver.
+# (an image tag: a release version, or the commit of a main build; default the
+# commit Cargo.toml pins), OPENSHELL_REGISTRY (default quay.io/ai-openshell),
+# OPENSHELL_CLI_DIR (a directory with the CLI tarball and
+# openshell-checksums-sha256.txt, in place of the download), MODEL_HOST and
+# MODEL_PORT (default the Ollama Service examples/helpdesk/model-up.sh deploys
+# in the atespace, 11434): the one host the egress rules let a workload reach
+# besides the gateway and the driver.
 set -o errexit -o nounset -o pipefail
 shopt -s inherit_errexit
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
@@ -18,8 +22,9 @@ WORK=${WORK:-$HOME/openshell-substrate}
 DIR=$WORK/gateway
 REGISTRY=${REGISTRY:-localhost:5001}
 export ATESPACE=${ATESPACE:-ate-openshell-microvm}
-OPENSHELL_VERSION=${OPENSHELL_VERSION:-0.1.7}
-GATEWAY_IMAGE_REF=ghcr.io/nvidia/openshell/gateway:${OPENSHELL_VERSION}
+OPENSHELL_VERSION=${OPENSHELL_VERSION:-a043bc5bbc873bdb503d7481e38aedf5239546a7}
+OPENSHELL_REGISTRY=${OPENSHELL_REGISTRY:-quay.io/ai-openshell}
+GATEWAY_IMAGE_REF=$OPENSHELL_REGISTRY/gateway:$OPENSHELL_VERSION
 export GATEWAY_PORT=17670 GATEWAY_HEALTH_PORT=17671 LAUNCH_PORT=17790 LAUNCH_AUDIENCE=openshell-driver-substrate
 export GATEWAY_HOST=openshell-gateway.${ATESPACE}.svc.cluster.local LAUNCH_HOST=openshell-driver.${ATESPACE}.svc.cluster.local
 export MODEL_HOST=${MODEL_HOST:-ollama.${ATESPACE}.svc.cluster.local} MODEL_PORT=${MODEL_PORT:-11434}
@@ -41,16 +46,29 @@ CRANE=$REPO/out/bin/crane
 [ -x "$CRANE" ] || GOBIN=$REPO/out/bin go install github.com/google/go-containerregistry/cmd/crane@v0.22.1
 
 step "openshell CLI"
+# The CLI of a main build is in the rolling dev release, and only until the
+# next push to main replaces it: OPENSHELL_CLI_DIR names a saved copy.
+if [[ $OPENSHELL_VERSION =~ ^[0-9a-f]{40}$ ]]; then cli_release=dev; else cli_release=v$OPENSHELL_VERSION; fi
 if ! command -v openshell >/dev/null; then
   arch=$(uname -m | sed -e 's/arm64/aarch64/')
-  base=https://github.com/NVIDIA/OpenShell/releases/download/v${OPENSHELL_VERSION}
   tgz=openshell-${arch}-unknown-linux-musl.tar.gz
-  curl -fsSL -o "$DIR/$tgz" "$base/$tgz"
-  curl -fsSL "$base/openshell-checksums-sha256.txt" | grep " $tgz\$" | sed "s| .*| $DIR/$tgz|" | sha256sum -c --quiet -
+  sums=openshell-checksums-sha256.txt
+  if [ -n "${OPENSHELL_CLI_DIR:-}" ]; then
+    cp "$OPENSHELL_CLI_DIR/$tgz" "$OPENSHELL_CLI_DIR/$sums" "$DIR/"
+  else
+    base=https://github.com/ai-openshell/openshell/releases/download/$cli_release
+    curl -fsSL -o "$DIR/$tgz" "$base/$tgz"
+    curl -fsSL -o "$DIR/$sums" "$base/$sums"
+  fi
+  grep " $tgz\$" "$DIR/$sums" | sed "s| .*| $DIR/$tgz|" | sha256sum -c --quiet -
   tar -xzf "$DIR/$tgz" -C "$WORK/bin" --no-same-owner
   find "$WORK/bin" -mindepth 2 -type f -name openshell -exec mv -f {} "$WORK/bin/openshell" \;
 fi
-openshell --version
+cli=$(openshell --version)
+echo "$cli"
+# A main build reports <next version>-dev.<n>+g<commit>.
+if [ "$cli_release" = dev ]; then [[ $cli == *"+g${OPENSHELL_VERSION:0:7}"* ]]; else [[ $cli == *" $OPENSHELL_VERSION" ]]; fi ||
+  fail "the openshell CLI on PATH is not $OPENSHELL_VERSION"
 
 step "driver image"
 cargo build -q --release --manifest-path "$REPO/Cargo.toml" -p openshell-driver-substrate
