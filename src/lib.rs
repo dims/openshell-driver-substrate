@@ -507,6 +507,7 @@ impl SubstrateComputeDriver {
             client
                 .revert_actor(ateapi::RevertActorRequest {
                     actor: Some(actor.clone()),
+                    ..Default::default()
                 })
                 .await?;
         } else {
@@ -515,6 +516,7 @@ impl SubstrateComputeDriver {
                     actor: Some(actor.clone()),
                     options: Some(ateapi::SuspendOptions {
                         mode: ateapi::DurabilityMode::Synchronous as i32,
+                        ..Default::default()
                     }),
                 })
                 .await?;
@@ -556,6 +558,7 @@ impl SubstrateComputeDriver {
                 actor: Some(actor),
                 options: Some(ateapi::SuspendOptions {
                     mode: ateapi::DurabilityMode::Synchronous as i32,
+                    ..Default::default()
                 }),
             })
             .await
@@ -1149,6 +1152,7 @@ impl ComputeDriver for SubstrateComputeDriver {
         client
             .resume_actor(ateapi::ResumeActorRequest {
                 actor: Some(actor_ref),
+                ..Default::default()
             })
             .await?;
 
@@ -1184,6 +1188,7 @@ impl ComputeDriver for SubstrateComputeDriver {
                     atespace: self.config.atespace.clone(),
                     name: actor_name.clone(),
                 }),
+                ..Default::default()
             })
             .await;
         if let Err(status) = resumed {
