@@ -13,7 +13,7 @@ metadata:
   labels:
     workload: openshell-microvm
 spec:
-  replicas: 2
+  replicas: ${POOL_REPLICAS}
   sandboxClasses:
     - name: microvm
   workerImage: ${ATEWORKER_MICROVM_IMAGE}
