@@ -201,6 +201,10 @@ def supervisor_role():
         try:
             bundle = fetch(name, atespace, running)
         except urllib.error.HTTPError as e:
+            # A poll that the golden snapshot caught under way carries the
+            # golden actor's name. Its answer is not for this actor.
+            if read(f"{IDENTITY}/actor-name").strip() != name:
+                continue
             log(f"launch endpoint answered {e.code}; retrying")
             time.sleep(5)
             continue

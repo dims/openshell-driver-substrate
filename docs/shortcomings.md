@@ -185,9 +185,8 @@ upstream and what to fix first here.
    `launcher.py`); the lifecycle runs measured 2 to 4 s. A golden snapshot
    taken after a launcher read its name and before its poll reached the
    egress makes every sandbox of that template ask one time under the golden
-   actor's name: the endpoint answers 403 and the launcher waits 5 s. One
-   conformance run of about ten had such a golden snapshot, and each create
-   from that template took 6 s more.
+   actor's name. The endpoint answers 403, the launcher reads its name
+   again, and it asks again with no wait when the name changed.
 6. **Bundle store housekeeping.** One corrupt file under `state_dir` stops the
    driver from starting, `.json.tmp` leftovers are never removed, writes are
    not fsynced, and a bundle left by a crash between `DeleteActor` and
