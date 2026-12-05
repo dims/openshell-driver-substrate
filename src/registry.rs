@@ -7,6 +7,7 @@
 //! keep both. No file holds a secret.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -115,6 +116,13 @@ impl Registry {
     /// The file first, then the map, both under the lock: the map never
     /// holds what the disk does not.
     fn update(&self, actor: &str, change: impl FnOnce(&mut Entry)) -> std::io::Result<()> {
+        // A create writes here before Substrate checked the name.
+        if Path::new(actor).file_name() != Some(OsStr::new(actor)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{actor:?} is not a file name"),
+            ));
+        }
         let mut entries = self.lock();
         let before = entries.get(actor).cloned().unwrap_or_default();
         let mut entry = before.clone();
@@ -199,6 +207,26 @@ mod tests {
         let registry = Registry::open(dir.path().to_path_buf()).unwrap();
         assert_eq!(registry.names(), names(&[("kept", "kept")]));
         assert_eq!(registry.stopped(), set(&["kept"]));
+    }
+
+    #[test]
+    fn a_name_that_is_no_file_name_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::open(dir.path().join("sandboxes")).unwrap();
+        for actor in ["../outside", "a/b", "..", ""] {
+            for result in [
+                registry.put(actor, "name"),
+                registry.set_stopped(actor, true),
+            ] {
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    std::io::ErrorKind::InvalidInput,
+                    "{actor:?}"
+                );
+            }
+        }
+        assert!(!dir.path().join("outside.json").exists());
+        assert!(registry.names().is_empty() && registry.stopped().is_empty());
     }
 
     #[test]
