@@ -90,9 +90,8 @@ const LIST_PAGE_SIZE: i32 = 1000;
 const REASON_RUNNING: &str = "ContainerRunning";
 const REASON_STARTING: &str = "ContainerStarting";
 
-/// Generated tonic client for Substrate's `ateapi.Control` service. The
-/// proto lives at `proto/ateapi.proto` (vendored from
-/// `agent-substrate/substrate`); `build.rs` compiles it at build time.
+/// Generated tonic client for Substrate's `ateapi.Control` service.
+/// `build.rs` compiles it from the proto at the commit in `substrate.rev`.
 #[allow(
     clippy::all,
     clippy::pedantic,
