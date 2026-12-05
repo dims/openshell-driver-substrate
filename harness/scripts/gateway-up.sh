@@ -119,10 +119,8 @@ kubectl -n "$ATESPACE" create configmap ate-ca --from-file=ctb.crt="$DIR/ctb.crt
 step "configuration"
 render "$REPO/harness/gateway/gateway.toml.tmpl" > "$DIR/gateway.toml"
 render "$REPO/harness/gateway/driver.toml.tmpl" > "$DIR/driver.toml"
-render "$REPO/harness/gateway/template.yaml.tmpl" > "$DIR/template.yaml"
-render "$REPO/harness/gateway/egress-policy.yaml.tmpl" > "$DIR/egress-policy.yaml"
 kubectl -n "$ATESPACE" create configmap openshell-gateway-config --from-file=gateway.toml="$DIR/gateway.toml" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-kubectl -n "$ATESPACE" create configmap openshell-driver-config --from-file=driver.toml="$DIR/driver.toml" --from-file=template.yaml="$DIR/template.yaml" --from-file=egress-policy.yaml="$DIR/egress-policy.yaml" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl -n "$ATESPACE" create configmap openshell-driver-config --from-file=driver.toml="$DIR/driver.toml" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
 step "access policy"
 MEMBER=user:system:serviceaccount:${ATESPACE}:openshell-driver

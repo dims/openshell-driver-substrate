@@ -133,11 +133,6 @@ spec:
           image: ${DRIVER_IMAGE}
           args:
             - --bind-socket=/var/run/openshell-compute/driver/driver.sock
-            - --api-endpoint=api.ate-system.svc:443
-            - --api-tls-ca=/etc/ate/ctb.crt
-            - --api-tls-server-name=api.ate-system.svc
-            - --api-bearer-token-path=/var/run/secrets/ate/token
-            - --atespace=${ATESPACE}
             - --config=/etc/openshell-driver/driver.toml
           ports:
             - name: launch

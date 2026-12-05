@@ -176,45 +176,38 @@ pub fn parse(text: &str) -> Result<Config, String> {
 pub(crate) mod tests {
     use super::*;
 
-    /// A configuration with the values of the harness.
-    pub(crate) const EXAMPLE: &str = r#"
-state_dir = "/var/lib/openshell-driver"
-
-[substrate]
-atespace = "ate-openshell-microvm"
-worker_selector = { workload = "openshell-microvm" }
-
-[control]
-endpoint = "api.ate-system.svc:443"
-tls_ca_file = "/etc/ate/ctb.crt"
-tls_server_name = "api.ate-system.svc"
-bearer_token_file = "/var/run/secrets/ate/token"
-
-[images]
-runtime = "registry.example/runtime@sha256:r"
-default = "registry.example/default@sha256:d"
-
-[size]
-default = { cpu = "2", memory = "1Gi" }
-
-[network]
-launch_listen = "0.0.0.0:17790"
-launch_host = "openshell-driver.ate-openshell-microvm.svc.cluster.local"
-launch_port = 17790
-gateway_host = "openshell-gateway.ate-openshell-microvm.svc.cluster.local"
-gateway_port = 17670
-gateway_ca_file = "/etc/openshell-gateway-ca/ca.crt"
-egress = [{ host = "ollama.ate-openshell-microvm.svc.cluster.local", port = 11434 }]
-
-[tokens]
-issuer = "https://idp.ate-system.svc"
-audience = "openshell-driver-substrate"
-jwks_url = "https://idp.ate-system.svc/openid/v1/jwks"
-jwks_ca_file = "/etc/ate/ctb.crt"
-"#;
+    /// The harness's file, rendered as `gateway-up.sh` renders it.
+    pub(crate) fn example_text() -> String {
+        let mut text = include_str!("../harness/gateway/driver.toml.tmpl").to_string();
+        for (var, value) in [
+            ("ATESPACE", "ate-openshell-microvm"),
+            ("RUNTIME_IMAGE", "registry.example/runtime@sha256:r"),
+            ("DEFAULT_IMAGE", "registry.example/default@sha256:d"),
+            (
+                "LAUNCH_HOST",
+                "openshell-driver.ate-openshell-microvm.svc.cluster.local",
+            ),
+            ("LAUNCH_PORT", "17790"),
+            ("LAUNCH_AUDIENCE", "openshell-driver-substrate"),
+            (
+                "GATEWAY_HOST",
+                "openshell-gateway.ate-openshell-microvm.svc.cluster.local",
+            ),
+            ("GATEWAY_PORT", "17670"),
+            (
+                "MODEL_HOST",
+                "ollama.ate-openshell-microvm.svc.cluster.local",
+            ),
+            ("MODEL_PORT", "11434"),
+        ] {
+            text = text.replace(&format!("${{{var}}}"), value);
+        }
+        assert!(!text.contains("${"), "a variable is not rendered");
+        text
+    }
 
     pub(crate) fn example() -> Config {
-        parse(EXAMPLE).unwrap()
+        parse(&example_text()).unwrap()
     }
 
     #[test]
@@ -235,6 +228,7 @@ jwks_ca_file = "/etc/ate/ctb.crt"
 
     #[test]
     fn refuses_a_file_with_a_wrong_value() {
+        let text = example_text();
         for (what, from, to) in [
             ("an unknown key", "state_dir =", "state_dri ="),
             ("a missing group", "[tokens]", "[tokenz]"),
@@ -261,8 +255,8 @@ jwks_ca_file = "/etc/ate/ctb.crt"
                 "",
             ),
         ] {
-            assert!(EXAMPLE.contains(from), "{what}");
-            assert!(parse(&EXAMPLE.replace(from, to)).is_err(), "{what}");
+            assert!(text.contains(from), "{what}");
+            assert!(parse(&text.replace(from, to)).is_err(), "{what}");
         }
     }
 }

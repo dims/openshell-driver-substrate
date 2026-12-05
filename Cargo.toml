@@ -29,17 +29,14 @@ openshell-isolation-interface = { git = "https://github.com/ai-openshell/openshe
 clap = { version = "4", features = ["derive", "env"] }
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "fs", "net", "time", "sync", "signal"] }
 # rustls with aws-lc for the TLS to ate-api-server. The CA always comes from
-# --api-tls-ca, so no root store is needed.
+# the configuration file, so no root store is needed.
 tonic = { version = "0.14", features = ["transport", "tls-aws-lc"] }
 tonic-prost = "0.14"
 prost = "0.14"
 # Not named in src; the generated client uses it for Timestamp.
 prost-types = "0.14"
-# The configuration file: TOML, with ActorTemplate and EgressPolicy fragments
-# decoded from protojson YAML through the descriptor set build.rs writes.
-prost-reflect = { version = "0.16", features = ["serde"] }
+# The configuration file.
 serde = { version = "1", features = ["derive"] }
-serde_yaml_ng = "0.10"
 toml = "1"
 # Server reflection on the socket, so grpcurl needs no proto files.
 tonic-reflection = "=0.14.6"

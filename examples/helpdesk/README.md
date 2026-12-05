@@ -56,8 +56,8 @@ The model runs in the cluster because a Substrate egress rule names hosts,
 never addresses; the actors reach it as
 `ollama.<atespace>.svc.cluster.local`. The sandbox policy
 (`data.yaml.tmpl`) allows that one host, from python only, and the driver's
-egress rules (`harness/gateway/egress-policy.yaml.tmpl`) allow it on the
-Substrate side. A create with the model passes
+egress rules (`network.egress` in `harness/gateway/driver.toml.tmpl`) allow it
+on the Substrate side. A create with the model passes
 `--env OPENAI_BASE_URL=http://<host>:<port>/v1 --env HELPDESK_MODEL=<name>`.
 Knobs: `ATESPACE`, `MODEL_NAME` (`qwen2.5:1.5b`), `MODEL_PORT` (`11434`).
 

@@ -138,7 +138,7 @@ wait_phase alice Ready 180 || fail "alice did not reach Ready"
 echo "GATEWAY_SANDBOX_READY $(date -u +%H:%M:%SZ)"
 create bob || fail "create bob"
 wait_phase bob Ready 60 || fail "bob did not reach Ready"
-[ "$(worker_pod alice)" != "$(worker_pod bob)" ] || fail "alice and bob share a worker; the fragment should take a whole one"
+[ "$(worker_pod alice)" != "$(worker_pod bob)" ] || fail "alice and bob share a worker; a sandbox should take a whole one"
 
 step "exec and logs"
 os sandbox exec alice -- cat /etc/resolv.conf || fail exec

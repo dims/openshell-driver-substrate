@@ -21,11 +21,10 @@ use tokio_stream::StreamExt;
 use tonic::{Code, Request, Status};
 
 use crate::ateapi::{self, ActorState};
+use crate::config::{self, Config};
 use crate::fake::{CRASH_MESSAGE, FakeControl, Golden};
 use crate::watch::{POLL_INTERVAL, WatchStream};
-use crate::{
-    SubstrateComputeConfig, SubstrateComputeDriver, launch, registry, substrate, template,
-};
+use crate::{SubstrateComputeDriver, launch, registry, shape, substrate};
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -34,11 +33,8 @@ struct Fixture {
     driver: SubstrateComputeDriver,
 }
 
-fn config() -> SubstrateComputeConfig {
-    SubstrateComputeConfig {
-        egress_rules: vec![ateapi::EgressRule::default()],
-        ..Default::default()
-    }
+fn config() -> Config {
+    config::tests::example()
 }
 
 fn fixture() -> Fixture {
@@ -46,7 +42,13 @@ fn fixture() -> Fixture {
     let store = Arc::new(launch::BundleStore::open(dir.path().join("bundles")).unwrap());
     let registry = Arc::new(registry::Registry::open(dir.path().join("sandboxes")).unwrap());
     let fake = Arc::new(FakeControl::default());
-    let driver = SubstrateComputeDriver::new(config(), fake.clone(), store.clone(), registry);
+    let driver = SubstrateComputeDriver::new(
+        config(),
+        launch::Gateway::default(),
+        fake.clone(),
+        store.clone(),
+        registry,
+    );
     Fixture {
         _dir: dir,
         fake,
@@ -107,7 +109,12 @@ fn sandbox(id: &str) -> DriverSandbox {
 
 /// The template of every `sandbox()`.
 fn template_name() -> String {
-    template::name_for(&sandbox("any"), &config()).unwrap()
+    let config = config();
+    shape::name(&shape::template(
+        &config,
+        "img@sha256:abc",
+        config.size.default,
+    ))
 }
 
 fn has(sandbox: &DriverSandbox, r#type: &str, status: &str) -> bool {
@@ -251,14 +258,18 @@ async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_acto
     f.create("s1").await.unwrap();
     f.fake.take_calls();
 
-    // The operator changed the egress rules between the two creates.
-    let rules = vec![ateapi::EgressRule::default(); 2];
-    let config = SubstrateComputeConfig {
-        egress_rules: rules.clone(),
-        ..config()
-    };
+    // The operator let the workloads reach one more host between the two
+    // creates.
+    let mut config = config();
+    config.network.egress.push(config::EgressHost {
+        host: "model.example".to_string(),
+        port: 443,
+        tls: true,
+    });
+    let rules = shape::egress_rules(&config);
     let driver = SubstrateComputeDriver::new(
         config,
+        launch::Gateway::default(),
         f.fake.clone(),
         f.store.clone(),
         f.driver.registry.clone(),
@@ -317,7 +328,7 @@ async fn create_gives_up_on_the_golden_snapshot_after_the_timeout_and_keeps_the_
     let started = tokio::time::Instant::now();
     let err = f.create("s1").await.unwrap_err();
     assert_eq!(err.code(), Code::DeadlineExceeded);
-    let timeout = Duration::from_secs(config().template_ready_timeout_secs);
+    let timeout = Duration::from_secs(config().substrate.template_ready_timeout_secs);
     let waited = started.elapsed();
     assert!(
         waited > timeout && waited <= timeout + Duration::from_secs(2),
@@ -704,13 +715,17 @@ async fn ensure_workspace_creates_the_atespace_only_when_it_is_missing() {
         f.driver
             .ensure_workspace(Request::new(EnsureWorkspaceRequest::default()))
     };
+    let atespace = config().substrate.atespace;
     ensure().await.unwrap();
     assert_eq!(
         f.fake.take_calls(),
-        ["GetAtespace default", "CreateAtespace default"]
+        [
+            format!("GetAtespace {atespace}"),
+            format!("CreateAtespace {atespace}")
+        ]
     );
     ensure().await.unwrap();
-    assert_eq!(f.fake.take_calls(), ["GetAtespace default"]);
+    assert_eq!(f.fake.take_calls(), [format!("GetAtespace {atespace}")]);
 }
 
 #[tokio::test(start_paused = true)]

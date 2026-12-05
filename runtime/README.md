@@ -48,8 +48,7 @@ a non-loopback peer.
 ## The launcher
 
 One file, two roles, each the first process of its container, both with
-`LAUNCH_URL`, the driver's launch endpoint (`harness/gateway/template.yaml.tmpl`
-is the fragment the driver uses).
+`LAUNCH_URL`, the driver's launch endpoint (`src/shape.rs` builds the template).
 
 The supervisor role reads the actor's name and atespace from the `systemInfo`
 mount at `/run/ate`, long-polls `$LAUNCH_URL/v1/launch/<atespace>/<name>`
