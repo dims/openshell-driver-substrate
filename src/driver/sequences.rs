@@ -231,6 +231,14 @@ async fn create_waits_for_the_golden_snapshot_then_makes_the_actor_and_the_polic
 #[tokio::test]
 async fn create_records_the_name_before_the_actor_exists() {
     let f = fixture();
+    // The create ends at CreateActor: the name is on the disk before it.
+    f.fake
+        .fail_next("CreateActor", Status::unavailable("no connection"));
+    f.create("s1").await.unwrap_err();
+    assert_eq!(
+        f.driver.registry.names().get("s1").map(String::as_str),
+        Some("name-of-s1")
+    );
     // The create ends right after CreateActor: what a watch poll between
     // the two calls sees.
     f.fake
@@ -550,6 +558,19 @@ async fn start_stores_the_new_bundle_clears_the_mark_and_resumes() {
 }
 
 #[tokio::test]
+async fn start_records_the_name_of_a_sandbox_that_the_registry_does_not_hold() {
+    let f = fixture();
+    // An actor of this driver with no entry in the state directory.
+    f.fake
+        .add_actor("s1", &template_name(), ActorState::Suspended);
+    f.start("s1", "generation-2").await.unwrap();
+    assert_eq!(
+        f.driver.registry.names().get("s1").map(String::as_str),
+        Some("name-of-s1")
+    );
+}
+
+#[tokio::test]
 async fn start_finishes_a_suspend_or_a_revert_that_an_earlier_call_left_under_way() {
     for (state, finish) in [
         (ActorState::Suspending, "SuspendActor s1"),
@@ -647,6 +668,40 @@ async fn a_failed_delete_names_the_sandbox_to_the_watch_loops_and_keeps_the_bund
     assert_eq!(err.code(), Code::Unavailable);
     assert_eq!(deleting.try_recv().unwrap(), "s1");
     assert!(f.store.get("s1").await.is_some());
+}
+
+#[tokio::test]
+async fn reap_orphans_drops_the_bundle_and_the_name_of_an_actor_that_is_gone() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.create("s2").await.unwrap();
+    // s2 goes away with no delete through the driver.
+    substrate::ActorWriter::delete_actor(
+        &*f.fake,
+        ateapi::DeleteActorRequest {
+            actor: Some(ateapi::ObjectRef {
+                atespace: config().substrate.atespace,
+                name: "s2".to_string(),
+            }),
+            options: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    f.fake
+        .fail_next("ListActors", Status::unavailable("no connection"));
+    f.driver.reap_orphans().await.unwrap_err();
+    assert!(
+        f.store.get("s2").await.is_some(),
+        "a failed list drops nothing"
+    );
+
+    assert_eq!(f.driver.reap_orphans().await.unwrap(), 1);
+    assert!(f.store.get("s1").await.is_some());
+    assert!(f.store.get("s2").await.is_none());
+    let names = f.driver.registry.names();
+    assert_eq!(names.keys().collect::<Vec<_>>(), ["s1"]);
 }
 
 #[tokio::test]

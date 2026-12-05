@@ -361,12 +361,12 @@ mod tests {
     const IMAGE: &str = "registry.example/sandbox@sha256:s";
 
     /// `actual` is the text of the file `name` in `src/golden`. With
-    /// `UPDATE_GOLDEN` set, the test writes the file first.
+    /// `UPDATE_GOLDEN=1`, the test writes the file first.
     fn golden(name: &str, actual: &str) {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src/golden")
             .join(name);
-        if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        if std::env::var("UPDATE_GOLDEN").as_deref() == Ok("1") {
             std::fs::write(&path, actual).unwrap();
         }
         let expected = std::fs::read_to_string(&path).unwrap();
