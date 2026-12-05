@@ -467,6 +467,8 @@ fn a_sandbox_container_that_does_not_start_as_root_reports_it() {
             "127.0.0.53",
             "--private-dir",
             &path("private"),
+            "--public-dir",
+            &path("public"),
             "--workdir",
             &path("sandbox"),
         ],
