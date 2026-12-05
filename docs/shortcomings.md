@@ -176,7 +176,7 @@ upstream and what to fix first here.
    gateway adopts as their names (it takes the name from every snapshot, and
    a start waiting at that moment aborts). Ownership is
    by name: any actor of a template named `oshl-*` is reported as a sandbox
-   (`list_driver_actors`), and the driver's token holds `editor` on the whole
+   (`driver_actors`), and the driver's token holds `editor` on the whole
    atespace, in the same process that serves the launch endpoint.
 4. **The watch is a poll.** `watch_sandboxes` lists every page of the
    atespace every 2 s and diffs; cost grows with the atespace, a change
@@ -196,7 +196,10 @@ upstream and what to fix first here.
    writes are not fsynced (registry writes are), and a bundle left by a crash
    between `DeleteActor` and `remove` keeps its live secrets until the next
    driver start reaps it (`src/launch.rs`, `src/registry.rs`,
-   `delete_sandbox`, `reap_orphans`).
+   `delete_sandbox`, `reap_orphans`). The driver does not read the state
+   directory of a driver from before `state_dir/sandboxes`: such a sandbox
+   shows under its id, and a stopped one reads as a wait, until its next
+   `start` writes the name. The old `.stopped` files stay.
 
 ## Security
 
