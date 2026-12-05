@@ -7,12 +7,11 @@
 # Substrate-side suspend (a stop for the gateway), her worker's death (Error,
 # then stop and start), delete. bob: created after her from the same template
 # and untouched until the end. The agent is reached with `openshell sandbox
-# exec`. Needs
-# gateway-up.sh, examples/helpdesk/build.sh and two free workers. With
-# WITH_MODEL=1 the chats go to the model endpoint (examples/helpdesk/model-up.sh)
-# and the egress check expects it reachable too; without it the agent answers
-# on its own and the egress check is the refusal only. The last line printed
-# is GATEWAY_TEST_EXIT=<rc>.
+# exec`. Needs gateway-up.sh, examples/helpdesk/build.sh and two free workers.
+# With WITH_MODEL=1 the chats go to the model endpoint
+# (examples/helpdesk/model-up.sh) and the egress check expects it reachable
+# too; without it the agent answers on its own and the egress check is the
+# refusal only. The last line printed is GATEWAY_TEST_EXIT=<rc>.
 #
 #   harness/scripts/gateway-test.sh
 #
@@ -176,10 +175,16 @@ chat alice "Say hi in three words." || fail chat; expect_turns alice 1 || fail s
 step "a Substrate-side resume behind a stop: no agent gets a launch, the gateway stays Stopped"
 os sandbox stop alice || fail stop; wait_phase alice Stopped 60 || fail "stop phase"
 # Substrate ends the resume when its wakeup probe gives up, after 2 minutes.
-kubectl-ate resume actor -a "$ATESPACE" "${ID[alice]}" >/dev/null 2>&1 && fail "a resume that the gateway did not ask for started the sandbox"
+out=$(kubectl-ate resume actor -a "$ATESPACE" "${ID[alice]}" 2>&1) && fail "a resume that the gateway did not ask for started the sandbox"
+grep -q 'wakeup probe' <<<"$out" || fail "the resume failed for another reason: $out"
 wait_actor alice ACTOR_STATE_CRASHED 30 || fail "the actor is not crashed after the resume"
+# The gateway gets the crash from the driver, and its phase stays Stopped.
+for ((i = 0; i < 15; i++)); do
+  getj alice | jq -e '.phase == "Stopped" and any(.conditions[]?; .reason == "ContainerExited")' >/dev/null && break
+  sleep 2
+done
 phase alice
-[ "$(getj alice | jq -r '.phase // empty')" = "Stopped" ] || fail "the gateway left Stopped on a resume it did not ask for"
+[ "$i" -lt 15 ] || fail "the gateway does not show Stopped with the crash of the actor"
 os sandbox start alice || fail "start after the resume behind the gateway's back"
 wait_phase alice Ready 120 || fail "start phase"
 chat alice "Say hi again." || fail chat; expect_turns alice 1 || fail status
