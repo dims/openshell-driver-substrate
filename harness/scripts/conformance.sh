@@ -60,8 +60,8 @@ step "openshell-conformance at $OPENSHELL_VERSION"
 [ -d "$SRC/.git" ] || git clone -q https://github.com/ai-openshell/openshell.git "$SRC" || fail "the clone of OpenShell"
 git -C "$SRC" cat-file -e "$OPENSHELL_VERSION^{commit}" 2>/dev/null || git -C "$SRC" fetch -q origin
 git -C "$SRC" checkout -q --detach "$OPENSHELL_VERSION" || fail "no commit $OPENSHELL_VERSION in $SRC"
-cargo build -q --locked --manifest-path "$SRC/tests/suites/conformance/Cargo.toml" --bin openshell-conformance \
-  > "$OUT/build.log" 2>&1 || { tail -20 "$OUT/build.log"; fail "the build of openshell-conformance"; }
+cargo build -q --locked --manifest-path "$SRC/tests/suites/conformance/Cargo.toml" --target-dir "$SRC/tests/suites/conformance/target" \
+  --bin openshell-conformance > "$OUT/build.log" 2>&1 || { tail -20 "$OUT/build.log"; fail "the build of openshell-conformance"; }
 CONF=$SRC/tests/suites/conformance/target/debug/openshell-conformance
 
 step "gateway registration"
