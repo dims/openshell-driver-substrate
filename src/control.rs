@@ -109,7 +109,8 @@ impl Interceptor for AuthInterceptor {
     }
 }
 
-/// How long a TCP connect and a TLS handshake may take.
+/// How long a TCP connect may take. The TLS handshake is under the deadline
+/// of the call that dials.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The deadline of a call that reads or writes ate-api-server's store.
@@ -136,6 +137,20 @@ pub struct ApiControl {
 impl ApiControl {
     /// Reads the TLS files and dials nothing. Needs a tokio runtime.
     pub fn new(config: ApiConfig) -> Result<Self, SubstrateDriverError> {
+        // The rate of Substrate's own client (`internal/ateapiauth/client.go`).
+        Self::with_pings(config, Duration::from_secs(60), Duration::from_secs(10))
+    }
+
+    /// While a call waits, the channel sends an HTTP/2 ping each `interval`.
+    /// A connection that answers none in `timeout` is closed, and the next
+    /// call dials again. Without pings each call on a connection whose peer
+    /// is gone waits for its deadline, until the kernel gives the connection
+    /// up.
+    fn with_pings(
+        config: ApiConfig,
+        interval: Duration,
+        timeout: Duration,
+    ) -> Result<Self, SubstrateDriverError> {
         let tls = load_tls_config(&config)?;
         let invalid = |source| SubstrateDriverError::InvalidEndpoint {
             endpoint: config.endpoint.clone(),
@@ -144,7 +159,9 @@ impl ApiControl {
         let scheme = if tls.is_some() { "https" } else { "http" };
         let mut endpoint = Endpoint::from_shared(format!("{scheme}://{}", config.endpoint))
             .map_err(invalid)?
-            .connect_timeout(CONNECT_TIMEOUT);
+            .connect_timeout(CONNECT_TIMEOUT)
+            .http2_keep_alive_interval(interval)
+            .keep_alive_timeout(timeout);
         if let Some(tls) = tls {
             endpoint = endpoint.tls_config(tls).map_err(invalid)?;
         }
@@ -484,6 +501,42 @@ mod tests {
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status}");
         assert!(started.elapsed() >= api.worker_deadline);
+        held.abort();
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_answers_no_ping_is_closed_and_the_next_call_dials_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Accepts each connection and says nothing.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = silent.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        let held = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                held.push(silent.accept().await.unwrap());
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let config = ApiConfig {
+            endpoint: address.to_string(),
+            ..Default::default()
+        };
+        let ping = Duration::from_millis(50);
+        let mut api = ApiControl::with_pings(config, ping, ping).unwrap();
+        api.store_deadline = Duration::from_secs(5);
+
+        // The missing answer to the ping ends the call, long before its deadline.
+        let status = api
+            .get_actor(ateapi::GetActorRequest::default())
+            .await
+            .unwrap_err();
+        assert_ne!(status.code(), tonic::Code::DeadlineExceeded, "{status}");
+        api.get_actor(ateapi::GetActorRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
         held.abort();
     }
 
