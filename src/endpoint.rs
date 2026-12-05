@@ -315,7 +315,7 @@ mod tests {
     #[tokio::test]
     async fn only_the_token_of_a_sandbox_of_the_driver_gets_an_answer() {
         let fixture = fixture().await;
-        let _start = fixture.tickets.put("alice", "u1", launch("g1"));
+        let _start = fixture.tickets.put("alice", "u1", launch("g1")).unwrap();
         let question = Request::Ask {
             key: SecretKey::generate().public(),
         };
@@ -359,7 +359,7 @@ mod tests {
     #[tokio::test]
     async fn a_request_in_no_box_of_an_agent_gets_nothing_and_changes_nothing() {
         let fixture = fixture().await;
-        let _start = fixture.tickets.put("alice", "u1", launch("g2"));
+        let _start = fixture.tickets.put("alice", "u1", launch("g2")).unwrap();
         let token = fixture.idp.token(&claims());
         let question = Request::Ask {
             key: SecretKey::generate().public(),
@@ -398,7 +398,7 @@ mod tests {
     #[tokio::test]
     async fn a_request_of_an_agent_of_another_actor_gets_nothing_and_changes_nothing() {
         let fixture = fixture().await;
-        let _start = fixture.tickets.put("alice", "u1", launch("g2"));
+        let _start = fixture.tickets.put("alice", "u1", launch("g2")).unwrap();
         let token = fixture.idp.token(&claims());
         let question = Request::Ask {
             key: SecretKey::generate().public(),
@@ -433,7 +433,7 @@ mod tests {
     #[tokio::test]
     async fn a_question_gets_the_part_of_its_container_in_a_box_for_its_key() {
         let fixture = fixture().await;
-        let _start = fixture.tickets.put("alice", "u1", launch("g2"));
+        let _start = fixture.tickets.put("alice", "u1", launch("g2")).unwrap();
 
         let question = SecretKey::generate();
         let request = Request::Ask {
@@ -488,7 +488,7 @@ mod tests {
         ));
         assert_eq!(fixture.ask(Role::Sandbox).await, no_start);
         // A start that ended.
-        drop(fixture.tickets.put("alice", "u1", launch("g2")));
+        drop(fixture.tickets.put("alice", "u1", launch("g2")).unwrap());
         assert_eq!(fixture.ask(Role::Supervisor).await, no_start);
     }
 
@@ -732,7 +732,7 @@ mod tests {
         until("the agent listens", || agent.probe().is_some());
         assert_eq!(agent.probe(), Some(503));
 
-        let _start = fixture.tickets.put("alice", "u1", launch);
+        let _start = fixture.tickets.put("alice", "u1", launch).unwrap();
         agent.wake();
         let written = || {
             std::fs::read_to_string(&file)
