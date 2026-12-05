@@ -12,10 +12,12 @@ shopt -s inherit_errexit
 # records file mtimes, and a new digest means a new template. See --provenance below.
 export SOURCE_DATE_EPOCH=0
 REGISTRY=${REGISTRY:?e.g. localhost:5001}
-export OPENSHELL_VERSION=${OPENSHELL_VERSION:-a043bc5bbc873bdb503d7481e38aedf5239546a7}
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "${HERE}/../.." && pwd)
+# shellcheck source=harness/scripts/pins.sh
+. "$REPO/harness/scripts/pins.sh"
+export OPENSHELL_VERSION=${OPENSHELL_VERSION:-$OPENSHELL_REV}
 OUT=${REPO}/out
 CTX=${OUT}/helpdesk
 for t in docker go; do command -v "$t" >/dev/null || { echo "$t is not on PATH" >&2; exit 1; }; done

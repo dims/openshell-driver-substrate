@@ -169,7 +169,8 @@ Bumping the OpenShell pin in `Cargo.toml` is not a one-line change:
 `src/bundle.rs` builds `BoundaryConfig` and `SandboxRuntimeDescriptor` by
 hand and reads the gateway's `SandboxLaunchAuthentication`, and those types
 move between releases. Budget that work with every bump. The harness scripts
-default `OPENSHELL_VERSION` to the same commit, so move them together.
+read their default `OPENSHELL_VERSION` from that line
+(`harness/scripts/pins.sh`).
 
 ---
 
@@ -202,8 +203,9 @@ harness/scripts/kind-up.sh
 export PATH=${WORK:-$HOME/openshell-substrate}/bin:$PATH   # kubectl-ate, ahead of any older copy
 ```
 
-One command: it clones Substrate at `SUBSTRATE_REF` (default `upstream/main`)
-under `WORK` (default `$HOME/openshell-substrate`, which holds the clone,
+One command: it clones Substrate at `SUBSTRATE_REF` (default the commit in
+`substrate.rev`) under `WORK` (default `$HOME/openshell-substrate`, which
+holds the clone,
 `bin/` and `logs/`), builds `kubectl-ate`, creates the kind cluster and its
 registry at `localhost:5001`, installs `ate-system` with the micro-VM class
 (`ate-setup --kind deploy ate-system --sandbox-classes=microvm`, with the

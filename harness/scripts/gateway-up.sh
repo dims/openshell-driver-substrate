@@ -26,7 +26,9 @@ WORK=${WORK:-$HOME/openshell-substrate}
 DIR=$WORK/gateway
 REGISTRY=${REGISTRY:-localhost:5001}
 export ATESPACE=${ATESPACE:-ate-openshell-microvm}
-OPENSHELL_VERSION=${OPENSHELL_VERSION:-a043bc5bbc873bdb503d7481e38aedf5239546a7}
+# shellcheck source=harness/scripts/pins.sh
+. "$REPO/harness/scripts/pins.sh"
+OPENSHELL_VERSION=${OPENSHELL_VERSION:-$OPENSHELL_REV}
 OPENSHELL_REGISTRY=${OPENSHELL_REGISTRY:-quay.io/ai-openshell}
 GATEWAY_IMAGE_REF=$OPENSHELL_REGISTRY/gateway:$OPENSHELL_VERSION
 export GATEWAY_PORT=17670 GATEWAY_HEALTH_PORT=17671 LAUNCH_PORT=17790 LAUNCH_AUDIENCE=openshell-driver-substrate

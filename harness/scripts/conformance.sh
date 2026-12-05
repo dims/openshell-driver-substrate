@@ -23,7 +23,9 @@ set -u -o pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${WORK:-$HOME/openshell-substrate}
 export ATESPACE=${ATESPACE:-ate-openshell-microvm}
-OPENSHELL_VERSION=${OPENSHELL_VERSION:-a043bc5bbc873bdb503d7481e38aedf5239546a7}
+# shellcheck source=harness/scripts/pins.sh
+. "$REPO/harness/scripts/pins.sh"
+OPENSHELL_VERSION=${OPENSHELL_VERSION:-$OPENSHELL_REV}
 GW_PORT=${GATEWAY_LOCAL_PORT:-17670}
 NAME=substrate-kind
 PKI=$WORK/gateway/pki
