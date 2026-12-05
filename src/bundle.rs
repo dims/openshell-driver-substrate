@@ -125,7 +125,7 @@ pub fn build(
         verification_keys,
         listener: BoundaryListener::RuntimeInitiatedTlsTcp {
             authority: tls.server_name.clone(),
-            addresses: vec![CONTROL_ADDRESS],
+            addresses: vec![CONTROL_ADDRESS.into()],
             tls: SandboxTlsServerConfig {
                 certificate_chain_path: PathBuf::from(format!("{SANDBOX_DIR}/server.crt")),
                 private_key_path: PathBuf::from(format!("{SANDBOX_DIR}/server.key")),
@@ -148,7 +148,7 @@ pub fn build(
         workload_identity,
         transport: SandboxTransport::RuntimeInitiatedTcp {
             authority: tls.server_name.clone(),
-            listen_address: CONTROL_ADDRESS,
+            listen_address: CONTROL_ADDRESS.into(),
         },
         tls: SandboxTlsClientConfig {
             server_name: tls.server_name.clone(),

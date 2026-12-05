@@ -40,6 +40,7 @@ pub mod launch;
 pub mod layout;
 mod lifecycle;
 pub mod limits;
+pub mod plan;
 pub mod registry;
 pub mod shape;
 pub mod substrate;
