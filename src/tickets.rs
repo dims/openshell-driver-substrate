@@ -30,12 +30,18 @@ struct Actor {
 
 struct Ticket {
     launch: Launch,
-    /// The key that took each part. A part goes to one key, so a second
+    supervisor: Part,
+    sandbox: Part,
+}
+
+/// The part of a launch for one container.
+#[derive(Default)]
+struct Part {
+    /// The key that took the part. A part goes to one key, so a second
     /// holder of the actor's token gets none, and the start fails.
-    supervisor: Option<PublicKey>,
-    sandbox: Option<PublicKey>,
-    /// The supervisor of the launch listens. The sandbox dials it at its start.
-    supervisor_has: bool,
+    holder: Option<PublicKey>,
+    /// The holder said that its container runs the part.
+    runs: bool,
 }
 
 /// A start under way. Its ticket ends at the drop.
@@ -44,6 +50,16 @@ pub struct Start<'a> {
     tickets: &'a Tickets,
     name: String,
     generation: String,
+}
+
+impl Start<'_> {
+    /// The agent of each container said that it runs its part of the
+    /// launch. The sandbox gets its part after the supervisor runs its own.
+    pub fn taken(&self) -> bool {
+        let actors = self.tickets.lock();
+        let ticket = actors.get(&self.name).and_then(|a| a.ticket.as_ref());
+        ticket.is_some_and(|t| t.launch.generation == self.generation && t.sandbox.runs)
+    }
 }
 
 impl Drop for Start<'_> {
@@ -84,9 +100,8 @@ impl Tickets {
             uid: uid.to_string(),
             ticket: Some(Ticket {
                 launch,
-                supervisor: None,
-                sandbox: None,
-                supervisor_has: false,
+                supervisor: Part::default(),
+                sandbox: Part::default(),
             }),
             failed: None,
         };
@@ -123,22 +138,21 @@ impl Tickets {
         if actor.failed.is_some() {
             return Answer::Refused("a container of this start has no child");
         }
-        let (holder, manifest) = match role {
+        let (part, manifest) = match role {
             Role::Supervisor => (&mut ticket.supervisor, &ticket.launch.supervisor),
-            Role::Sandbox if !ticket.supervisor_has => return Answer::Reply(Reply::Wait),
+            // The sandbox dials the supervisor at its start.
+            Role::Sandbox if !ticket.supervisor.runs => return Answer::Reply(Reply::Wait),
             Role::Sandbox => (&mut ticket.sandbox, &ticket.launch.sandbox),
         };
-        if holder.as_ref().is_some_and(|first| first != key) {
+        if part.holder.as_ref().is_some_and(|first| first != key) {
             return Answer::Refused("this part of the start went to another key");
         }
-        if holder.is_some() && have == Some(ticket.launch.generation.as_str()) {
-            if role == Role::Supervisor {
-                ticket.supervisor_has = true;
-            }
+        if part.holder.is_some() && have == Some(ticket.launch.generation.as_str()) {
+            part.runs = true;
             return Answer::Reply(Reply::Keep);
         }
         // Again to the same key: its first reply can be lost.
-        *holder = Some(key.clone());
+        part.holder = Some(key.clone());
         Answer::Reply(Reply::Run(manifest.clone()))
     }
 
@@ -209,7 +223,7 @@ pub(crate) mod tests {
     #[test]
     fn the_sandbox_gets_its_part_after_the_supervisor_runs_its_own() {
         let (tickets, supervisor, sandbox) = (Tickets::default(), key(), key());
-        let _start = tickets.put("a", "u1", launch("g2"));
+        let start = tickets.put("a", "u1", launch("g2"));
         let ask = |role, have, key| tickets.ask("a", "u1", role, have, key);
 
         assert_eq!(ask(Role::Sandbox, Some("g1"), &sandbox), WAIT);
@@ -221,8 +235,19 @@ pub(crate) mod tests {
         assert_eq!(ask(Role::Sandbox, None, &sandbox), WAIT);
         assert_eq!(ask(Role::Supervisor, Some("g2"), &supervisor), KEEP);
         assert_eq!(ask(Role::Sandbox, None, &sandbox), run("g2", "sandbox"));
+        assert!(!start.taken());
         assert_eq!(ask(Role::Sandbox, Some("g2"), &sandbox), KEEP);
+        assert!(start.taken());
         assert_eq!(ask(Role::Supervisor, Some("g2"), &supervisor), KEEP);
+
+        // A later start of the actor: the agents take its launch only.
+        let later = tickets.put("a", "u1", launch("g3"));
+        for (role, key) in [(Role::Supervisor, &supervisor), (Role::Sandbox, &sandbox)] {
+            ask(role, Some("g2"), key);
+            assert_eq!(ask(role, Some("g3"), key), KEEP);
+        }
+        assert!(later.taken());
+        assert!(!start.taken());
     }
 
     #[test]

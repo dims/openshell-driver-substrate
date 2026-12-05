@@ -29,6 +29,9 @@ struct Fixture {
     fake: Arc<FakeControl>,
     tickets: Arc<Tickets>,
     driver: SubstrateComputeDriver,
+    /// The generation that the agents of an actor took at a wakeup, as
+    /// `<actor> <generation>`, oldest first.
+    took: Arc<Mutex<Vec<String>>>,
 }
 
 fn config() -> Config {
@@ -40,6 +43,15 @@ fn fixture() -> Fixture {
     let tickets = Arc::new(Tickets::default());
     let registry = Arc::new(registry::Registry::open(dir.path().join("sandboxes")).unwrap());
     let fake = Arc::new(FakeControl::default());
+    let took = Arc::new(Mutex::new(Vec::new()));
+    fake.at_wakeup({
+        let (tickets, took) = (tickets.clone(), took.clone());
+        move |name, uid| {
+            if let Some(generation) = agents(&tickets, name, uid) {
+                took.lock().unwrap().push(format!("{name} {generation}"));
+            }
+        }
+    });
     let driver = SubstrateComputeDriver::new(
         config(),
         plan::Gateway::default(),
@@ -53,7 +65,29 @@ fn fixture() -> Fixture {
         fake,
         tickets,
         driver,
+        took,
     }
+}
+
+/// What the two agents of an actor do at a wakeup, while a start is under
+/// way for it: each takes its part of the launch and says that it runs it.
+/// The generation of the launch.
+fn agents(tickets: &Tickets, name: &str, uid: &str) -> Option<String> {
+    let key = wire::SecretKey::generate().public();
+    let mut generation = None;
+    for role in [wire::Role::Supervisor, wire::Role::Sandbox] {
+        let Answer::Reply(wire::Reply::Run(manifest)) = tickets.ask(name, uid, role, None, &key)
+        else {
+            return None;
+        };
+        let have = Some(manifest.generation.as_str());
+        assert_eq!(
+            tickets.ask(name, uid, role, have, &key),
+            Answer::Reply(wire::Reply::Keep)
+        );
+        generation = Some(manifest.generation);
+    }
+    generation
 }
 
 fn sandbox(id: &str) -> DriverSandbox {
@@ -143,15 +177,9 @@ impl Fixture {
         self.driver.registry.stopped().contains(id)
     }
 
-    /// The generation that the supervisor's agent of actor `id` gets while
-    /// the next `ResumeActor` runs, when a start is under way for it.
-    fn asks_in_the_next_resume(&self, id: &'static str) -> Arc<Mutex<Option<String>>> {
-        let (tickets, got) = (self.tickets.clone(), Arc::new(Mutex::new(None)));
-        let seen = got.clone();
-        self.fake.before("ResumeActor", move |_| {
-            *seen.lock().unwrap() = generation_of(&tickets, id);
-        });
-        got
+    /// What the agents took since the last call.
+    fn take_took(&self) -> Vec<String> {
+        std::mem::take(&mut self.took.lock().unwrap())
     }
 
     fn state(&self, id: &str) -> Option<ActorState> {
@@ -191,7 +219,6 @@ async fn next_sandbox(events: &mut WatchStream) -> DriverSandbox {
 #[tokio::test]
 async fn create_makes_the_template_the_actor_and_the_policy_and_resumes_with_a_ticket() {
     let f = fixture();
-    let asked = f.asks_in_the_next_resume("s1");
     f.create("s1").await.unwrap();
 
     let t = template_name();
@@ -209,9 +236,9 @@ async fn create_makes_the_template_the_actor_and_the_policy_and_resumes_with_a_t
     assert!(!f.stopped("s1"));
     // The agents get the launch during the resume only, and the registry
     // keeps its generation.
-    let generation = asked.lock().unwrap().clone().unwrap();
+    let generation = f.driver.registry.generation("s1").unwrap();
     assert!(generation.starts_with("generation-1-"), "{generation}");
-    assert_eq!(f.driver.registry.generation("s1"), Some(generation));
+    assert_eq!(f.take_took(), [format!("s1 {generation}")]);
     assert_eq!(generation_of(&f.tickets, "s1"), None);
 }
 
@@ -515,14 +542,14 @@ async fn start_plans_a_new_launch_clears_the_mark_and_resumes() {
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
     f.fake.take_calls();
-    let asked = f.asks_in_the_next_resume("s1");
+    f.take_took();
     f.start("s1", "generation-2").await.unwrap();
     assert_eq!(f.fake.take_calls(), ["GetActor s1", "ResumeActor s1"]);
     assert_eq!(f.state("s1"), Some(ActorState::Running));
     assert!(!f.stopped("s1"));
-    let generation = asked.lock().unwrap().clone().unwrap();
+    let generation = f.driver.registry.generation("s1").unwrap();
     assert!(generation.starts_with("generation-2-"), "{generation}");
-    assert_eq!(f.driver.registry.generation("s1"), Some(generation));
+    assert_eq!(f.take_took(), [format!("s1 {generation}")]);
     assert_eq!(generation_of(&f.tickets, "s1"), None);
 }
 
@@ -552,6 +579,7 @@ async fn start_suspends_an_actor_that_runs_and_finishes_a_suspend_or_a_revert_un
         f.stop("s1").await.unwrap();
         f.fake.set_actor_state("s1", state);
         f.fake.take_calls();
+        f.take_took();
 
         f.start("s1", "generation-2").await.unwrap();
         assert_eq!(
@@ -560,7 +588,30 @@ async fn start_suspends_an_actor_that_runs_and_finishes_a_suspend_or_a_revert_un
         );
         assert_eq!(f.state("s1"), Some(ActorState::Running));
         assert!(!f.stopped("s1"));
+        let generation = f.driver.registry.generation("s1").unwrap();
+        assert_eq!(f.take_took(), [format!("s1 {generation}")], "{state:?}");
     }
+}
+
+#[tokio::test]
+async fn a_start_whose_launch_the_agents_did_not_take_fails_and_puts_the_mark_back() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    // An operator's resume right before the driver's: no wakeup comes.
+    f.fake.before("ResumeActor", |fake| {
+        fake.set_actor_state("s1", ActorState::Running);
+    });
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(
+        err.message(),
+        "actor s1 runs, and its agents did not take the launch of this start"
+    );
+    assert!(f.stopped("s1"));
+
+    f.start("s1", "generation-3").await.unwrap();
+    assert!(!f.stopped("s1"));
 }
 
 #[tokio::test]
@@ -603,13 +654,18 @@ async fn a_start_that_the_gateway_cancels_ends_its_ticket() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
-    let asked = f.asks_in_the_next_resume("s1");
+    // What an agent gets while the resume runs.
+    let (tickets, got) = (f.tickets.clone(), Arc::new(Mutex::new(None)));
+    f.fake.before("ResumeActor", {
+        let got = got.clone();
+        move |_| *got.lock().unwrap() = generation_of(&tickets, "s1")
+    });
     f.fake.hang_next_resume();
     // The gateway's deadline drops the call.
     tokio::time::timeout(Duration::from_secs(5), f.start("s1", "generation-2"))
         .await
         .unwrap_err();
-    assert!(asked.lock().unwrap().is_some());
+    assert!(got.lock().unwrap().is_some());
     assert_eq!(generation_of(&f.tickets, "s1"), None);
 }
 
