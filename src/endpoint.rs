@@ -574,11 +574,20 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(built.success(), "the agent builds");
-            let probe_port = TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
+            // The agent listens on each address, and macOS refuses that for
+            // a port that a socket of another user has.
+            let probe_port = loop {
+                let port = TcpListener::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port();
+                match TcpListener::bind(("0.0.0.0", port)) {
+                    Ok(_) => break port,
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+                    Err(e) => panic!("a listener on port {port} of each address: {e}"),
+                }
+            };
             let process = Command::new(format!("{target}/debug/openshell-substrate-agent"))
                 .arg(Role::Supervisor.name())
                 .args(["--endpoint", &format!("127.0.0.1:{endpoint}")])
