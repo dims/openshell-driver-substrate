@@ -344,7 +344,226 @@ pub(crate) fn test_bundle() -> Bundle {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::body::Body;
+    use axum::http::Request;
+    use jsonwebtoken::jwk::Jwk;
+    use jsonwebtoken::{EncodingKey, Header};
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
     use super::*;
+
+    const ISSUER: &str = "https://idp.test";
+    const AUDIENCE: &str = "openshell-driver";
+
+    /// A JWKS endpoint with one ES256 key, `k1`, and that key.
+    struct Idp {
+        key: EncodingKey,
+        jwks_url: String,
+        fetches: Arc<AtomicUsize>,
+    }
+
+    fn new_key() -> EncodingKey {
+        let pem = rcgen::KeyPair::generate().unwrap().serialize_pem();
+        EncodingKey::from_ec_pem(pem.as_bytes()).unwrap()
+    }
+
+    fn sign(key: &EncodingKey, kid: &str, claims: &Value) -> String {
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some(kid.to_string());
+        jsonwebtoken::encode(&header, claims, key).unwrap()
+    }
+
+    /// The claims of actor `ws/alice`, uid `u1`: the actor of `bundle()`.
+    fn claims() -> Value {
+        json!({
+            "iss": ISSUER,
+            "aud": AUDIENCE,
+            "exp": jsonwebtoken::get_current_timestamp() + 600,
+            "sub": "actor/ws/alice",
+            "actor.ate.dev": {"actorUID": "u1"},
+        })
+    }
+
+    fn with(claim: &str, value: Value) -> Value {
+        let mut claims = claims();
+        claims[claim] = value;
+        claims
+    }
+
+    impl Idp {
+        async fn start() -> Self {
+            let key = new_key();
+            let mut jwk = Jwk::from_encoding_key(&key, Algorithm::ES256).unwrap();
+            jwk.common.key_id = Some("k1".to_string());
+            let set = JwkSet { keys: vec![jwk] };
+            let fetches = Arc::new(AtomicUsize::new(0));
+            let counter = fetches.clone();
+            let app = Router::new().route(
+                "/jwks",
+                get(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let set = set.clone();
+                    async move { Json(set) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let jwks_url = format!("http://{}/jwks", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self {
+                key,
+                jwks_url,
+                fetches,
+            }
+        }
+
+        /// The JWKS URL is plain HTTP, so the CA is parsed and not used.
+        fn verifier(&self) -> ActorJwtVerifier {
+            let ca = rcgen::generate_simple_self_signed(vec!["idp.test".to_string()])
+                .unwrap()
+                .cert
+                .pem();
+            ActorJwtVerifier::new(
+                ISSUER.to_string(),
+                AUDIENCE.to_string(),
+                self.jwks_url.clone(),
+                ca.as_bytes(),
+            )
+            .unwrap()
+        }
+
+        fn token(&self, claims: &Value) -> String {
+            sign(&self.key, "k1", claims)
+        }
+    }
+
+    #[tokio::test]
+    async fn verifier_takes_the_idps_token_for_an_actor_and_refuses_every_other() {
+        let idp = Idp::start().await;
+        let verifier = idp.verifier();
+        assert_eq!(
+            verifier.verify(&idp.token(&claims())).await,
+            Ok(("ws/alice".to_string(), "u1".to_string()))
+        );
+
+        let mut no_uid = claims();
+        no_uid.as_object_mut().unwrap().remove("actor.ate.dev");
+        let mut hs256 = Header::new(Algorithm::HS256);
+        hs256.kid = Some("k1".to_string());
+        let hs256 =
+            jsonwebtoken::encode(&hs256, &claims(), &EncodingKey::from_secret(b"secret")).unwrap();
+        let no_kid =
+            jsonwebtoken::encode(&Header::new(Algorithm::ES256), &claims(), &idp.key).unwrap();
+        let expired = jsonwebtoken::get_current_timestamp() - 600;
+        for (token, refusal) in [
+            (
+                idp.token(&with("iss", json!("https://another.test"))),
+                "InvalidIssuer",
+            ),
+            (idp.token(&with("aud", json!("another"))), "InvalidAudience"),
+            (idp.token(&with("exp", json!(expired))), "ExpiredSignature"),
+            (
+                idp.token(&with("sub", json!("system:serviceaccount:ws:alice"))),
+                "is not an actor",
+            ),
+            (idp.token(&no_uid), "names no actor uid"),
+            (
+                idp.token(&with("actor.ate.dev", json!({"actorUID": ""}))),
+                "names no actor uid",
+            ),
+            (sign(&new_key(), "k1", &claims()), "InvalidSignature"),
+            (sign(&idp.key, "k2", &claims()), "unknown key k2"),
+            (hs256, "HS256 is not accepted"),
+            (no_kid, "token has no kid"),
+        ] {
+            let err = verifier.verify(&token).await.unwrap_err();
+            assert!(err.contains(refusal), "{refusal}: {err}");
+        }
+        // One key set served every token. The unknown key fetched no second
+        // one: the first is newer than JWKS_REFRESH_INTERVAL.
+        assert_eq!(idp.fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn launch_answers_only_the_actor_of_the_bundle_and_waits_for_a_new_generation() {
+        let idp = Idp::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(BundleStore::open(dir.path().to_path_buf()).unwrap());
+        store.put("alice", bundle("g1")).await.unwrap();
+        let app = router(Arc::new(LaunchService {
+            atespace: "ws".to_string(),
+            store: store.clone(),
+            verifier: idp.verifier(),
+        }));
+        let get = |path: &str, token: Option<&str>| {
+            let mut request = Request::builder().uri(path);
+            if let Some(token) = token {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            app.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+        let alice = idp.token(&claims());
+
+        for (path, token, status) in [
+            ("/v1/launch/ws/alice", None, StatusCode::UNAUTHORIZED),
+            (
+                "/v1/launch/ws/alice",
+                Some("not.a.token".to_string()),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "/v1/launch/ws/bob",
+                Some(alice.clone()),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "/v1/launch/other/alice",
+                Some(idp.token(&with("sub", json!("actor/other/alice")))),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "/v1/launch/ws/alice",
+                Some(idp.token(&with("actor.ate.dev", json!({"actorUID": "u2"})))),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let response = get(path, token.as_deref()).await.unwrap();
+            assert_eq!(response.status(), status, "{path}");
+        }
+
+        for path in ["/v1/launch/ws/alice", "/v1/launch/ws/alice?generation=g0"] {
+            let response = get(path, Some(&alice)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Bundle>(&body).unwrap(),
+                bundle("g1")
+            );
+        }
+
+        // The key set is in the verifier, so nothing below uses a socket.
+        tokio::time::pause();
+        let same = "/v1/launch/ws/alice?generation=g1";
+        let started = tokio::time::Instant::now();
+        let response = get(same, Some(&alice)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let waited = started.elapsed();
+        assert!(
+            waited >= LONG_POLL && waited < LONG_POLL + Duration::from_secs(1),
+            "{waited:?}"
+        );
+
+        let waiting = tokio::spawn(get(same, Some(&alice)));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        store.put("alice", bundle("g2")).await.unwrap();
+        let response = waiting.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(started.elapsed() < LONG_POLL * 2);
+    }
 
     pub(super) fn bundle(generation: &str) -> Bundle {
         Bundle {

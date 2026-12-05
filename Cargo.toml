@@ -64,3 +64,7 @@ protoc-bin-vendored = "3"
 tempfile = "3"
 # The paused clock, for the tests that wait on a poll or a deadline.
 tokio = { version = "1.53", features = ["test-util"] }
+# A signing key and a CA certificate for the launch endpoint's tests.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# `oneshot` on the launch router.
+tower = { version = "0.5", features = ["util"] }
