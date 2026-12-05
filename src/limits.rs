@@ -12,9 +12,15 @@ pub struct Size {
 }
 
 /// The size of a sandbox: its `cpu_limit` and `memory_limit` where the spec
-/// names them, `default` for the rest. Empty means not named.
-pub fn size(cpu_limit: &str, memory_limit: &str, default: Size) -> Result<Size, String> {
-    Ok(Size {
+/// names them, `default` for the rest. Empty means not named. A limit above
+/// `largest` is an error.
+pub fn size(
+    cpu_limit: &str,
+    memory_limit: &str,
+    default: Size,
+    largest: Size,
+) -> Result<Size, String> {
+    let size = Size {
         cpu_millicores: if cpu_limit.is_empty() {
             default.cpu_millicores
         } else {
@@ -25,7 +31,20 @@ pub fn size(cpu_limit: &str, memory_limit: &str, default: Size) -> Result<Size, 
         } else {
             memory_bytes(memory_limit).map_err(|e| format!("memory_limit {e}"))?
         },
-    })
+    };
+    if size.cpu_millicores > largest.cpu_millicores {
+        return Err(format!(
+            "cpu_limit {cpu_limit:?} is above the largest size, {} millicores",
+            largest.cpu_millicores
+        ));
+    }
+    if size.memory_bytes > largest.memory_bytes {
+        return Err(format!(
+            "memory_limit {memory_limit:?} is above the largest size, {} bytes",
+            largest.memory_bytes
+        ));
+    }
+    Ok(size)
 }
 
 fn digits(s: &str) -> bool {

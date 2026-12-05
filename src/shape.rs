@@ -151,6 +151,7 @@ pub fn request(sandbox: &DriverSandbox, sizes: &Sizes) -> Result<Request, Refusa
         resources.map_or("", |r| r.cpu_limit.trim()),
         resources.map_or("", |r| r.memory_limit.trim()),
         sizes.default,
+        sizes.largest,
     )
     .map_err(|e| Refusal::Invalid(format!("invalid sandbox spec: {e}")))?;
     Ok(Request {
@@ -484,9 +485,16 @@ mod tests {
                 ..sizes.default
             }
         );
-        let status = Status::from(with_limits("two", "").unwrap_err());
-        assert_eq!(status.code(), Code::InvalidArgument);
-        assert!(status.message().contains("cpu_limit \"two\""), "{status}");
+        for (cpu, memory, what) in [
+            ("two", "", "cpu_limit \"two\""),
+            ("2001m", "", "cpu_limit \"2001m\" is above the largest size"),
+            ("", "2Gi", "memory_limit \"2Gi\" is above the largest size"),
+        ] {
+            let status = Status::from(with_limits(cpu, memory).unwrap_err());
+            assert_eq!(status.code(), Code::InvalidArgument, "{what}");
+            assert!(status.message().contains(what), "{what}: {status}");
+        }
+        assert_eq!(with_limits("2", "1Gi").unwrap().size, sizes.largest);
     }
 
     #[test]

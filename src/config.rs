@@ -83,6 +83,9 @@ pub struct Sizes {
     /// quantities: `{ cpu = "2", memory = "1Gi" }`.
     #[serde(deserialize_with = "size")]
     pub default: Size,
+    /// The largest limits a spec may name.
+    #[serde(deserialize_with = "size")]
+    pub largest: Size,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -148,6 +151,12 @@ pub fn parse(text: &str) -> Result<Config, String> {
         if !image.contains("@sha256:") {
             return Err(format!("image {image:?} is not pinned by digest"));
         }
+    }
+    let (default, largest) = (config.size.default, config.size.largest);
+    if default.cpu_millicores > largest.cpu_millicores
+        || default.memory_bytes > largest.memory_bytes
+    {
+        return Err("size.default is above size.largest".to_string());
     }
     if config.substrate.worker_selector.is_empty() {
         return Err("substrate.worker_selector names no label".to_string());
@@ -242,7 +251,16 @@ pub(crate) mod tests {
                 "default@sha256:d",
                 "default:latest",
             ),
-            ("a size that is no quantity", "cpu = \"2\"", "cpu = \"two\""),
+            (
+                "a size that is no quantity",
+                "memory = \"1Gi\" }",
+                "memory = \"1Gib\" }",
+            ),
+            (
+                "a default size above the largest",
+                "default = { cpu = \"2\"",
+                "default = { cpu = \"4\"",
+            ),
             ("a port that is no port", "17670", "70000"),
             (
                 "an empty worker selector",
