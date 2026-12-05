@@ -147,6 +147,7 @@ impl Agent {
                 }
                 Err(e) => {
                     self.log(e);
+                    self.gate.give_up();
                     std::thread::sleep(RETRY);
                 }
             }

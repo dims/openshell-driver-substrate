@@ -6,7 +6,7 @@
 //! 200, and `ResumeActor` returns only after it. A request makes the agent ask
 //! the driver, and it gets 200 only when the driver's answer comes while it
 //! waits. So a request that no wakeup sent leaves nothing for the next
-//! wakeup.
+//! wakeup. A question that fails waits for the next request.
 
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -69,6 +69,11 @@ impl Gate {
         self.changed.notify_all();
     }
 
+    /// The question failed. The next request asks again.
+    pub fn give_up(&self) {
+        self.state().checking = false;
+    }
+
     /// Return when a request of the probe came, or after `limit`.
     pub fn wait(&self, limit: Duration) {
         let _ = self
@@ -128,5 +133,13 @@ mod tests {
         gate.wait(SHORT);
         assert!(begin.elapsed() >= SHORT);
         assert!(!gate.checking());
+
+        // A question that fails opens nothing and is not asked again.
+        assert!(!gate.probe(SHORT));
+        assert!(gate.checking());
+        gate.give_up();
+        assert!(!gate.checking());
+        assert!(!gate.probe(SHORT));
+        assert!(gate.checking());
     }
 }
