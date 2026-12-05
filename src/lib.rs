@@ -188,7 +188,7 @@ pub struct SubstrateComputeDriver {
     control: Arc<dyn Control>,
     /// Where the launch endpoint reads from.
     bundles: Arc<launch::BundleStore>,
-    /// The actors the gateway stopped or suspended, marked before the
+    /// The actors the gateway stopped, marked before the
     /// checkpoint, cleared before the next resume and by the delete. Any other
     /// suspension is Substrate's own and is reported as a wait, so the
     /// gateway keeps the sandbox's credentials for the supervisor's return.
@@ -294,8 +294,8 @@ impl SubstrateComputeDriver {
             .map_err(|e| Status::internal(format!("storing the bundle of {name}: {e}")))
     }
 
-    /// Stop and suspend both end with the actor SUSPENDED and its snapshot
-    /// in durable storage. A CRASHED actor cannot be checkpointed; RevertActor
+    /// A stop ends with the actor SUSPENDED and its snapshot in durable
+    /// storage. A CRASHED actor cannot be checkpointed; RevertActor
     /// puts it back at its last snapshot instead, which is the gateway's
     /// Error, Stop, Start recovery. A REVERTING actor is one whose revert an
     /// earlier call left under way, and only RevertActor finishes it. The
@@ -803,14 +803,15 @@ impl ComputeDriver for SubstrateComputeDriver {
         request: Request<GetCapabilitiesRequest>,
     ) -> Result<Response<GetCapabilitiesResponse>, Status> {
         use openshell_core::extension_protocol::{
-            COMPUTE_SUSPEND_RESUME, ExtensionFamily, extension_metadata, validate_gateway_metadata,
+            ExtensionFamily, extension_metadata, validate_gateway_metadata,
         };
         let extension = Some(extension_metadata(
             ExtensionFamily::Compute,
             "openshell-driver-substrate",
             env!("CARGO_PKG_VERSION"),
-            // Suspend and resume are Substrate's own verbs.
-            [COMPUTE_SUSPEND_RESUME.to_string()],
+            // No suspend-resume: the gateway's resume starts a new
+            // generation, which restarts the workload as a start does.
+            [],
         ));
         validate_gateway_metadata(
             ExtensionFamily::Compute,
@@ -1078,11 +1079,11 @@ impl ComputeDriver for SubstrateComputeDriver {
 
     async fn suspend_sandbox(
         &self,
-        request: Request<SuspendSandboxRequest>,
+        _request: Request<SuspendSandboxRequest>,
     ) -> Result<Response<SuspendSandboxResponse>, Status> {
-        let actor_name = require_actor_name(&request.into_inner().sandbox, "")?;
-        self.checkpoint(actor_name).await?;
-        Ok(Response::new(SuspendSandboxResponse::default()))
+        Err(Status::unimplemented(
+            "the substrate compute driver does not support sandbox suspend",
+        ))
     }
 
     async fn delete_sandbox(
@@ -1296,7 +1297,10 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(caps.driver_name, "substrate");
-        assert!(caps.extension.is_some());
+        assert_eq!(
+            caps.extension.unwrap().supported_capabilities,
+            [ExtensionFamily::Compute.contract_capability()]
+        );
         assert!(caps.resource_capabilities.is_some());
         assert!(caps.resource_admission_policy.starts_with("v1:"));
         assert_eq!(caps.default_image, "");

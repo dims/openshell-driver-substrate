@@ -134,11 +134,12 @@ the process; a launcher polls again.
 
 | ComputeDriver call | What the driver does |
 |---|---|
-| `get_capabilities` | Checks the gateway's extension metadata, names itself `substrate` and advertises `openshell.compute.suspend-resume`; `gateway_manages_lifecycle`, `supports_sandbox_authentication` and `driver_reports_runtime_readiness` are false; CPU and memory limits are supported, GPUs are not. |
+| `get_capabilities` | Checks the gateway's extension metadata, names itself `substrate` and advertises no capability beside the compute contract, so the gateway refuses `openshell sandbox suspend` and `resume`; `gateway_manages_lifecycle`, `supports_sandbox_authentication` and `driver_reports_runtime_readiness` are false; CPU and memory limits are supported, GPUs are not. |
 | `validate_sandbox_create` | Requires `spec.template.image` with an `@sha256:` digest (ate-api-server rejects an unpinned image; the check saves a round trip) and resource limits that parse as Kubernetes quantities; rejects GPU requests and `user_namespaces`. |
 | `create_sandbox` | Names the template, `ensure_ready` (below), `CreateActor` (an `AlreadyExists` for an actor of the same template is a retried create and is fine), one `GetActor` for the actor's template and uid, `CreateActorEgressPolicy` with the configured rules (before the first resume: the egress caches a missing policy; on a retried create, `GetActorEgressPolicy` and `UpdateActorEgressPolicy` put the configured rules into the policy that exists), the bundle from `spec.launch_authentication`, bound to the actor's uid, into the store, `ResumeActor` with that uid as its guard. Refused without launch authentication. |
 | `start_sandbox` | `GetActor` for the uid, the bundle of the new generation into the store, the stopped mark cleared, `ResumeActor` with that uid as its guard, which is a no-op on an actor Substrate already resumed. `Aborted` when the name has a later actor. |
-| `stop_sandbox`, `suspend_sandbox` | `GetActor`, the stopped mark set, a `.stopped` file next to the bundle, then `SuspendActor` with synchronous durability: checkpoint, upload, free the worker, keep the snapshot. A `CRASHED` actor gets `RevertActor` instead, back to its last snapshot, and so does a `REVERTING` one, whose revert an earlier call left under way. Each write carries the uid that the read saw, and the revert the version too, so a revert cannot discard the state of an actor that runs again. After `Aborted` the driver reads and decides one more time. |
+| `stop_sandbox` | `GetActor`, the stopped mark set, a `.stopped` file next to the bundle, then `SuspendActor` with synchronous durability: checkpoint, upload, free the worker, keep the snapshot. A `CRASHED` actor gets `RevertActor` instead, back to its last snapshot, and so does a `REVERTING` one, whose revert an earlier call left under way. Each write carries the uid that the read saw, and the revert the version too, so a revert cannot discard the state of an actor that runs again. After `Aborted` the driver reads and decides one more time. |
+| `suspend_sandbox` | Unimplemented. |
 | `delete_sandbox` | `DeleteActor`; Substrate deletes from any state. The bundle and the stopped mark are dropped. The template stays; other actors may share it. |
 | `get_sandbox`, `list_sandboxes` | `GetActor`; `ListActors` walked to the last page (1000 per page), keeping the actors of `oshl-` templates. The gateway's name for a sandbox comes from its bundle; the actor is named by the sandbox id. |
 | `watch_sandboxes` | Substrate has no watch RPC. The driver polls `ListActors` every 2 s, diffs against the last snapshot, and emits changed and deleted sandboxes. A running actor the gateway stopped, which Substrate resumed on its own, is suspended again from here. It stops when the gateway drops the stream or the driver gets SIGTERM. |
@@ -167,8 +168,8 @@ is written against the gateway's phase rules and pinned by a table test:
 |---|---|---|
 | RUNNING, not stopped by the gateway | `Ready=True` (ContainerRunning) | Ready |
 | RESUMING, REVERTING, not stopped by the gateway | `Bootstrapping=True`, `Ready=False` (ContainerStarting) | Provisioning; `Bootstrapping=True` is what lets a Stopped sandbox start |
-| SUSPENDING, after the gateway's stop or suspend | `Suspended=False` (PodTerminating, the reason the gateway reads as a stop in flight) | Provisioning |
-| RUNNING, RESUMING, REVERTING, SUSPENDED, after the gateway's stop or suspend and before its next start | `Suspended=True`, `Ready=False` (ContainerStopped) | Stopped, or Suspended after the gateway's own suspend, which its lifecycle controller keeps. A resume Substrate did on its own is undone within a watch tick |
+| SUSPENDING, after the gateway's stop | `Suspended=False` (PodTerminating, the reason the gateway reads as a stop in flight) | Provisioning |
+| RUNNING, RESUMING, REVERTING, SUSPENDED, after the gateway's stop and before its next start | `Suspended=True`, `Ready=False` (ContainerStopped) | Stopped. A resume Substrate did on its own is undone within a watch tick |
 | SUSPENDING, SUSPENDED, by Substrate alone | `Ready=False` (DependenciesNotReady) | Provisioning: the gateway keeps the credentials, and the supervisor's return after a Substrate resume makes it Ready again |
 | CRASHED | `Ready=False` (ContainerExited), the message with Substrate's crash reason | Error, on purpose: it needs `RevertActor` |
 | DELETING | `Ready=False` (ContainerStopped); the status `deleting` flag is set | Deleting |
@@ -343,7 +344,7 @@ stateDiagram-v2
   [*] --> SUSPENDED: CreateActor
   SUSPENDED --> RESUMING: ResumeActor (create_sandbox, start_sandbox)
   RESUMING --> RUNNING: restored
-  RUNNING --> SUSPENDING: SuspendActor (stop_sandbox, suspend_sandbox)
+  RUNNING --> SUSPENDING: SuspendActor (stop_sandbox)
   SUSPENDING --> SUSPENDED: checkpointed, worker freed
   RUNNING --> CRASHED: worker pod gone
   CRASHED --> REVERTING: RevertActor (stop_sandbox)
@@ -359,7 +360,7 @@ stateDiagram-v2
     after a gateway stop: Stopped, and suspended again
   end note
   note left of SUSPENDED
-    Stopped after the gateway's stop, Suspended after its suspend
+    Stopped after the gateway's stop
     Suspended=True, Ready=False (ContainerStopped)
     by Substrate alone: Provisioning
     Ready=False (DependenciesNotReady), credentials kept
@@ -382,9 +383,10 @@ checkpoint. If its worker pod disappears it is `CRASHED`; from there only
 allowed. The gateway sees `CRASHED` as Error; its `stop` makes the driver
 revert the actor, and the next `start` restores it.
 
-The gateway's own suspend (`openshell sandbox suspend`) goes through
-`suspend_sandbox` and shows as phase Suspended; `resume` and `start` mint a
-new generation and restore the actor. Inside, the launcher replaces the
+The gateway refuses its own suspend (`openshell sandbox suspend`): the
+driver does not advertise the capability, and `suspend_sandbox` answers
+Unimplemented. A `start` mints a
+new generation and restores the actor. Inside, the launcher replaces the
 supervisor and the sandbox, so the workload restarts: OpenShell (`main` of 2026-12-03) gives a
 new-generation supervisor no way onto a running sandbox (the sandbox keeps its
 first TLS identity and session id in memory, and `openshell-sandbox` does not

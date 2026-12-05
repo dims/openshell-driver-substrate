@@ -42,10 +42,12 @@ upstream and what to fix first here.
    last two), the spec's `sandbox_token`, `isolation_backend`, `tty` and
    `await_main_process_attachment`. Resource requests are ignored and the
    limits size the whole micro-VM, not a container.
-6. **No `openshell sandbox update`.** The driver advertises only
-   `openshell.compute.suspend-resume`; without
+6. **No `openshell sandbox update`, `suspend` or `resume`.** The driver
+   advertises no capability beside the compute contract. Without
    `openshell.compute.update-sandbox-configuration` the gateway refuses an
-   update of image, command or environment.
+   update of image, command or environment. Without
+   `openshell.compute.suspend-resume` it refuses a suspend: a resume would
+   restart the workload as a start does (Lifecycle 1).
 7. **Two egress policies, two owners.** Every actor gets the rules of the
    driver's `egress_policy_file` (`src/lib.rs`, `create_sandbox`), written
    once under the name `default` and never updated. The sandbox policy's
@@ -76,8 +78,8 @@ upstream and what to fix first here.
 
 ## Lifecycle
 
-1. **A resume through the gateway restarts the workload.** The gateway mints
-   a new generation for every `start` and `resume`; `openshell-sandbox` keeps
+1. **A start through the gateway restarts the workload.** The gateway mints
+   a new generation for every `start`; `openshell-sandbox` keeps
    its first identity in memory, checks the generation in every token and
    answers `SuspendBoundary` with Unimplemented; a dedicated supervisor has no
    takeover. The launcher therefore replaces both processes
@@ -97,10 +99,9 @@ upstream and what to fix first here.
    gateway restart or a transport error sees `PodTerminating` while the
    checkpoint runs and Stopped after it. If the RPC was lost before Substrate
    acted, the watch loop suspends the still-running actor as in item 2.
-4. **`start` ignores `resume`.** The gateway sends `resume=false` after a
-   stop and expects a fresh boot, `resume=true` after a suspend. The driver
-   restores the last checkpoint either way (`start_sandbox`), so guest state
-   from before a stop comes back.
+4. **`start` restores, it does not boot.** The gateway sends `resume=false`
+   after a stop and expects a fresh boot. The driver restores the last
+   checkpoint (`start_sandbox`), so guest state from before a stop comes back.
 5. **A Substrate-side suspend parks the sandbox in Provisioning.** The driver
    reports `Ready=False (DependenciesNotReady)` so the gateway keeps the
    credentials, but the gateway admits only `delete` in that phase and has no
@@ -117,13 +118,13 @@ upstream and what to fix first here.
    fix is `delete`.
 7. **No capacity handling, one retry.** `ResumeActor` returns
    `ResourceExhausted` when no worker has room; `Aborted` comes back for a
-   concurrent operation or a guard that does not match. A `stop` or a
-   `suspend` reads the actor and tries one more time after `Aborted`. The
+   concurrent operation or a guard that does not match. A `stop` reads the
+   actor and tries one more time after `Aborted`. The
    driver retries nothing else and does not queue. A `create` fails and the
    gateway compensates with `delete_sandbox`; a `start` fails with that
    error. The silent 180 s wait on a missing or full pool applies to the
    first create of a template only.
-8. **`suspend` and `stop` block on the upload.** `SuspendActor` runs with
+8. **`stop` blocks on the upload.** `SuspendActor` runs with
    synchronous durability (`src/lib.rs`, `checkpoint`), so the RPC lasts as
    long as the checkpoint of the whole guest memory takes to reach the object
    store, up to the 6 minutes of the driver's deadline for that call. The
