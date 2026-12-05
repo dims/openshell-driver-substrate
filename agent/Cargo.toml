@@ -11,8 +11,8 @@ license = "Apache-2.0"
 repository = "https://github.com/dims/openshell-driver-substrate"
 publish = false
 
-# Its own workspace: an image build needs these sources and this lock file
-# only, and none of the driver's dependencies.
+# Its own workspace: an image build needs these sources, the wire crate and
+# this lock file only, and none of the driver's dependencies.
 [workspace]
 
 [lib]
@@ -20,6 +20,7 @@ name = "agent"
 
 [dependencies]
 libc = "0.2"
+wire = { package = "openshell-substrate-wire", path = "../wire" }
 
 [dev-dependencies]
 tempfile = "3"
