@@ -7,9 +7,10 @@
 //! key of the question opens.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -22,6 +23,8 @@ use crate::tickets::{Answer, Tickets};
 
 /// The driver keeps this many characters of a report.
 const TEXT_LIMIT: usize = 1024;
+/// The driver reads this many bytes of a request. A message is much shorter.
+const BODY_LIMIT: usize = 64 * 1024;
 
 pub struct Endpoint {
     pub atespace: String,
@@ -45,8 +48,8 @@ const OTHER_ACTOR: Refusal = (
     "the token is of another actor of the name",
 );
 
-async fn agent(State(endpoint): State<Arc<Endpoint>>, headers: HeaderMap, body: Bytes) -> Response {
-    match endpoint.answer(&headers, &body).await {
+async fn agent(State(endpoint): State<Arc<Endpoint>>, headers: HeaderMap, body: Body) -> Response {
+    match endpoint.answer(&headers, body).await {
         Ok(body) => body.into_response(),
         Err(refusal) => refusal.into_response(),
     }
@@ -55,7 +58,7 @@ async fn agent(State(endpoint): State<Arc<Endpoint>>, headers: HeaderMap, body: 
 impl Endpoint {
     /// The body of the 200: the sealed reply to a question, and nothing to
     /// a report.
-    async fn answer(&self, headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, Refusal> {
+    async fn answer(&self, headers: &HeaderMap, body: Body) -> Result<Vec<u8>, Refusal> {
         let token = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
@@ -73,7 +76,13 @@ impl Endpoint {
             StatusCode::NOT_FOUND,
             "the driver has no sandbox for the actor",
         ))?;
-        match Request::from_json(body) {
+        // Only now: the driver reads nothing from another sender.
+        let body = axum::body::to_bytes(body, BODY_LIMIT);
+        let body = tokio::time::timeout(Duration::from_secs(10), body)
+            .await
+            .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "the request did not come"))?
+            .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "the request is too long"))?;
+        match Request::from_json(&body) {
             Ok(Request::Ask { role, have, key }) => {
                 let reply = match self.tickets.ask(name, &uid, role, have.as_deref(), &key) {
                     Answer::Reply(reply) => reply,
@@ -134,9 +143,9 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
-    use axum::body::Body;
+    use axum::body::Bytes;
     use axum::http::{HeaderValue, Request as HttpRequest};
     use serde_json::json;
     use tower::ServiceExt;
@@ -185,6 +194,10 @@ mod tests {
 
     impl Fixture {
         async fn post(&self, token: Option<&str>, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+            self.send(token, Body::from(body)).await
+        }
+
+        async fn send(&self, token: Option<&str>, body: Body) -> (StatusCode, Vec<u8>) {
             let mut request = HttpRequest::post(wire::PATH);
             if let Some(token) = token {
                 request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
@@ -192,7 +205,7 @@ mod tests {
             let response = self
                 .app
                 .clone()
-                .oneshot(request.body(Body::from(body)).unwrap())
+                .oneshot(request.body(body).unwrap())
                 .await
                 .unwrap();
             let status = response.status();
@@ -352,6 +365,45 @@ mod tests {
             failed().unwrap(),
             "the agent's request: the message has version 2 and this side has version 1"
         );
+    }
+
+    /// A body that never comes.
+    fn no_body() -> Body {
+        Body::from_stream(tokio_stream::pending::<std::io::Result<Bytes>>())
+    }
+
+    #[tokio::test]
+    async fn the_driver_reads_a_short_request_of_its_sandbox_only() {
+        let fixture = fixture().await;
+        let token = fixture.idp.token(&claims());
+        for (token, status) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("not.a.token".to_string()), StatusCode::UNAUTHORIZED),
+            (
+                Some(fixture.idp.token(&with("sub", json!("actor/ws/bob")))),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let answer = fixture.send(token.as_deref(), no_body());
+            let (answer, _) = tokio::time::timeout(Duration::from_secs(5), answer)
+                .await
+                .expect("the driver waits for no body");
+            assert_eq!(answer, status, "{token:?}");
+        }
+
+        let long = vec![b' '; BODY_LIMIT + 1];
+        assert_eq!(
+            fixture.post(Some(&token), long).await.0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        // The keys of the IdP are there: the clock stops for the wait.
+        tokio::time::pause();
+        let answer = fixture.send(Some(&token), no_body());
+        let (answer, _) = tokio::time::timeout(Duration::from_secs(60), answer)
+            .await
+            .expect("the wait for a body has an end");
+        assert_eq!(answer, StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(fixture.tickets.failed("alice", "u1"), None);
     }
 
     /// The agent binary of `agent/` in the supervisor role, in a process
