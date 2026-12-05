@@ -61,7 +61,7 @@ impl Runs {
 /// A request that got no 200.
 struct NotTaken {
     text: String,
-    /// The driver refused the request, and refuses it the next time: 4xx.
+    /// A 4xx: the driver or the egress refused the request.
     refused: bool,
 }
 
@@ -121,7 +121,7 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
     let mut last = String::new();
     loop {
         // The driver holds a report in memory, so it goes again. One that
-        // got no answer of the driver goes again soon.
+        // got no answer or a 5xx goes again soon.
         let pause = match agent.post(&report) {
             Ok(_) => {
                 last.clear();

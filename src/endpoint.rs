@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use wire::{Manifest, Request, Role, SecretKey};
 
-use crate::jwt::ActorJwtVerifier;
+use crate::jwt::{self, ActorJwtVerifier};
 use crate::keys;
 use crate::registry::Registry;
 use crate::tickets::{Answer, Tickets};
@@ -74,10 +74,20 @@ impl Endpoint {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or((StatusCode::UNAUTHORIZED, "the request has no bearer token"))?;
-        let (actor, uid) = self.verifier.verify(token).await.map_err(|err| {
-            // The text has parts of the token: no line of its own in the log.
-            tracing::warn!(?err, "agent request with a token that is refused");
-            (StatusCode::UNAUTHORIZED, "the token is refused")
+        let (actor, uid) = self.verifier.verify(token).await.map_err(|err| match err {
+            jwt::Error::Token(err) => {
+                // The text has parts of the token: no line of its own in
+                // the log.
+                tracing::warn!(?err, "agent request with a token that is refused");
+                (StatusCode::UNAUTHORIZED, "the token is refused")
+            }
+            jwt::Error::Keys(err) => {
+                tracing::warn!(?err, "agent request that the driver has no keys for");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the driver has no keys of the IdP",
+                )
+            }
         })?;
         let name = actor
             .strip_prefix(&self.atespace)
@@ -226,7 +236,10 @@ mod tests {
     }
 
     async fn fixture() -> Fixture {
-        let idp = Idp::start().await;
+        fixture_of(Idp::start().await)
+    }
+
+    fn fixture_of(idp: Idp) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(Registry::open(dir.path().to_path_buf()).unwrap());
         registry.put("alice", "name-of-alice").unwrap();
@@ -516,6 +529,16 @@ mod tests {
             failed().unwrap().starts_with("the agent's request: "),
             "{:?}",
             failed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_gets_503_when_the_keys_of_the_idp_do_not_come() {
+        let fixture = fixture_of(Idp::start().await.down());
+        let token = fixture.idp.token(&claims());
+        assert_eq!(
+            fixture.post(Some(&token), Vec::new()).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
         );
     }
 

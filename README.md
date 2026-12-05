@@ -438,7 +438,7 @@ the sandbox container has its part and waits for the supervisor's listener,
 `generation <id>: process <pid>` when it started a child, the text of a
 question that failed
 (`the lookup of <host>`, `the request to <host>`, `<host> answered 401`,
-`403`, `404` or `409` with the driver's reason, or a reply that is for
+`403`, `404`, `409` or `503` with the driver's reason, or a reply that is for
 another container), `the child ended (<status>)`, and `the report: <why>`
 when a report got no 200. A text that repeats is one line.
 An agent asks again one second after a question that failed. The driver logs `part
