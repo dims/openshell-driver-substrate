@@ -22,9 +22,9 @@ use tonic::{Code, Request, Status};
 
 use crate::ateapi::{self, ActorState};
 use crate::fake::{CRASH_MESSAGE, FakeControl, Golden};
+use crate::watch::{POLL_INTERVAL, WatchStream};
 use crate::{
-    SubstrateComputeConfig, SubstrateComputeDriver, WATCH_POLL_INTERVAL, WatchStream, launch,
-    registry, template,
+    SubstrateComputeConfig, SubstrateComputeDriver, launch, registry, substrate, template,
 };
 
 struct Fixture {
@@ -659,7 +659,7 @@ async fn list_walks_every_page_and_scopes_the_atespace() {
         page(vec![actor("b")], ""),
     ]);
 
-    let actors = crate::list_atespace_actors(&fake, "ws").await.unwrap();
+    let actors = substrate::list_atespace_actors(&fake, "ws").await.unwrap();
     let names: Vec<&str> = actors
         .iter()
         .map(|a| a.metadata.as_ref().unwrap().name.as_str())
@@ -773,7 +773,7 @@ async fn watch_suspends_again_an_actor_resumed_behind_the_gateways_stop() {
     // An operator's resume.
     f.fake.set_actor_state("s1", ActorState::Running);
     f.fake.take_calls();
-    tokio::time::sleep(WATCH_POLL_INTERVAL * 2).await;
+    tokio::time::sleep(POLL_INTERVAL * 2).await;
 
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
     assert!(f.stopped("s1"));
@@ -800,7 +800,7 @@ async fn watch_does_not_suspend_a_later_actor_of_the_name_on_the_read_of_the_ear
         fake.add_actor("s1", &t, ActorState::Running);
     });
     // One poll: the next one reads the later actor and suspends it.
-    tokio::time::sleep(WATCH_POLL_INTERVAL * 3 / 2).await;
+    tokio::time::sleep(POLL_INTERVAL * 3 / 2).await;
 
     assert_eq!(f.state("s1"), Some(ActorState::Running));
 }
