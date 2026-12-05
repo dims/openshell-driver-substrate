@@ -289,11 +289,30 @@ impl FromStr for SecretKey {
     }
 }
 
+/// The points of low order, as libsodium lists them. A box to one of them
+/// has one of a few keys, which everybody can make.
+const LOW_ORDER: [&str; 7] = [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+];
+
 impl FromStr for PublicKey {
     type Err = String;
 
-    fn from_str(hex: &str) -> Result<Self, String> {
-        key_bytes(hex).map(|bytes| Self(bytes.into()))
+    fn from_str(digits: &str) -> Result<Self, String> {
+        let bytes = key_bytes(digits)?;
+        // X25519 does not read the top bit.
+        let mut point = bytes;
+        point[31] &= 0x7f;
+        if LOW_ORDER.contains(&hex(&point).as_str()) {
+            return Err("the key is a point of low order".to_string());
+        }
+        Ok(Self(bytes.into()))
     }
 }
 
@@ -389,6 +408,45 @@ mod tests {
             assert!(bad.parse::<PublicKey>().is_err(), "{bad:?}");
             assert!(bad.parse::<SecretKey>().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_point_of_low_order_is_no_key() {
+        // The number of keys that the boxes from eight keys to `point` have.
+        let keys = |point: [u8; 32]| {
+            let to = PublicKey(point.into());
+            let mut boxes: Vec<Vec<u8>> = Vec::new();
+            for digit in 1..=8 {
+                let from = SecretKey([digit; 32].into());
+                if !boxes.iter().any(|b| unboxed(b, &to, &from).is_some()) {
+                    boxes.push(boxed(b"a launch", &to, &from));
+                }
+            }
+            boxes.len()
+        };
+        assert_eq!(keys(key_bytes(PUBLIC).unwrap()), 8);
+        for point in LOW_ORDER {
+            let mut bytes = key_bytes(point).unwrap();
+            // X25519 does not read the top bit.
+            for top in [0, 0x80] {
+                bytes[31] |= top;
+                assert_eq!(
+                    hex(&bytes).parse::<PublicKey>().unwrap_err(),
+                    "the key is a point of low order"
+                );
+                assert!(keys(bytes) <= 4, "{point}");
+            }
+        }
+        // The key of a question too.
+        let json = format!(
+            r#"{{"version":4,"body":{{"ask":{{"have":null,"key":"{}"}}}}}}"#,
+            LOW_ORDER[2]
+        );
+        let refused = decode::<Request>(json.as_bytes()).unwrap_err();
+        assert!(
+            refused.starts_with("the key is a point of low order"),
+            "{refused}"
+        );
     }
 
     #[test]
