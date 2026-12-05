@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use clap::Parser;
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
-use openshell_driver_substrate::{ApiControl, SubstrateComputeDriver, config, launch, registry};
+use openshell_driver_substrate::{
+    ApiControl, SubstrateComputeDriver, bundle, config, launch, registry,
+};
 
 #[derive(Parser)]
 #[command(name = "openshell-driver-substrate")]
@@ -47,7 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = config::parse(&read(&args.config)?)
         .map_err(|e| format!("{}: {e}", args.config.display()))?;
     let network = &config.network;
-    let gateway = launch::Gateway {
+    let gateway = bundle::Gateway {
         endpoint: format!("https://{}:{}", network.gateway_host, network.gateway_port),
         tls_ca_pem: network.gateway_ca_file.as_deref().map(read).transpose()?,
         tls_server_name: Some(network.gateway_host.clone()),

@@ -8,7 +8,7 @@
 //! when it is newer than the generation the launcher already has, or 204
 //! after a long poll.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,43 +19,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use jsonwebtoken::jwk::{Jwk, JwkSet};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::sync::{Mutex, watch};
 
+use crate::bundle::Bundle;
 use crate::jwt;
 
 const LONG_POLL: Duration = Duration::from_secs(20);
-
-/// What a sandbox needs to start or to take new credentials: the files for
-/// each container and where the gateway is. Every generation restarts the
-/// supervisor and the sandbox, a resume included: the sandbox keeps its
-/// first identity in memory and takes no later generation.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct Bundle {
-    pub generation: String,
-    pub epoch: u64,
-    pub gateway: Gateway,
-    /// What the supervisor is told it serves, and how loud it is.
-    pub sandbox_id: String,
-    pub sandbox_name: String,
-    /// The incarnation this bundle is for; a token for another gets 403.
-    pub actor_uid: String,
-    pub log_level: String,
-    /// File name to contents for the supervisor container.
-    pub supervisor: BTreeMap<String, String>,
-    /// File name to contents for the sandbox container.
-    pub sandbox: BTreeMap<String, String>,
-    /// `OPENSHELL_MAIN_PROCESS_SPEC` for the supervisor, when the spec names
-    /// a command.
-    pub main_process_spec: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct Gateway {
-    pub endpoint: String,
-    pub tls_ca_pem: Option<String>,
-    pub tls_server_name: Option<String>,
-}
 
 /// Bundles by actor name, kept on disk under `dir` so a driver restart
 /// loses none.
@@ -517,13 +487,13 @@ mod tests {
         Bundle {
             generation: generation.to_string(),
             epoch: 1,
-            gateway: Gateway::default(),
+            gateway: crate::bundle::Gateway::default(),
             sandbox_id: "alice".to_string(),
             sandbox_name: "alice".to_string(),
             actor_uid: "u1".to_string(),
             log_level: "info".to_string(),
-            supervisor: BTreeMap::from([("auth.json".to_string(), "{}".to_string())]),
-            sandbox: BTreeMap::new(),
+            supervisor: [("auth.json".to_string(), "{}".to_string())].into(),
+            sandbox: Default::default(),
             main_process_spec: None,
         }
     }

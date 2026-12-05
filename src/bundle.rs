@@ -19,8 +19,40 @@ use openshell_sandbox_backend::boundary_protocol::{
     generate_sandbox_tls_material,
 };
 
-use crate::launch::{Bundle, Gateway};
+use serde::{Deserialize, Serialize};
+
 use crate::layout::{ACTOR_UID_FILE, CONTROL_ADDRESS, IDENTITY_DIR, SANDBOX_DIR, SANDBOX_UID};
+
+/// What a sandbox needs to start or to take new credentials: the files for
+/// each container and where the gateway is. Every generation restarts the
+/// supervisor and the sandbox, a resume included: the sandbox keeps its
+/// first identity in memory and takes no later generation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Bundle {
+    pub generation: String,
+    pub epoch: u64,
+    pub gateway: Gateway,
+    /// What the supervisor is told it serves, and how loud it is.
+    pub sandbox_id: String,
+    pub sandbox_name: String,
+    /// The incarnation this bundle is for; a token for another gets 403.
+    pub actor_uid: String,
+    pub log_level: String,
+    /// File name to contents for the supervisor container.
+    pub supervisor: BTreeMap<String, String>,
+    /// File name to contents for the sandbox container.
+    pub sandbox: BTreeMap<String, String>,
+    /// `OPENSHELL_MAIN_PROCESS_SPEC` for the supervisor, when the spec names
+    /// a command.
+    pub main_process_spec: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Gateway {
+    pub endpoint: String,
+    pub tls_ca_pem: Option<String>,
+    pub tls_server_name: Option<String>,
+}
 
 /// The actor UID as the systemInfo volume writes it in the sandbox container;
 /// the sandbox refuses a bundle whose claim does not match it.

@@ -24,7 +24,7 @@ use crate::ateapi::{self, ActorState};
 use crate::config::{self, Config};
 use crate::fake::{CRASH_MESSAGE, FakeControl, Golden};
 use crate::watch::{POLL_INTERVAL, WatchStream};
-use crate::{SubstrateComputeDriver, launch, registry, shape, substrate};
+use crate::{SubstrateComputeDriver, bundle, launch, registry, shape, substrate};
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -44,7 +44,7 @@ fn fixture() -> Fixture {
     let fake = Arc::new(FakeControl::default());
     let driver = SubstrateComputeDriver::new(
         config(),
-        launch::Gateway::default(),
+        bundle::Gateway::default(),
         fake.clone(),
         store.clone(),
         registry,
@@ -269,7 +269,7 @@ async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_acto
     let rules = shape::egress_rules(&config);
     let driver = SubstrateComputeDriver::new(
         config,
-        launch::Gateway::default(),
+        bundle::Gateway::default(),
         f.fake.clone(),
         f.store.clone(),
         f.driver.registry.clone(),
