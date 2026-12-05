@@ -489,13 +489,11 @@ mod tests {
 
         // A wakeup that is no start of the driver: the child stays.
         drop(first_start);
-        assert_eq!(agent.probe(), Some(503));
         agent.wake();
         assert!(runs(first));
 
         // The next start: a new child.
         let _second_start = start("g2");
-        assert_eq!(agent.probe(), Some(503));
         agent.wake();
         let second = child("g2");
         assert!(!runs(first));

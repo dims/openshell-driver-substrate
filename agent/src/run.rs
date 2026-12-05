@@ -33,6 +33,9 @@ const RETRY: Duration = Duration::from_secs(1);
 /// Between two reports of the same failure.
 const REPORT: Duration = Duration::from_secs(30);
 const LISTEN_POLL: Duration = Duration::from_millis(50);
+/// A request of the probe waits this long for the driver's answer. Substrate
+/// gives a request 250 ms (`internal/wakeupprobe`).
+const HOLD: Duration = Duration::from_millis(100);
 
 /// What the container runs.
 enum Child {
@@ -77,7 +80,7 @@ pub fn run(mut args: Args) -> io::Result<Infallible> {
     let gate = Arc::new(Gate::default());
     probe::serve(listener, {
         let gate = gate.clone();
-        move |_path| (if gate.probe() { 200 } else { 503 }, String::new())
+        move |_path| (if gate.probe(HOLD) { 200 } else { 503 }, String::new())
     });
     let mut agent = Agent {
         args,

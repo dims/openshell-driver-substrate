@@ -3,73 +3,77 @@
 
 //! The gate: what the wakeup probe gets. Substrate asks the probe of a
 //! container at each wakeup of the actor, again and again until the first
-//! 200, and `ResumeActor` returns only after it. So a request after a 200 is
-//! the start of the next wakeup.
+//! 200, and `ResumeActor` returns only after it. A request makes the agent ask
+//! the driver, and it gets 200 only when the driver's answer comes while it
+//! waits. So a request that no wakeup sent leaves nothing for the next
+//! wakeup.
 
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum State {
-    /// A wakeup is under way. The agent asks the driver, and the probe gets 503.
-    Checking,
-    /// The container runs what the driver holds. The next request gets 200.
-    Ready,
-    /// The wakeup is over.
-    Idle,
+struct State {
+    /// The agent asks the driver.
+    checking: bool,
+    /// The times the driver said that the container runs what it holds.
+    opened: u64,
 }
 
 pub struct Gate {
     state: Mutex<State>,
-    wakeup: Condvar,
+    changed: Condvar,
 }
 
 impl Default for Gate {
     /// The first start of the process is a wakeup.
     fn default() -> Self {
         Self {
-            state: Mutex::new(State::Checking),
-            wakeup: Condvar::new(),
+            state: Mutex::new(State {
+                checking: true,
+                opened: 0,
+            }),
+            changed: Condvar::new(),
         }
     }
 }
 
 impl Gate {
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+    fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("no holder of the state panics")
     }
 
-    /// One request of the probe. True is 200.
-    pub fn probe(&self) -> bool {
+    /// One request of the probe. It waits for `open`, for `hold` at most.
+    /// True is 200.
+    pub fn probe(&self, hold: Duration) -> bool {
         let mut state = self.state();
-        match *state {
-            State::Checking => false,
-            State::Ready => {
-                *state = State::Idle;
-                true
-            }
-            State::Idle => {
-                *state = State::Checking;
-                self.wakeup.notify_all();
-                false
-            }
+        let before = state.opened;
+        if !state.checking {
+            state.checking = true;
+            self.changed.notify_all();
         }
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, hold, |state| state.opened == before)
+            .expect("no holder of the state panics");
+        state.opened != before
     }
 
     pub fn checking(&self) -> bool {
-        *self.state() == State::Checking
+        self.state().checking
     }
 
     /// The driver said that the container runs what it holds.
     pub fn open(&self) {
-        *self.state() = State::Ready;
+        let mut state = self.state();
+        state.checking = false;
+        state.opened += 1;
+        self.changed.notify_all();
     }
 
-    /// Return at the next wakeup, or after `limit`.
+    /// Return when a request of the probe came, or after `limit`.
     pub fn wait(&self, limit: Duration) {
         let _ = self
-            .wakeup
-            .wait_timeout_while(self.state(), limit, |state| *state != State::Checking)
+            .changed
+            .wait_timeout_while(self.state(), limit, |state| !state.checking)
             .expect("no holder of the state panics");
     }
 }
@@ -81,46 +85,48 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn one_wakeup_gets_one_200_and_the_next_request_starts_a_wakeup() {
-        let gate = Gate::default();
-        assert!(gate.checking());
-        assert!(!gate.probe());
-        assert!(!gate.probe());
-        gate.open();
-        assert!(!gate.checking());
-        assert!(gate.probe());
-        assert!(!gate.checking());
+    const SHORT: Duration = Duration::from_millis(20);
+    /// Much longer than a test.
+    const LONG: Duration = Duration::from_secs(10);
 
-        assert!(!gate.probe());
+    #[test]
+    fn a_request_gets_200_from_an_answer_that_comes_while_it_waits() {
+        let gate = Arc::new(Gate::default());
         assert!(gate.checking());
-        assert!(!gate.probe());
+        assert!(!gate.probe(SHORT));
+        // No request waits: the answer leaves nothing for the next one.
         gate.open();
-        assert!(gate.probe());
+        assert!(!gate.checking());
+        assert!(!gate.probe(SHORT));
+        assert!(gate.checking());
+        gate.open();
+
+        let begin = Instant::now();
+        let request = {
+            let gate = gate.clone();
+            std::thread::spawn(move || gate.probe(LONG))
+        };
+        // The wait ends when the request waits.
+        gate.wait(LONG);
+        assert!(gate.checking());
+        gate.open();
+        assert!(request.join().unwrap());
+        assert!(!gate.checking());
+        assert!(begin.elapsed() < LONG / 2);
     }
 
     #[test]
-    fn a_wait_ends_at_a_wakeup() {
-        let gate = Arc::new(Gate::default());
-        gate.open();
-        assert!(gate.probe());
-
-        let begin = Instant::now();
-        gate.wait(Duration::from_millis(20));
-        assert!(begin.elapsed() >= Duration::from_millis(20));
-        assert!(!gate.checking());
-
-        let probe = {
-            let gate = gate.clone();
-            std::thread::spawn(move || gate.probe())
-        };
-        // Much longer than the test: the wait ends on the probe's request.
-        let begin = Instant::now();
-        gate.wait(Duration::from_secs(10));
-        assert!(gate.checking());
-        assert!(!probe.join().unwrap());
+    fn a_wait_ends_at_its_limit_when_no_request_comes() {
+        let gate = Gate::default();
         // A wakeup is under way: the wait returns at once.
-        gate.wait(Duration::from_secs(10));
-        assert!(begin.elapsed() < Duration::from_secs(5));
+        let begin = Instant::now();
+        gate.wait(LONG);
+        assert!(begin.elapsed() < LONG / 2);
+
+        gate.open();
+        let begin = Instant::now();
+        gate.wait(SHORT);
+        assert!(begin.elapsed() >= SHORT);
+        assert!(!gate.checking());
     }
 }
