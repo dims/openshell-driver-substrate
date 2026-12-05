@@ -346,8 +346,8 @@ needs a change upstream and what to fix first here.
    runs and 503 at any other time, and the agent sends nothing to the driver
    for it. The listener
    serves one connection at a time. A 503 holds it for 100 ms
-   (`agent/src/run.rs`), and a client that sends nothing for 2 s
-   (`agent/src/probe.rs`).
+   (`agent/src/run.rs`), and a client that sends nothing for 2 s, or longer
+   when it sends a byte before the end of each 2 s (`agent/src/probe.rs`).
 6. **A removed IdP key verifies for up to five minutes.** The JWKS cache is
    fetched again after that age or on an unknown `kid`, and a cold cache during
    an IdP outage holds the verifier's lock for the 10 s HTTP timeout per
