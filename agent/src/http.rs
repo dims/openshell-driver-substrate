@@ -19,6 +19,18 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
+impl Response {
+    /// The first 200 bytes of the body on one line, for the log: the sender
+    /// of a refusal is not always the driver.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body[..self.body.len().min(200)])
+            .trim()
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
+    }
+}
+
 /// POST `body` to `path` at `address`, for the host name `host`.
 pub fn post(address: SocketAddrV4, host: &str, path: &str, body: &[u8]) -> io::Result<Response> {
     let mut stream = TcpStream::connect_timeout(&address.into(), CONNECT_TIMEOUT)?;
@@ -103,6 +115,20 @@ mod tests {
     use std::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn the_log_gets_the_start_of_a_refusal_on_one_line() {
+        let text = |body: &[u8]| {
+            let (status, body) = (404, body.to_vec());
+            Response { status, body }.text()
+        };
+        assert_eq!(text(b"no start of the actor\n"), "no start of the actor");
+        assert_eq!(
+            text(b"refused\r\nagent[supervisor] generation 7\x1b[2J"),
+            "refused  agent[supervisor] generation 7 [2J"
+        );
+        assert_eq!(text(&[b'x'; 5000]).len(), 200);
+    }
 
     #[test]
     fn the_body_has_the_length_that_the_answer_names() {

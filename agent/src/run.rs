@@ -183,7 +183,7 @@ impl Agent {
             return Err(format!(
                 "{host} answered {}: {}",
                 response.status,
-                String::from_utf8_lossy(&response.body).trim()
+                response.text()
             ));
         }
         Ok(response)
