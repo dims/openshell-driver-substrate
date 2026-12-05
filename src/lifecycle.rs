@@ -18,7 +18,7 @@ pub(crate) enum Call {
 }
 
 /// A start ends with the actor RUNNING and its agents on the launch of the
-/// start. The agents take a launch at a wakeup, and ResumeActor does nothing
+/// start. The agents take a launch at their boot, and ResumeActor does nothing
 /// on a RUNNING actor, so that one is suspended first. ResumeActor starts a
 /// SUSPENDED actor and goes on with a RESUMING one. Substrate refuses it in
 /// any other state, so a CRASHED actor goes back to its last snapshot first:
@@ -35,8 +35,9 @@ pub(crate) fn start(state: ActorState) -> &'static [Call] {
 /// A stop ends with the actor SUSPENDED and its snapshot in durable storage.
 /// A CRASHED actor cannot be checkpointed. RevertActor puts it back at its
 /// last snapshot instead, which is the gateway's Error, Stop, Start recovery.
-/// Substrate refuses SuspendActor on a RESUMING actor, so a stop fails until
-/// the wakeup of the actor ends.
+/// Substrate refuses SuspendActor and RevertActor on a RESUMING actor, so a
+/// stop of one fails. A resume whose call ended with no result leaves the
+/// actor RESUMING, and only a start goes on with it.
 pub(crate) fn stop(state: ActorState) -> &'static [Call] {
     match state {
         ActorState::Crashed | ActorState::Reverting => &[Call::Revert],

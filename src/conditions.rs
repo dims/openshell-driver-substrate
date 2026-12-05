@@ -153,7 +153,7 @@ fn actor_state_conditions(
             "Ready",
             "False",
             REASON_STARTING,
-            "actor is being restored",
+            "actor is booting",
         )],
         Reverting => vec![condition(
             "Ready",
