@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Two sandboxes through the stock gateway, start to finish. alice: create to
 # Ready, exec and logs, the agent's egress allow-list, a chat, a suspend that
-# the gateway refuses, stop and start, a Substrate-side resume behind a stop,
-# a gateway pod restart behind a stop, a Substrate-side suspend and resume with the
-# workload's memory kept, her worker's death (Error, then stop and start),
-# delete. bob: created after her from the same template and untouched
+# the gateway refuses, stop and start, a Substrate-side resume behind a stop
+# (it fails, and the gateway stays Stopped), a gateway pod restart behind a
+# stop, a Substrate-side suspend (a stop for the gateway), her worker's death
+# (Error, then stop and start), delete. bob: created after her from the same template and untouched
 # until the end. The agent is reached with `openshell sandbox exec`. Needs
 # gateway-up.sh, examples/helpdesk/build.sh and two free workers. With
 # WITH_MODEL=1 the chats go to the model endpoint (examples/helpdesk/model-up.sh)
@@ -167,17 +167,16 @@ os sandbox stop alice || fail stop; wait_phase alice Stopped 60 || fail "stop ph
 os sandbox start alice || fail start; wait_phase alice Ready 120 || fail "start phase"
 chat alice "Say hi in three words." || fail chat; expect_turns alice 1 || fail status
 
-step "a Substrate-side resume behind a stop: the driver undoes it, the gateway stays Stopped"
+step "a Substrate-side resume behind a stop: no agent gets a launch, the gateway stays Stopped"
 os sandbox stop alice || fail stop; wait_phase alice Stopped 60 || fail "stop phase"
-kubectl-ate resume actor -a "$ATESPACE" "${ID[alice]}" >/dev/null 2>&1 || fail "kubectl-ate resume"
-# The watch loop suspends it again within a tick, so RUNNING may be gone before a poll sees it.
-wait_actor alice 'ACTOR_STATE_RUNNING|ACTOR_STATE_SUSPENDING' 60 || fail "the actor did not resume"
-wait_actor alice ACTOR_STATE_SUSPENDED 90 || fail "the driver did not suspend the actor again"
+# Substrate ends the resume when its wakeup probe gives up, after 2 minutes.
+kubectl-ate resume actor -a "$ATESPACE" "${ID[alice]}" >/dev/null 2>&1 && fail "a resume that the gateway did not ask for started the sandbox"
+wait_actor alice ACTOR_STATE_CRASHED 30 || fail "the actor is not crashed after the resume"
 phase alice
 [ "$(getj alice | jq -r '.phase // empty')" = "Stopped" ] || fail "the gateway left Stopped on a resume it did not ask for"
 os sandbox start alice || fail "start after the resume behind the gateway's back"
 wait_phase alice Ready 120 || fail "start phase"
-chat alice "Say hi again." || fail chat
+chat alice "Say hi again." || fail chat; expect_turns alice 1 || fail status
 
 step "a gateway pod restart behind a stop"
 os sandbox stop alice || fail stop; wait_phase alice Stopped 60 || fail "stop phase"
@@ -188,14 +187,13 @@ wait_phase alice Stopped 60 || fail "the restarted gateway does not show Stopped
 os sandbox start alice || fail "start after the restart"; wait_phase alice Ready 180 || fail "start phase"
 chat alice "One more line, please." || fail chat; expect_turns alice 1 || fail status
 
-step "a Substrate-side suspend and resume: the gateway waits, the memory stays"
+step "a Substrate-side suspend: the gateway shows Stopped, and a start boots the sandbox"
 kubectl-ate suspend actor -a "$ATESPACE" --mode sync "${ID[alice]}" >/dev/null 2>&1 || fail "kubectl-ate suspend"
 wait_actor alice ACTOR_STATE_SUSPENDED 30 || fail "the actor is not suspended"
-wait_phase alice Provisioning 30 || fail "the gateway does not wait for a sandbox that Substrate suspended"
+wait_phase alice Stopped 30 || fail "the gateway does not show Stopped for a sandbox that Substrate suspended"
 phase alice
-kubectl-ate resume actor -a "$ATESPACE" "${ID[alice]}" >/dev/null 2>&1 || fail "kubectl-ate resume"
-wait_phase alice Ready 90 || fail "the gateway did not return to Ready after the Substrate-side resume"
-expect_turns alice 1 || fail "memory lost across the Substrate suspend"
+os sandbox start alice || fail "start after the Substrate-side suspend"; wait_phase alice Ready 120 || fail "start phase"
+expect_turns alice 0 || fail "the start did not boot a new workload"
 
 step "bob was never involved: Ready again once his supervisor reconnected to the restarted gateway"
 wait_phase bob Ready 120 || fail "bob did not return to Ready after the gateway restart"
