@@ -62,3 +62,5 @@ protoc-bin-vendored = "3"
 
 [dev-dependencies]
 tempfile = "3"
+# The paused clock, for the tests that wait on a poll or a deadline.
+tokio = { version = "1.53", features = ["test-util"] }

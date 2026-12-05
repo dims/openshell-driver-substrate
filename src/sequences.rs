@@ -1,0 +1,582 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The driver's sequences against the fake Substrate: the calls a gateway
+//! request makes, their order, and what the driver keeps.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use openshell_core::jwt::{
+    CredentialEpoch, SandboxLaunchAuthentication, SecretJwt, SessionRotation,
+    SessionVerificationKey, SupervisorAuthBundle,
+};
+use openshell_core::proto::compute::v1::{
+    CreateSandboxRequest, DeleteSandboxRequest, DriverSandbox, DriverSandboxSpec,
+    DriverSandboxTemplate, EnsureWorkspaceRequest, GetSandboxRequest, ListSandboxesRequest,
+    StartSandboxRequest, StopSandboxRequest, SuspendSandboxRequest, WatchSandboxesRequest,
+    compute_driver_server::ComputeDriver, watch_sandboxes_event::Payload,
+};
+use tokio_stream::StreamExt;
+use tonic::{Code, Request, Status};
+
+use crate::ateapi::{self, ActorState};
+use crate::fake::{FakeControl, Golden};
+use crate::{
+    SubstrateComputeConfig, SubstrateComputeDriver, WATCH_POLL_INTERVAL, WatchStream, launch,
+    template,
+};
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    fake: Arc<FakeControl>,
+    store: Arc<launch::BundleStore>,
+    driver: SubstrateComputeDriver,
+}
+
+fn config() -> SubstrateComputeConfig {
+    SubstrateComputeConfig {
+        egress_rules: vec![ateapi::EgressRule::default()],
+        ..Default::default()
+    }
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(launch::BundleStore::open(dir.path().to_path_buf()).unwrap());
+    let fake = Arc::new(FakeControl::default());
+    let driver = SubstrateComputeDriver::new(config(), fake.clone(), store.clone());
+    Fixture {
+        _dir: dir,
+        fake,
+        store,
+        driver,
+    }
+}
+
+/// What the gateway sends with a create or a start, as
+/// openshell-driver-docker's tests build it.
+fn launch_authentication(generation: &str) -> Vec<u8> {
+    serde_json::to_vec(&SandboxLaunchAuthentication {
+        supervisor: SupervisorAuthBundle {
+            session_id: openshell_core::SandboxSessionId::new(),
+            runtime_generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
+                generation,
+            )
+            .unwrap(),
+            session_rotation: SessionRotation::new(1).unwrap(),
+            auth_epoch: CredentialEpoch::new(1).unwrap(),
+            gateway_token: SecretJwt::parse("gateway.token.value").unwrap(),
+            gateway_expires_at: i64::MAX,
+            sandbox_token: SecretJwt::parse("sandbox.token.value").unwrap(),
+            sandbox_expires_at: i64::MAX,
+            ssh_host_private_key: None,
+            traces_otlp_headers: None,
+            ocsf_otlp_headers: None,
+            agent_otlp_headers: None,
+            otlp_tls: Vec::new(),
+            traces_otlp_tls: None,
+            ocsf_otlp_tls: None,
+            agent_otlp_tls: None,
+        },
+        gateway_id: "gateway-test".to_string(),
+        verification_keys: vec![SessionVerificationKey {
+            key_id: "test-key".to_string(),
+            public_key_pem: b"public-key".to_vec(),
+        }],
+    })
+    .unwrap()
+}
+
+fn sandbox(id: &str) -> DriverSandbox {
+    DriverSandbox {
+        id: id.to_string(),
+        name: format!("name-of-{id}"),
+        spec: Some(DriverSandboxSpec {
+            template: Some(DriverSandboxTemplate {
+                image: "img@sha256:abc".to_string(),
+                ..Default::default()
+            }),
+            launch_authentication: launch_authentication("generation-1"),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// The template of every `sandbox()`.
+fn template_name() -> String {
+    template::name_for(&sandbox("any"), &config()).unwrap()
+}
+
+fn has(sandbox: &DriverSandbox, r#type: &str, status: &str) -> bool {
+    sandbox
+        .status
+        .as_ref()
+        .unwrap()
+        .conditions
+        .iter()
+        .any(|c| c.r#type == r#type && c.status == status)
+}
+
+impl Fixture {
+    async fn create(&self, id: &str) -> Result<(), Status> {
+        let request = CreateSandboxRequest {
+            sandbox: Some(sandbox(id)),
+        };
+        self.driver.create_sandbox(Request::new(request)).await?;
+        Ok(())
+    }
+
+    async fn stop(&self, id: &str) -> Result<(), Status> {
+        let request = StopSandboxRequest {
+            sandbox_id: id.to_string(),
+            ..Default::default()
+        };
+        self.driver.stop_sandbox(Request::new(request)).await?;
+        Ok(())
+    }
+
+    async fn start(&self, id: &str, generation: &str) -> Result<(), Status> {
+        let request = StartSandboxRequest {
+            sandbox_id: id.to_string(),
+            launch_authentication: launch_authentication(generation),
+            sandbox: Some(sandbox(id)),
+            ..Default::default()
+        };
+        self.driver.start_sandbox(Request::new(request)).await?;
+        Ok(())
+    }
+
+    async fn delete(&self, id: &str) -> Result<bool, Status> {
+        let request = DeleteSandboxRequest {
+            sandbox_id: id.to_string(),
+            ..Default::default()
+        };
+        let response = self.driver.delete_sandbox(Request::new(request)).await?;
+        Ok(response.into_inner().deleted)
+    }
+
+    async fn watch(&self) -> WatchStream {
+        self.driver
+            .watch_sandboxes(Request::new(WatchSandboxesRequest {}))
+            .await
+            .unwrap()
+            .into_inner()
+    }
+
+    fn stopped(&self, id: &str) -> bool {
+        self.driver.stopped_set().contains(id)
+    }
+
+    fn state(&self, id: &str) -> Option<ActorState> {
+        self.fake.actor_state(id)
+    }
+}
+
+/// The next event of a watch. The paused clock moves while the test waits.
+async fn next(events: &mut WatchStream) -> Payload {
+    tokio::time::timeout(Duration::from_secs(60), events.next())
+        .await
+        .expect("no watch event in 60 s")
+        .expect("the watch ended")
+        .expect("the watch failed")
+        .payload
+        .unwrap()
+}
+
+async fn next_sandbox(events: &mut WatchStream) -> DriverSandbox {
+    match next(events).await {
+        Payload::Sandbox(event) => event.sandbox.unwrap(),
+        other => panic!("not a sandbox event: {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn create_waits_for_the_golden_snapshot_then_makes_the_actor_and_the_policy_and_resumes() {
+    let f = fixture();
+    f.fake.set_golden(Golden::ReadyAfter(1));
+    f.create("s1").await.unwrap();
+
+    let t = template_name();
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            format!("CreateActorTemplate {t}"),
+            format!("GetActorTemplate {t}"),
+            format!("GetActorTemplate {t}"),
+            "CreateActor s1".to_string(),
+            "GetActor s1".to_string(),
+            "CreateActorEgressPolicy s1".to_string(),
+            "ResumeActor s1".to_string(),
+        ]
+    );
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
+    let bundle = f.store.get("s1").await.unwrap();
+    assert_eq!(
+        (bundle.actor_uid.as_str(), bundle.generation.as_str()),
+        ("uid-1", "generation-1")
+    );
+    assert!(!f.stopped("s1"));
+}
+
+#[tokio::test]
+async fn create_again_resumes_its_actor_and_refuses_the_actor_of_another_template() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.fake.take_calls();
+    f.create("s1").await.unwrap();
+    let t = template_name();
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            format!("CreateActorTemplate {t}"),
+            format!("GetActorTemplate {t}"),
+            "CreateActor s1".to_string(),
+            "GetActor s1".to_string(),
+            "GetActor s1".to_string(),
+            "CreateActorEgressPolicy s1".to_string(),
+            "ResumeActor s1".to_string(),
+        ]
+    );
+
+    f.fake
+        .add_actor("s2", "oshl-another", ActorState::Suspended);
+    let err = f.create("s2").await.unwrap_err();
+    assert_eq!(err.code(), Code::AlreadyExists);
+    assert_eq!(f.fake.take_calls().last().unwrap(), "GetActor s2");
+    assert_eq!(f.state("s2"), Some(ActorState::Suspended));
+}
+
+#[tokio::test]
+async fn create_deletes_a_template_whose_golden_snapshot_failed() {
+    let f = fixture();
+    f.fake
+        .set_golden(Golden::Failed("ImagePull: no such image".to_string()));
+    let err = f.create("s1").await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(err.message().contains("ImagePull: no such image"), "{err}");
+    let t = template_name();
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            format!("CreateActorTemplate {t}"),
+            format!("GetActorTemplate {t}"),
+            format!("DeleteActorTemplate {t}"),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn create_gives_up_on_the_golden_snapshot_after_the_timeout_and_keeps_the_template() {
+    let f = fixture();
+    f.fake.set_golden(Golden::Never);
+    let started = tokio::time::Instant::now();
+    let err = f.create("s1").await.unwrap_err();
+    assert_eq!(err.code(), Code::DeadlineExceeded);
+    let timeout = Duration::from_secs(config().template_ready_timeout_secs);
+    let waited = started.elapsed();
+    assert!(
+        waited > timeout && waited <= timeout + Duration::from_secs(2),
+        "{waited:?}"
+    );
+    assert!(f.fake.has_template(&template_name()));
+    assert_eq!(f.state("s1"), None);
+}
+
+#[tokio::test]
+async fn stop_sets_the_mark_then_suspends_and_reverts_a_crashed_actor() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.fake.take_calls();
+    f.stop("s1").await.unwrap();
+    assert_eq!(f.fake.take_calls(), ["GetActor s1", "SuspendActor s1"]);
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+    assert!(f.stopped("s1"));
+
+    f.start("s1", "generation-2").await.unwrap();
+    f.fake.set_actor_state("s1", ActorState::Crashed);
+    f.fake.take_calls();
+    f.stop("s1").await.unwrap();
+    assert_eq!(f.fake.take_calls(), ["GetActor s1", "RevertActor s1"]);
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+    assert!(f.stopped("s1"));
+}
+
+#[tokio::test]
+async fn suspend_is_the_sequence_of_a_stop() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.fake.take_calls();
+    let request = SuspendSandboxRequest {
+        sandbox: "s1".to_string(),
+    };
+    f.driver
+        .suspend_sandbox(Request::new(request))
+        .await
+        .unwrap();
+    assert_eq!(f.fake.take_calls(), ["GetActor s1", "SuspendActor s1"]);
+    assert!(f.stopped("s1"));
+}
+
+#[tokio::test]
+async fn a_failed_stop_leaves_the_mark() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.fake.fail_next(
+        "SuspendActor",
+        Status::aborted("another operation is in progress for this actor"),
+    );
+    let err = f.stop("s1").await.unwrap_err();
+    assert_eq!(err.code(), Code::Aborted);
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
+    assert!(f.stopped("s1"));
+}
+
+#[tokio::test]
+async fn start_stores_the_new_bundle_clears_the_mark_and_resumes() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    f.fake.take_calls();
+    f.start("s1", "generation-2").await.unwrap();
+    assert_eq!(f.fake.take_calls(), ["GetActor s1", "ResumeActor s1"]);
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
+    assert!(!f.stopped("s1"));
+    let bundle = f.store.get("s1").await.unwrap();
+    assert_eq!(
+        (bundle.actor_uid.as_str(), bundle.generation.as_str()),
+        ("uid-1", "generation-2")
+    );
+}
+
+#[tokio::test]
+async fn a_failed_start_puts_the_mark_back_and_keeps_the_new_bundle() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    f.fake.fail_next(
+        "ResumeActor",
+        Status::resource_exhausted("no worker has room"),
+    );
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+    assert!(f.stopped("s1"));
+    assert_eq!(f.store.get("s1").await.unwrap().generation, "generation-2");
+}
+
+#[tokio::test]
+async fn start_without_the_sandbox_or_its_launch_authentication_calls_nothing() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    f.fake.take_calls();
+    for request in [
+        StartSandboxRequest {
+            sandbox_id: "s1".to_string(),
+            launch_authentication: launch_authentication("generation-2"),
+            sandbox: None,
+            ..Default::default()
+        },
+        StartSandboxRequest {
+            sandbox_id: "s1".to_string(),
+            launch_authentication: Vec::new(),
+            sandbox: Some(sandbox("s1")),
+            ..Default::default()
+        },
+    ] {
+        let err = f
+            .driver
+            .start_sandbox(Request::new(request))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+    }
+    assert!(f.fake.take_calls().is_empty());
+    assert!(f.stopped("s1"));
+}
+
+#[tokio::test]
+async fn delete_removes_the_actor_the_bundle_and_the_mark() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    f.fake.take_calls();
+    let mut deleting = f.driver.deleting.subscribe();
+
+    assert!(f.delete("s1").await.unwrap());
+    assert_eq!(f.fake.take_calls(), ["DeleteActor s1"]);
+    assert_eq!(deleting.try_recv().unwrap(), "s1");
+    assert_eq!(f.state("s1"), None);
+    assert!(f.store.get("s1").await.is_none());
+    assert!(!f.stopped("s1"));
+
+    assert!(!f.delete("s1").await.unwrap(), "the actor is gone");
+}
+
+#[tokio::test]
+async fn a_failed_delete_names_the_sandbox_to_the_watch_loops_and_keeps_the_bundle() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let mut deleting = f.driver.deleting.subscribe();
+    f.fake
+        .fail_next("DeleteActor", Status::unavailable("no connection"));
+    let err = f.delete("s1").await.unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(deleting.try_recv().unwrap(), "s1");
+    assert!(f.store.get("s1").await.is_some());
+}
+
+#[tokio::test]
+async fn list_and_get_report_the_drivers_actors_under_the_gateways_names() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.fake
+        .add_actor("foreign", "another-template", ActorState::Running);
+
+    let listed = f
+        .driver
+        .list_sandboxes(Request::new(ListSandboxesRequest::default()))
+        .await
+        .unwrap()
+        .into_inner()
+        .sandboxes;
+    let ids: Vec<(&str, &str)> = listed
+        .iter()
+        .map(|s| (s.id.as_str(), s.name.as_str()))
+        .collect();
+    assert_eq!(ids, [("s1", "name-of-s1")]);
+    assert!(has(&listed[0], "Ready", "True"));
+
+    let get = |id: &str| {
+        f.driver.get_sandbox(Request::new(GetSandboxRequest {
+            sandbox_id: id.to_string(),
+            ..Default::default()
+        }))
+    };
+    let got = get("s1").await.unwrap().into_inner().sandbox.unwrap();
+    assert_eq!(got, listed[0]);
+    let err = get("missing").await.unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+    assert_eq!(err.message(), "sandbox missing not found");
+}
+
+#[tokio::test]
+async fn list_walks_every_page_and_scopes_the_atespace() {
+    let actor = |name: &str| ateapi::Actor {
+        metadata: Some(ateapi::ResourceMetadata {
+            name: name.to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let page = |actors: Vec<ateapi::Actor>, next: &str| ateapi::ListActorsResponse {
+        actors,
+        next_page_token: next.to_string(),
+    };
+    let fake = FakeControl::default();
+    // An empty page with a continuation token is legal.
+    fake.set_pages(vec![
+        page(vec![actor("a")], "p2"),
+        page(vec![], "p3"),
+        page(vec![actor("b")], ""),
+    ]);
+
+    let actors = crate::list_atespace_actors(&fake, "ws").await.unwrap();
+    let names: Vec<&str> = actors
+        .iter()
+        .map(|a| a.metadata.as_ref().unwrap().name.as_str())
+        .collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(
+        fake.take_calls(),
+        [
+            "ListActors ws 1000 \"\"",
+            "ListActors ws 1000 \"p2\"",
+            "ListActors ws 1000 \"p3\"",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn ensure_workspace_creates_the_atespace_only_when_it_is_missing() {
+    let f = fixture();
+    let ensure = || {
+        f.driver
+            .ensure_workspace(Request::new(EnsureWorkspaceRequest::default()))
+    };
+    ensure().await.unwrap();
+    assert_eq!(
+        f.fake.take_calls(),
+        ["GetAtespace default", "CreateAtespace default"]
+    );
+    ensure().await.unwrap();
+    assert_eq!(f.fake.take_calls(), ["GetAtespace default"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn watch_reports_a_new_a_changed_and_a_deleted_sandbox_of_the_driver() {
+    let f = fixture();
+    f.fake
+        .add_actor("foreign", "another-template", ActorState::Running);
+    let mut events = f.watch().await;
+
+    f.create("s1").await.unwrap();
+    let created = next_sandbox(&mut events).await;
+    assert_eq!(
+        (created.id.as_str(), created.name.as_str()),
+        ("s1", "name-of-s1")
+    );
+    assert!(has(&created, "Ready", "True"));
+
+    f.stop("s1").await.unwrap();
+    let stopped = next_sandbox(&mut events).await;
+    assert!(has(&stopped, "Suspended", "True") && !has(&stopped, "Ready", "True"));
+
+    f.delete("s1").await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        Payload::Deleted(deleted) if deleted.sandbox_id == "s1"
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn watch_reports_the_delete_of_a_sandbox_that_no_poll_saw() {
+    let f = fixture();
+    let mut events = f.watch().await;
+    f.create("s1").await.unwrap();
+    assert_eq!(next_sandbox(&mut events).await.id, "s1");
+
+    // Both between two polls.
+    f.create("s2").await.unwrap();
+    f.delete("s2").await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        Payload::Deleted(deleted) if deleted.sandbox_id == "s2"
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn watch_suspends_again_an_actor_resumed_behind_the_gateways_stop() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    let mut events = f.watch().await;
+    assert!(has(&next_sandbox(&mut events).await, "Suspended", "True"));
+
+    // An operator's resume.
+    f.fake.set_actor_state("s1", ActorState::Running);
+    f.fake.take_calls();
+    tokio::time::sleep(WATCH_POLL_INTERVAL * 2).await;
+
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+    assert!(f.stopped("s1"));
+    let suspends = f
+        .fake
+        .take_calls()
+        .iter()
+        .filter(|call| *call == "SuspendActor s1")
+        .count();
+    assert_eq!(suspends, 1);
+}

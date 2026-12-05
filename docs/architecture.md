@@ -143,7 +143,7 @@ reflection, and the launch endpoint.
 | `authenticate_sandbox` | Unimplemented. |
 
 One `Control` channel is dialed lazily and reused. An interceptor adds
-`Authorization: Bearer` from a token file read on every client build, so a
+`Authorization: Bearer` from a token file read for every call, so a
 rotated projected token needs no restart. TLS is on when a CA bundle is
 configured; a client certificate is optional and must come as a pair. A stop,
 a start and the suspend of a resumed actor take one lock per actor. At

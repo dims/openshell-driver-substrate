@@ -26,7 +26,7 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use tonic::Status;
 
-use crate::{ControlClient, SubstrateComputeConfig, ateapi};
+use crate::{Control, SubstrateComputeConfig, ateapi};
 
 const READY_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -332,20 +332,20 @@ pub enum TemplateError {
 /// name and an existing, healthy template is `CreateActorTemplate`
 /// (`AlreadyExists`) and one `GetActorTemplate`.
 pub async fn ensure_ready(
-    client: &mut ControlClient,
+    control: &dyn Control,
     name: &str,
     atespace: &str,
     sandbox: &DriverSandbox,
     config: &SubstrateComputeConfig,
 ) -> Result<(), TemplateError> {
     let template = synthesize(name, atespace, sandbox, config)?;
-    let create = client
+    let create = control
         .create_actor_template(ateapi::CreateActorTemplateRequest {
             actor_template: Some(template),
         })
         .await;
     match create {
-        Ok(_) => {}
+        Ok(()) => {}
         // Same name means the same inputs, so the existing golden snapshot
         // is valid for this sandbox too.
         Err(status) if status.code() == tonic::Code::AlreadyExists => {}
@@ -358,9 +358,9 @@ pub async fn ensure_ready(
         }
     }
 
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     loop {
-        let resp = client
+        let resp = control
             .get_actor_template(ateapi::GetActorTemplateRequest {
                 actor_template: Some(ateapi::ObjectRef {
                     atespace: atespace.to_string(),
@@ -372,15 +372,14 @@ pub async fn ensure_ready(
                 atespace: atespace.to_string(),
                 name: name.to_string(),
                 source,
-            })?
-            .into_inner();
+            })?;
         if let Some(status) = resp.status.as_ref()
             && let Some(golden) = status.golden_snapshot_status.as_ref()
         {
             if !golden.error_message.is_empty() {
                 // Terminal. Delete the template so the next create rebuilds
                 // the golden snapshot instead of finding this failure again.
-                if let Err(status) = client
+                if let Err(status) = control
                     .delete_actor_template(ateapi::DeleteActorTemplateRequest {
                         actor_template: Some(ateapi::ObjectRef {
                             atespace: atespace.to_string(),
