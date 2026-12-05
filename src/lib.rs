@@ -297,8 +297,9 @@ impl SubstrateComputeDriver {
     /// Stop and suspend both end with the actor SUSPENDED and its snapshot
     /// in durable storage. A CRASHED actor cannot be checkpointed; RevertActor
     /// puts it back at its last snapshot instead, which is the gateway's
-    /// Error, Stop, Start recovery. The mark goes on before the RPC, so a
-    /// stop cut in flight reads as Stopped.
+    /// Error, Stop, Start recovery. A REVERTING actor is one whose revert an
+    /// earlier call left under way, and only RevertActor finishes it. The
+    /// mark goes on before the RPC, so a stop cut in flight reads as Stopped.
     ///
     /// `ABORTED` means the actor is not the one the driver read, or another
     /// operation holds it. The driver reads and decides one more time.
@@ -329,7 +330,10 @@ impl SubstrateComputeDriver {
             .await?;
         let metadata = read.metadata.unwrap_or_default();
         self.mark_stopped(&actor.name, true)?;
-        if read.status.unwrap_or_default().state() == ateapi::ActorState::Crashed {
+        if matches!(
+            read.status.unwrap_or_default().state(),
+            ateapi::ActorState::Crashed | ateapi::ActorState::Reverting
+        ) {
             self.control
                 .revert_actor(ateapi::RevertActorRequest {
                     actor: Some(actor.clone()),
