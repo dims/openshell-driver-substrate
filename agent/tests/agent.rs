@@ -584,6 +584,19 @@ fn the_key_of_the_container_stays_with_the_agent() {
     assert!(!env.contains(wire::KEY_ENV), "{env}");
 }
 
+// Linux shows the environment of a process in `/proc`.
+#[cfg(target_os = "linux")]
+#[test]
+fn another_process_of_the_user_does_not_read_the_key_of_the_container() {
+    let driver = Driver::start(Holds::Wait);
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    // The agent asks after its start.
+    driver.next();
+    let environ = format!("/proc/{}/environ", agent.process.id());
+    let error = std::fs::read(&environ).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{environ}");
+}
+
 #[test]
 fn an_agent_with_no_key_in_its_environment_does_not_start() {
     let driver = Driver::start(Holds::Wait);

@@ -83,6 +83,14 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
             return Err(io::Error::other(failure.to_string()));
         }
     };
+    // The key of the container is in this process. Another process of the
+    // user reads it from `/proc` while the process is dumpable, and a change
+    // of the user sets that as the kernel's `fs.suid_dumpable` says.
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl with integer arguments only.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     let gate = Arc::new(Gate::default());
     probe::serve(listener, {
         let gate = gate.clone();
