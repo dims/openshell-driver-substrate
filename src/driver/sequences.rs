@@ -938,6 +938,9 @@ async fn watch_reports_a_new_a_changed_and_a_deleted_sandbox_of_the_driver() {
         ("s1", "name-of-s1")
     );
     assert!(has(&created, "Ready", "True"));
+    // No event while the actor does not change.
+    let quiet = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
+    assert!(quiet.is_err(), "{quiet:?}");
 
     f.stop("s1").await.unwrap();
     let stopped = next_sandbox(&mut events).await;
@@ -959,8 +962,9 @@ async fn watch_reports_a_sandbox_that_started_and_stopped_between_two_polls() {
     let stopped = next_sandbox(&mut events).await;
     assert!(has(&stopped, "Suspended", "True"));
 
-    // Both between two polls. The gateway saw the supervisor come and go,
-    // and shows Provisioning until the driver says what the sandbox is.
+    // Both between two polls. After a suspend from the Substrate side the
+    // gateway, which saw the supervisor come and go, shows Provisioning
+    // until the driver says what the sandbox is.
     f.start("s1", "generation-2").await.unwrap();
     f.stop("s1").await.unwrap();
     assert_eq!(next_sandbox(&mut events).await, stopped);
