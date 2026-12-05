@@ -354,7 +354,7 @@ is one boot of its container:
 - From then on the agent collects ended processes, as process 1 does. When
   its child ends, it ends each other process of its container, removes the
   child's files and tells the driver which generation ended, again each
-  30 s, and 1 s after a report that did not come to the driver. The driver
+  30 s, and 1 s after a report that got no answer or a 5xx. The driver
   shows the sandbox as Error. The agent starts no child again: the next
   start of the sandbox is a boot, with new agents.
 

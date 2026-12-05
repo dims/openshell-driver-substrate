@@ -58,6 +58,13 @@ impl Runs {
     }
 }
 
+/// A request that got no 200.
+struct NotTaken {
+    text: String,
+    /// The driver refused the request, and refuses it the next time: 4xx.
+    refused: bool,
+}
+
 struct Agent {
     args: Args,
     /// The key of this container. Each request goes to the driver in a box
@@ -114,15 +121,15 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
     let mut last = String::new();
     loop {
         // The driver holds a report in memory, so it goes again. One that
-        // did not come to the driver goes again soon.
+        // got no answer of the driver goes again soon.
         let pause = match agent.post(&report) {
             Ok(_) => {
                 last.clear();
                 REPORT
             }
-            Err(e) => {
-                agent.log_change(&mut last, format!("the report: {e}"));
-                RETRY
+            Err(not_taken) => {
+                agent.log_change(&mut last, format!("the report: {}", not_taken.text));
+                if not_taken.refused { REPORT } else { RETRY }
             }
         };
         std::thread::sleep(pause);
@@ -183,21 +190,28 @@ impl Agent {
         (Some(manifest.generation), text)
     }
 
-    fn post(&self, request: &Request) -> Result<http::Response, String> {
+    fn post(&self, request: &Request) -> Result<http::Response, NotTaken> {
+        let no_answer = |text| NotTaken {
+            text,
+            refused: false,
+        };
         let (endpoint, resolver) = (&self.args.endpoint, self.args.dns);
-        let address = dns::lookup(resolver, &endpoint.host)
-            .map_err(|e| format!("the lookup of {} at {resolver}: {e}", endpoint.host))?;
+        let address = dns::lookup(resolver, &endpoint.host).map_err(|e| {
+            no_answer(format!(
+                "the lookup of {} at {resolver}: {e}",
+                endpoint.host
+            ))
+        })?;
         let host = format!("{}:{}", endpoint.host, endpoint.port);
         let address = SocketAddrV4::new(address, endpoint.port);
         let sealed = request.seal(&self.actor, &self.args.driver_key, &self.key);
         let response = http::post(address, &host, wire::PATH, &sealed)
-            .map_err(|e| format!("the request to {host}: {e}"))?;
+            .map_err(|e| no_answer(format!("the request to {host}: {e}")))?;
         if response.status != 200 {
-            return Err(format!(
-                "{host} answered {}: {}",
-                response.status,
-                response.text()
-            ));
+            return Err(NotTaken {
+                text: format!("{host} answered {}: {}", response.status, response.text()),
+                refused: (400..500).contains(&response.status),
+            });
         }
         Ok(response)
     }
@@ -208,7 +222,7 @@ impl Agent {
         let request = Request::Ask {
             key: question.public(),
         };
-        let response = self.post(&request)?;
+        let response = self.post(&request).map_err(|not_taken| not_taken.text)?;
         // The token of another actor can be on the question when it comes
         // to the driver.
         Manifest::open(

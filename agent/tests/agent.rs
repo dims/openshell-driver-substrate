@@ -43,8 +43,8 @@ struct Driver {
     forges: Arc<Mutex<bool>>,
     /// The driver sends the box of its last reply again.
     repeats: Arc<Mutex<bool>>,
-    /// The driver takes no report: 500.
-    fails: Arc<Mutex<bool>>,
+    /// The status that the driver gives a report in the place of 200.
+    fails: Arc<Mutex<Option<&'static str>>>,
     requests: Receiver<Request>,
 }
 
@@ -59,7 +59,7 @@ impl Driver {
         let holds = Arc::new(Mutex::new(holds));
         let forges = Arc::new(Mutex::new(false));
         let repeats = Arc::new(Mutex::new(false));
-        let fails = Arc::new(Mutex::new(false));
+        let fails = Arc::new(Mutex::new(None));
         let (seen, requests) = channel();
         let (own, container, now, forged) =
             (key.clone(), agent.clone(), holds.clone(), forges.clone());
@@ -93,10 +93,9 @@ impl Driver {
                         ("200 OK", last.clone())
                     }
                     (Request::Ask { .. }, None) => ("404 Not Found", Vec::new()),
-                    (Request::Failed { .. }, _) if *failed.lock().unwrap() => {
-                        ("500 Internal Server Error", Vec::new())
+                    (Request::Failed { .. }, _) => {
+                        (failed.lock().unwrap().unwrap_or("200 OK"), Vec::new())
                     }
-                    (Request::Failed { .. }, _) => ("200 OK", Vec::new()),
                 };
                 let head = format!(
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
@@ -432,18 +431,28 @@ fn an_agent_whose_start_ignores_the_signal_of_a_child_gets_the_status_of_its_chi
 }
 
 #[test]
-fn a_report_that_the_driver_did_not_take_goes_again_soon() {
-    let driver = Driver::start(Holds::NoStart);
-    *driver.fails.lock().unwrap() = true;
-    let agent = Agent::start(&driver, "supervisor", &[]);
-    takes_its_part(&agent, &driver);
-    // SAFETY: kill takes two integers.
-    unsafe { libc::kill(agent.child("1").unwrap(), libc::SIGKILL) };
-    let first = driver.report();
-    let begin = Instant::now();
-    assert_eq!(driver.report(), first);
-    // A report that the driver took goes again after 30 s.
-    assert!(begin.elapsed() < Duration::from_secs(10));
+fn a_report_goes_again_soon_when_the_driver_had_a_fault_and_not_when_it_refused() {
+    for (status, soon) in [
+        ("500 Internal Server Error", true),
+        ("403 Forbidden", false),
+    ] {
+        let driver = Driver::start(Holds::NoStart);
+        *driver.fails.lock().unwrap() = Some(status);
+        let agent = Agent::start(&driver, "supervisor", &[]);
+        takes_its_part(&agent, &driver);
+        // SAFETY: kill takes two integers.
+        unsafe { libc::kill(agent.child("1").unwrap(), libc::SIGKILL) };
+        let first = driver.report();
+        // The next report after one that the driver took or refused comes
+        // 30 s later.
+        if soon {
+            let begin = Instant::now();
+            assert_eq!(driver.report(), first);
+            assert!(begin.elapsed() < Duration::from_secs(10), "{status}");
+        } else {
+            assert!(driver.requests.recv_timeout(QUIET).is_err(), "{status}");
+        }
+    }
 }
 
 // The agent reads the kernel's table of Linux.
