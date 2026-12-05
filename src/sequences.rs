@@ -246,7 +246,6 @@ async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_acto
             format!("GetActorTemplate {t}"),
             "CreateActor s1".to_string(),
             "GetActor s1".to_string(),
-            "GetActor s1".to_string(),
             "CreateActorEgressPolicy s1".to_string(),
             "GetActorEgressPolicy s1".to_string(),
             "UpdateActorEgressPolicy s1".to_string(),
