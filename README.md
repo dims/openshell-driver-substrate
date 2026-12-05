@@ -144,6 +144,7 @@ harness/
 ## Build and test
 
 ```sh
+export SUBSTRATE_DIR=<a clone of agent-substrate/substrate>
 cargo build --release
 cargo test --lib          # no cluster needed
 cargo fmt --all --check
@@ -153,14 +154,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 Needs rustc ≥ 1.95 (OpenShell's floor). The cluster tests are
 `harness/scripts/gateway-test.sh`, `soak.sh` and `conformance.sh` below.
 
-`proto/ateapi.proto` is a verbatim copy of Substrate's
-`api/ateapi/v1/ateapi.proto` at the commit in `proto/upstream-rev`; CI diffs
-the two. To move the pin, which usually means driver changes in the same
-commit:
+The Substrate client is generated from `api/ateapi/v1/ateapi.proto` at the
+commit in `substrate.rev`. `build.rs` reads the file with `git show` from the
+clone that `SUBSTRATE_DIR` names, and the build fails when the variable is
+unset or the clone lacks the commit. `kind-up.sh` leaves such a clone in
+`$WORK/substrate`. To move the pin, which usually means driver changes in the
+same commit:
 
 ```sh
-echo <substrate commit> > proto/upstream-rev
-curl -fsSL "https://raw.githubusercontent.com/agent-substrate/substrate/$(cat proto/upstream-rev)/api/ateapi/v1/ateapi.proto" -o proto/ateapi.proto
+echo <substrate commit> > substrate.rev
 ```
 
 Bumping the OpenShell pin in `Cargo.toml` is not a one-line change:

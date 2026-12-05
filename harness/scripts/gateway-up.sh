@@ -6,8 +6,10 @@
 #
 #   harness/scripts/gateway-up.sh
 #
-# Environment: WORK (default $HOME/openshell-substrate), REGISTRY (default
-# localhost:5001), ATESPACE (default ate-openshell-microvm), OPENSHELL_VERSION
+# Environment: WORK (default $HOME/openshell-substrate), SUBSTRATE_DIR (the
+# Substrate clone the driver build reads its proto from, default
+# $WORK/substrate), REGISTRY (default localhost:5001), ATESPACE (default
+# ate-openshell-microvm), OPENSHELL_VERSION
 # (an image tag: a release version, or the commit of a main build; default the
 # commit Cargo.toml pins), OPENSHELL_REGISTRY (default quay.io/ai-openshell),
 # OPENSHELL_CLI_DIR (a directory with the CLI tarball and
@@ -76,6 +78,8 @@ if [ "$cli_release" = dev ]; then [[ $cli == *"+g${OPENSHELL_VERSION:0:7}"* ]]; 
   fail "the openshell CLI on PATH is not $OPENSHELL_VERSION"
 
 step "driver image"
+# build.rs reads the proto from this clone, which kind-up.sh made.
+export SUBSTRATE_DIR=${SUBSTRATE_DIR:-$WORK/substrate}
 cargo build -q --release --manifest-path "$REPO/Cargo.toml" -p openshell-driver-substrate
 mkdir -p "$DIR/image"
 cp "$REPO/target/release/openshell-driver-substrate" "$DIR/image/"
