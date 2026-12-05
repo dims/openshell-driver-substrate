@@ -4,7 +4,8 @@
 //! The endpoint of the agents. An agent POSTs a `wire::Request`, and
 //! Substrate's egress puts the actor's token on it, so the token alone says
 //! which actor sends it. The answer to a question is in a box that only the
-//! key of the agent's container opens.
+//! key of the agent's container opens, around a box to the key of the
+//! question.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -90,7 +91,7 @@ impl Endpoint {
             .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "the request did not come"))?
             .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "the request is too long"))?;
         match Request::from_json(&body) {
-            Ok(Request::Ask { role, have }) => {
+            Ok(Request::Ask { role, have, key }) => {
                 let (actor, have) = ((name, uid.as_str()), have.as_deref());
                 let reply = reply(&self.registry, &self.tickets, actor, role, have)?;
                 if let Reply::Run(manifest) = &reply {
@@ -103,8 +104,8 @@ impl Endpoint {
                 }
                 // The token says which actor asks, not which process of
                 // it. Only the agent of the container opens this.
-                let to = keys::agent(&self.key, role).public();
-                Ok(wire::seal(&reply, &to, &self.key))
+                let container = keys::agent(&self.key, role).public();
+                Ok(wire::seal(&reply, &key, &container, &self.key))
             }
             Ok(Request::Failed {
                 role,
@@ -268,14 +269,18 @@ mod tests {
         /// The question of the agent of `role`, as actor `ws/alice`, and the
         /// reply that the agent opens with the key of its container.
         async fn ask(&self, role: Role, have: Option<&str>) -> Result<Reply, (StatusCode, String)> {
+            let question = SecretKey::generate();
             let request = Request::Ask {
                 role,
                 have: have.map(str::to_string),
+                key: question.public(),
             };
             let token = self.idp.token(&claims());
             let (driver, agent) = (self.key.public(), container_key(&self.key, role));
             match self.post(Some(&token), request.to_json()).await {
-                (StatusCode::OK, body) => Ok(wire::open(&body, &driver, &agent).unwrap()),
+                (StatusCode::OK, body) => {
+                    Ok(wire::open(&body, &driver, &agent, &question).unwrap())
+                }
                 (status, body) => Err((status, String::from_utf8(body).unwrap())),
             }
         }
@@ -298,6 +303,7 @@ mod tests {
         let question = Request::Ask {
             role: Role::Supervisor,
             have: None,
+            key: SecretKey::generate().public(),
         };
         let report = Request::Failed {
             role: Role::Supervisor,
@@ -340,26 +346,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_question_gets_its_answer_in_a_box_for_the_key_of_its_container() {
+    async fn a_question_gets_its_answer_in_a_box_for_its_key_and_the_key_of_its_container() {
         let fixture = fixture().await;
         let _start = fixture.tickets.put("alice", "u1", launch("g2"));
 
         // Another process of the actor asks first. The egress puts the
         // token of the actor on its request too.
-        let question = Request::Ask {
+        let question = SecretKey::generate();
+        let request = Request::Ask {
             role: Role::Supervisor,
             have: None,
+            key: question.public(),
         };
         let token = fixture.idp.token(&claims());
-        let (status, sealed) = fixture.post(Some(&token), question.to_json()).await;
+        let (status, sealed) = fixture.post(Some(&token), request.to_json()).await;
         assert_eq!(status, StatusCode::OK);
         let driver = fixture.key.public();
         for other in [
             SecretKey::generate(),
             container_key(&fixture.key, Role::Sandbox),
         ] {
-            assert!(wire::open(&sealed, &driver, &other).is_err());
+            assert!(wire::open(&sealed, &driver, &other, &question).is_err());
         }
+        // A reader of the template and of the hop has the key of the
+        // container and not the key of the question.
+        let supervisor = container_key(&fixture.key, Role::Supervisor);
+        assert!(wire::open(&sealed, &driver, &supervisor, &SecretKey::generate()).is_err());
+        assert_eq!(
+            wire::open(&sealed, &driver, &supervisor, &question),
+            Ok(Reply::Run(manifest("g2", "supervisor")))
+        );
 
         // The start goes on.
         assert_eq!(

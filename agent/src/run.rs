@@ -175,12 +175,15 @@ impl Agent {
     }
 
     fn ask(&self) -> Result<Reply, String> {
+        // A key for this question: the reply opens with it only.
+        let question = SecretKey::generate();
         let request = Request::Ask {
             role: self.args.role,
             have: self.running().map(|running| running.generation.clone()),
+            key: question.public(),
         };
         let response = self.post(&request)?;
-        wire::open(&response.body, &self.args.driver_key, &self.key)
+        wire::open(&response.body, &self.args.driver_key, &self.key, &question)
     }
 
     /// Write the files and start the child. The container runs the

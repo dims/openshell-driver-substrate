@@ -35,8 +35,10 @@ struct Driver {
     /// The key of the agent's container.
     agent: SecretKey,
     holds: Arc<Mutex<Holds>>,
-    /// The driver seals with another key than the one the agent knows.
+    /// The holder of the key of the agent's container makes the replies.
     forges: Arc<Mutex<bool>>,
+    /// The driver sends the box of its last reply again.
+    repeats: Arc<Mutex<bool>>,
     requests: Receiver<Request>,
 }
 
@@ -47,8 +49,11 @@ impl Driver {
         let (key, agent) = (SecretKey::generate(), SecretKey::generate());
         let holds = Arc::new(Mutex::new(holds));
         let forges = Arc::new(Mutex::new(false));
+        let repeats = Arc::new(Mutex::new(false));
         let (seen, requests) = channel();
-        let (own, to, now, forged) = (key.clone(), agent.public(), holds.clone(), forges.clone());
+        let (own, container, now, forged) =
+            (key.clone(), agent.clone(), holds.clone(), forges.clone());
+        let (repeated, mut last) = (repeats.clone(), Vec::new());
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 // The agent of a test that ended sends no whole request.
@@ -71,13 +76,17 @@ impl Driver {
                     },
                 };
                 let (status, body) = match (&request, reply) {
-                    (Request::Ask { .. }, Some(reply)) => {
-                        let from = if *forged.lock().unwrap() {
-                            SecretKey::generate()
+                    (Request::Ask { key, .. }, Some(reply)) => {
+                        // The two secret keys of a box make the same box.
+                        let (to, from) = if *forged.lock().unwrap() {
+                            (own.public(), &container)
                         } else {
-                            own.clone()
+                            (container.public(), &own)
                         };
-                        ("200 OK", wire::seal(&reply, &to, &from))
+                        if !*repeated.lock().unwrap() {
+                            last = wire::seal(&reply, key, &to, from);
+                        }
+                        ("200 OK", last.clone())
                     }
                     (Request::Ask { .. }, None) => ("404 Not Found", Vec::new()),
                     (Request::Failed { .. }, _) => ("200 OK", Vec::new()),
@@ -98,6 +107,7 @@ impl Driver {
             agent,
             holds,
             forges,
+            repeats,
             requests,
         }
     }
@@ -300,13 +310,10 @@ fn read(path: &Path) -> Option<String> {
 fn the_container_runs_what_the_driver_holds_before_the_probe_gets_200() {
     let driver = Driver::start(Holds::Wait);
     let agent = Agent::start(&driver, "supervisor", &[]);
-    assert_eq!(
-        driver.next(),
-        Request::Ask {
-            role: Role::Supervisor,
-            have: None,
-        }
-    );
+    let Request::Ask { role, have, key } = driver.next() else {
+        panic!("the first request is a question");
+    };
+    assert_eq!((role, have), (Role::Supervisor, None));
     assert_eq!(driver.next_have(), None);
     assert_eq!(agent.probe(), Some(503));
 
@@ -326,7 +333,14 @@ fn the_container_runs_what_the_driver_holds_before_the_probe_gets_200() {
     // The next wakeup with the same generation: the child stays.
     while driver.requests.try_recv().is_ok() {}
     agent.wake();
-    assert_eq!(driver.next_have().as_deref(), Some("1"));
+    let Request::Ask {
+        have, key: again, ..
+    } = driver.next()
+    else {
+        panic!("a wakeup is a question");
+    };
+    assert_eq!(have.as_deref(), Some("1"));
+    assert_ne!(again, key, "each question has its own key");
     assert_eq!(agent.child("1"), Some(first));
     assert!(runs(first));
 
@@ -551,7 +565,7 @@ fn an_agent_with_no_key_in_its_environment_does_not_start() {
 }
 
 #[test]
-fn a_reply_from_another_key_opens_no_gate() {
+fn a_reply_from_the_holder_of_the_key_of_the_container_opens_no_gate() {
     let driver = Driver::start(Holds::Wait);
     let agent = Agent::start(&driver, "supervisor", &[]);
     *driver.forges.lock().unwrap() = true;
@@ -569,6 +583,26 @@ fn a_reply_from_another_key_opens_no_gate() {
     *driver.forges.lock().unwrap() = false;
     agent.wake();
     agent.running("1");
+}
+
+#[test]
+fn a_reply_to_an_earlier_question_opens_no_gate() {
+    let driver = Driver::start(Holds::Wait);
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    driver.hold(Holds::Generation(agent.manifest("1")));
+    agent.wake();
+    agent.running("1");
+
+    // The last box is the `keep` of that wakeup.
+    *driver.repeats.lock().unwrap() = true;
+    while driver.requests.try_recv().is_ok() {}
+    for _ in 0..2 {
+        let question = agent.waking(&driver);
+        assert!(matches!(question, Request::Ask { have: Some(_), .. }));
+    }
+
+    *driver.repeats.lock().unwrap() = false;
+    agent.wake();
 }
 
 #[test]

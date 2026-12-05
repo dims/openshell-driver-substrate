@@ -4,11 +4,14 @@
 //! What the driver and the agent in a sandbox's actor say to each other.
 //!
 //! The agent POSTs a [`Request`] to [`PATH`], and Substrate's egress puts the
-//! actor's token on it. The answer to [`Request::Ask`] is a [`Reply`] in a
-//! NaCl box, from the driver's key to the key of the agent's container. That
-//! key is in the container's environment ([`KEY_ENV`]). Another holder of the
-//! actor's token and a reader of the hop cannot read the answer, and the
-//! agent takes one from the driver only.
+//! actor's token on it. The answer to [`Request::Ask`] is a [`Reply`] in two
+//! NaCl boxes from the driver's key. The outer one is to the key of the
+//! agent's container, which is in the container's environment ([`KEY_ENV`]):
+//! another holder of the actor's token cannot read the answer. Each reader of
+//! a template has that key, and the holder of either key of a box can make
+//! it. So the inner box is to a key that the agent makes for the question:
+//! the agent takes an answer from the driver only, and to that question
+//! only.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -63,8 +66,13 @@ impl FromStr for Role {
 #[serde(rename_all = "snake_case")]
 pub enum Request {
     /// The agent runs generation `have`, or no child. The reply is sealed
-    /// to the key of the container of `role`.
-    Ask { role: Role, have: Option<String> },
+    /// to `key`, which the agent made for this question, and to the key of
+    /// the container of `role`.
+    Ask {
+        role: Role,
+        have: Option<String>,
+        key: PublicKey,
+    },
     /// The container has no child and gets none before the next start.
     /// `generation` is the one that ended or did not start. A container that
     /// can start no child names none.
@@ -245,25 +253,46 @@ impl From<PublicKey> for String {
 
 const NONCE_SIZE: usize = 24;
 
-/// `reply` in a box: a nonce, then the box. Only the holder of `to` opens
-/// it, and only the holder of `from` can have made it.
-pub fn seal(reply: &Reply, to: &PublicKey, from: &SecretKey) -> Vec<u8> {
+/// `reply` in two boxes of the holder of `from`: to `question`, and around
+/// that one to `container`. The holder of both keys opens them.
+pub fn seal(
+    reply: &Reply,
+    question: &PublicKey,
+    container: &PublicKey,
+    from: &SecretKey,
+) -> Vec<u8> {
+    boxed(&boxed(&encode(reply), question, from), container, from)
+}
+
+/// A nonce, then the box.
+fn boxed(message: &[u8], to: &PublicKey, from: &SecretKey) -> Vec<u8> {
     let nonce = SalsaBox::generate_nonce(&mut OsRng);
     let boxed = SalsaBox::new(&to.0, &from.0)
-        .encrypt(&nonce, encode(reply).as_slice())
+        .encrypt(&nonce, message)
         .expect("a box with no associated data takes any message");
     [nonce.as_slice(), &boxed].concat()
 }
 
-/// The reply in `sealed`, when the holder of `from` made the box for `own`.
-pub fn open(sealed: &[u8], from: &PublicKey, own: &SecretKey) -> Result<Reply, String> {
-    let (nonce, boxed) = sealed
-        .split_at_checked(NONCE_SIZE)
-        .ok_or("the reply is shorter than a nonce")?;
-    let json = SalsaBox::new(&from.0, &own.0)
-        .decrypt(nonce.into(), boxed)
-        .map_err(|_| "the reply is not a box from the driver's key to this agent's key")?;
+/// The reply in `sealed`, when the holder of `from` made its boxes for
+/// `container` and `question`.
+pub fn open(
+    sealed: &[u8],
+    from: &PublicKey,
+    container: &SecretKey,
+    question: &SecretKey,
+) -> Result<Reply, String> {
+    let inner = unboxed(sealed, from, container)
+        .ok_or("the reply is not a box from the driver's key to the key of this container")?;
+    let json = unboxed(&inner, from, question)
+        .ok_or("the reply is not a box from the driver's key to the key of this question")?;
     decode(&json)
+}
+
+fn unboxed(boxed: &[u8], from: &PublicKey, own: &SecretKey) -> Option<Vec<u8>> {
+    let (nonce, boxed) = boxed.split_at_checked(NONCE_SIZE)?;
+    SalsaBox::new(&from.0, &own.0)
+        .decrypt(nonce.into(), boxed)
+        .ok()
 }
 
 #[cfg(test)]
@@ -316,8 +345,11 @@ mod tests {
         let ask = Request::Ask {
             role: Role::Supervisor,
             have: None,
+            key: PUBLIC.parse().unwrap(),
         };
-        let json = r#"{"version":2,"body":{"ask":{"role":"supervisor","have":null}}}"#;
+        let json = format!(
+            r#"{{"version":2,"body":{{"ask":{{"role":"supervisor","have":null,"key":"{PUBLIC}"}}}}}}"#
+        );
         assert_eq!(String::from_utf8(ask.to_json()).unwrap(), json);
         assert_eq!(Request::from_json(json.as_bytes()).unwrap(), ask);
 
@@ -330,16 +362,11 @@ mod tests {
         assert_eq!(String::from_utf8(failed.to_json()).unwrap(), json);
         assert_eq!(Request::from_json(json.as_bytes()).unwrap(), failed);
 
+        let boxed = |reply| String::from_utf8(encode(&reply)).unwrap();
+        assert_eq!(boxed(Reply::Keep), r#"{"version":2,"body":"keep"}"#);
+        assert_eq!(boxed(Reply::Wait), r#"{"version":2,"body":"wait"}"#);
         assert_eq!(
-            String::from_utf8(encode(&Reply::Keep)).unwrap(),
-            r#"{"version":2,"body":"keep"}"#
-        );
-        assert_eq!(
-            String::from_utf8(encode(&Reply::Wait)).unwrap(),
-            r#"{"version":2,"body":"wait"}"#
-        );
-        assert_eq!(
-            String::from_utf8(encode(&Reply::Run(manifest()))).unwrap(),
+            boxed(Reply::Run(manifest())),
             concat!(
                 r#"{"version":2,"body":{"run":{"generation":"7","#,
                 r#""files":[{"path":"/tmp/openshell-supervisor/auth.json","mode":384,"data":"a token"}],"#,
@@ -351,7 +378,7 @@ mod tests {
 
     #[test]
     fn a_message_of_another_version_is_refused() {
-        // The question of version 1 named the key for its reply.
+        // The reply of version 1 was in one box.
         let json = format!(
             r#"{{"version":1,"body":{{"ask":{{"role":"supervisor","have":null,"key":"{PUBLIC}"}}}}}}"#
         );
@@ -367,48 +394,85 @@ mod tests {
         assert!(Request::from_json(br#"{"body":"keep"}"#).is_err());
     }
 
-    #[test]
-    fn a_reply_opens_for_the_key_it_is_sealed_to() {
-        let (driver, agent) = (SecretKey::generate(), SecretKey::generate());
-        for reply in [Reply::Keep, Reply::Wait, Reply::Run(manifest())] {
-            let sealed = seal(&reply, &agent.public(), &driver);
-            assert_eq!(open(&sealed, &driver.public(), &agent).unwrap(), reply);
-        }
-        let (first, second) = (
-            seal(&Reply::Keep, &agent.public(), &driver),
-            seal(&Reply::Keep, &agent.public(), &driver),
-        );
-        assert_ne!(first, second, "each box has its own nonce");
+    fn keys() -> (SecretKey, SecretKey, SecretKey) {
+        (
+            SecretKey::generate(),
+            SecretKey::generate(),
+            SecretKey::generate(),
+        )
     }
 
     #[test]
-    fn a_box_from_or_to_another_key_does_not_open() {
-        let (driver, agent, other) = (
-            SecretKey::generate(),
-            SecretKey::generate(),
-            SecretKey::generate(),
+    fn a_reply_opens_for_the_keys_it_is_sealed_to() {
+        let (driver, container, question) = keys();
+        let seal = |reply: &Reply| seal(reply, &question.public(), &container.public(), &driver);
+        for reply in [Reply::Keep, Reply::Wait, Reply::Run(manifest())] {
+            assert_eq!(
+                open(&seal(&reply), &driver.public(), &container, &question).unwrap(),
+                reply
+            );
+        }
+        assert_ne!(
+            seal(&Reply::Keep),
+            seal(&Reply::Keep),
+            "each box has its own nonce"
         );
-        let sealed = seal(&Reply::Run(manifest()), &agent.public(), &driver);
-        assert!(open(&sealed, &driver.public(), &other).is_err());
-        assert!(open(&sealed, &other.public(), &agent).is_err());
-        let forged = seal(&Reply::Keep, &agent.public(), &other);
-        assert!(open(&forged, &driver.public(), &agent).is_err());
+    }
+
+    #[test]
+    fn a_reply_from_or_to_another_key_does_not_open() {
+        let (driver, container, question) = keys();
+        let other = SecretKey::generate();
+        let reply = Reply::Run(manifest());
+        let sealed = seal(&reply, &question.public(), &container.public(), &driver);
+        assert_eq!(
+            open(&sealed, &driver.public(), &other, &question).unwrap_err(),
+            "the reply is not a box from the driver's key to the key of this container"
+        );
+        // The reply to another question of the same container.
+        assert_eq!(
+            open(&sealed, &driver.public(), &container, &other).unwrap_err(),
+            "the reply is not a box from the driver's key to the key of this question"
+        );
+        assert!(open(&sealed, &other.public(), &container, &question).is_err());
+        let forged = seal(&reply, &question.public(), &container.public(), &other);
+        assert!(open(&forged, &driver.public(), &container, &question).is_err());
+    }
+
+    #[test]
+    fn the_holder_of_the_key_of_the_container_makes_no_reply() {
+        let (driver, container, question) = keys();
+        // The two secret keys of a box make the same box, so the outer one
+        // opens.
+        let forged = seal(
+            &Reply::Keep,
+            &question.public(),
+            &driver.public(),
+            &container,
+        );
+        assert_eq!(
+            open(&forged, &driver.public(), &container, &question).unwrap_err(),
+            "the reply is not a box from the driver's key to the key of this question"
+        );
     }
 
     #[test]
     fn a_changed_or_cut_box_does_not_open() {
-        let (driver, agent) = (SecretKey::generate(), SecretKey::generate());
-        let sealed = seal(&Reply::Keep, &agent.public(), &driver);
+        let (driver, container, question) = keys();
+        let sealed = seal(
+            &Reply::Keep,
+            &question.public(),
+            &container.public(),
+            &driver,
+        );
+        let open = |sealed: &[u8]| open(sealed, &driver.public(), &container, &question);
         for at in 0..sealed.len() {
             let mut changed = sealed.clone();
             changed[at] ^= 1;
-            assert!(open(&changed, &driver.public(), &agent).is_err(), "{at}");
+            assert!(open(&changed).is_err(), "{at}");
         }
         for len in 0..sealed.len() {
-            assert!(
-                open(&sealed[..len], &driver.public(), &agent).is_err(),
-                "{len}"
-            );
+            assert!(open(&sealed[..len]).is_err(), "{len}");
         }
     }
 
