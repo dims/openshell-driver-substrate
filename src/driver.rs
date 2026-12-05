@@ -118,7 +118,9 @@ impl SubstrateComputeDriver {
     ) -> Result<(), Status> {
         let name = &actor.name;
         let uid = read.metadata.as_ref().map_or("", |m| m.uid.as_str());
-        let start = self.tickets.put(name, uid, launch);
+        let start = self.tickets.put(name, uid, launch).ok_or_else(|| {
+            Status::aborted(format!("another start of actor {name} is under way"))
+        })?;
         self.send(actor, read, lifecycle::start(state_of(read)))
             .await
             .map_err(|status| match self.tickets.failed(name, uid) {

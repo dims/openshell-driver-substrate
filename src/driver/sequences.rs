@@ -680,6 +680,29 @@ async fn a_start_that_the_gateway_cancels_ends_its_ticket() {
     assert_eq!(generation_of(&f.tickets, "s1"), None);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_second_start_of_an_actor_fails_while_the_first_is_under_way() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    f.fake.hang_next_resume();
+    let first = f.start("s1", "generation-2");
+    tokio::pin!(first);
+    // The first start waits in its resume.
+    tokio::time::timeout(Duration::from_secs(5), &mut first)
+        .await
+        .unwrap_err();
+    f.fake.take_calls();
+
+    let err = f.start("s1", "generation-3").await.unwrap_err();
+    assert_eq!(err.code(), Code::Aborted);
+    assert_eq!(err.message(), "another start of actor s1 is under way");
+    assert_eq!(f.fake.take_calls(), ["GetActor s1"]);
+    // The agents of the boot get the launch of the first start.
+    let generation = generation_of(&f.tickets, "s1").unwrap();
+    assert!(generation.starts_with("generation-2-"), "{generation}");
+}
+
 #[tokio::test]
 async fn a_running_sandbox_whose_agent_reports_no_child_is_not_ready_until_its_next_start() {
     let f = fixture();
