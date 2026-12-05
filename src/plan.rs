@@ -209,6 +209,9 @@ fn launch_with(
         ),
         // The SSH relay behind `openshell sandbox exec`.
         (sandbox_env::SSH_SOCKET_PATH, &in_supervisor("ssh.sock")),
+        // The CA of the supervisor's proxy. The default is a directory in
+        // `/etc`, which the supervisor's user cannot make.
+        (sandbox_env::PROXY_TLS_DIR, &in_supervisor("proxy-tls")),
         (
             sandbox_env::MAIN_PROCESS_SPEC,
             &MainProcessConfig::encode_driver_spec(spec).map_err(|e| e.to_string())?,
