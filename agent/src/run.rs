@@ -122,7 +122,7 @@ impl Agent {
         let pid = self.running().map(|running| running.pid);
         if let Some(status) = child::collect(pid) {
             let generation = self.running().map(|running| running.generation.clone());
-            self.remove_files();
+            self.clean_up();
             self.fail(generation, format!("the child ended ({status})"));
             std::thread::sleep(RETRY);
         }
@@ -223,7 +223,7 @@ impl Agent {
                 return Ok(());
             }
             if let Some(status) = child::collect(Some(pid)) {
-                self.remove_files();
+                self.clean_up();
                 return Err(format!(
                     "the child ended ({status}) before {address} listened"
                 ));
@@ -232,18 +232,19 @@ impl Agent {
         }
     }
 
-    /// End the child and remove its files.
+    /// End the child and what it leaves.
     fn stop(&mut self) {
         if let Some(running) = self.running() {
             self.log(format_args!("generation {} stops", running.generation));
             child::stop(running.pid, running.grace);
-            self.remove_files();
+            self.clean_up();
         }
     }
 
-    /// The child is gone: its files go too.
-    fn remove_files(&mut self) {
+    /// The child is gone: the processes that it left and its files go too.
+    fn clean_up(&mut self) {
         if let Some(running) = self.running() {
+            child::sweep();
             remove_files(&running.files);
             self.child = Child::Nothing;
         }
