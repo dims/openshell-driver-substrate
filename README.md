@@ -101,6 +101,9 @@ selector, the `Control` address and credentials, the images, the default and
 the largest size, the launch and gateway addresses, more hosts a workload may
 reach, and the token settings. Every actor gets its egress rules from it
 before its first resume: the launch endpoint, the gateway and those hosts.
+Each path in the file is absolute. A supervisor reaches the gateway over TLS
+at `network.gateway_host`, with that name on the gateway's certificate. With
+no `images.default`, a spec must name its image.
 
 A sandbox gets its credentials after the restore, not from the snapshot. The
 gateway mints a launch bundle per sandbox and per start; the driver keeps it
