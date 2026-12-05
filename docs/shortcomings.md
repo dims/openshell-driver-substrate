@@ -172,9 +172,9 @@ upstream and what to fix first here.
    atespace every 2 s and diffs; cost grows with the atespace, a change
    reaches the gateway up to 2 s plus one list later, and a `ListActors` that
    keeps failing is a warning in the log and silence to the gateway.
-5. **No deadlines on Control RPCs.** `ApiControl::client` (`src/control.rs`)
-   holds the channel lock across the dial and sets no connect or request
-   timeout; `ensure_ready`'s polls are unbounded inside its loop. A hung
+5. **No deadlines on Control RPCs.** `ApiControl` (`src/control.rs`) sets no
+   connect or request timeout; `ensure_ready`'s polls are unbounded inside
+   its loop. A hung
    `ate-api-server` pins every driver RPC, the watch task and every gateway
    lifecycle call.
 6. **Long polls fan out.** One open connection per running sandbox, renewed

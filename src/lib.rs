@@ -145,12 +145,6 @@ pub enum SubstrateDriverError {
         #[source]
         source: tonic::transport::Error,
     },
-    #[error("failed to connect to Substrate ate-api-server at {endpoint}: {source}")]
-    Connect {
-        endpoint: String,
-        #[source]
-        source: tonic::transport::Error,
-    },
     #[error(transparent)]
     Template(#[from] template::TemplateError),
     #[error("failed to read credential file {path}: {source}")]
@@ -169,7 +163,6 @@ impl From<SubstrateDriverError> for Status {
             | SubstrateDriverError::CredentialFile { .. } => {
                 Status::failed_precondition(err.to_string())
             }
-            SubstrateDriverError::Connect { .. } => Status::unavailable(err.to_string()),
             SubstrateDriverError::Template(template::TemplateError::InvalidSpec(_)) => {
                 Status::invalid_argument(err.to_string())
             }
