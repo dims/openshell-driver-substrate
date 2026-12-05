@@ -207,14 +207,18 @@ fn command(driver: &Driver, role: &str, probe_port: u16) -> Command {
     // another test makes during the fork would stay open in the agent, and a
     // listener of `free_port` there takes the probe requests of that test.
     #[cfg(target_vendor = "apple")]
-    // SAFETY: fcntl is async-signal-safe and takes integers.
-    unsafe {
-        command.pre_exec(|| {
-            for fd in 3..libc::getdtablesize() {
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-            Ok(())
-        });
+    {
+        // SAFETY: getdtablesize takes nothing and reads a limit.
+        let limit = unsafe { libc::getdtablesize() };
+        // SAFETY: fcntl is async-signal-safe and takes integers.
+        unsafe {
+            command.pre_exec(move || {
+                for fd in 3..limit {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+                Ok(())
+            });
+        }
     }
     command
 }
