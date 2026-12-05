@@ -139,6 +139,9 @@ wait_phase bob Ready 180 || fail "bob did not reach Ready"
 
 step "exec and logs"
 os sandbox exec alice -- cat /etc/resolv.conf || fail exec
+# The supervisor's proxy terminates TLS only when the workload has its CA.
+# shellcheck disable=SC2016  # the sandbox's shell expands it
+os sandbox exec alice -- sh -c 'test -s "$SSL_CERT_FILE" && echo "CA bundle: $SSL_CERT_FILE"' || fail "the workload has no CA bundle of the supervisor's proxy"
 os logs alice -n 3 | cut -c1-160
 
 step "the agent is fresh, and its egress is an allow-list"

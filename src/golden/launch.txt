@@ -7,6 +7,7 @@ env: OPENSHELL_GATEWAY_TLS_SERVER_NAME=gateway.test
 env: OPENSHELL_LOG_LEVEL=info
 env: OPENSHELL_MAIN_PROCESS_SPEC={"version":1,"command":[],"tty":true,"await_main_process_attachment":false}
 env: OPENSHELL_NETWORK_RUNTIME_CAPABILITIES=policy-dns-transparent-tcp
+env: OPENSHELL_PROXY_TLS_DIR=/tmp/openshell-supervisor/proxy-tls
 env: OPENSHELL_SANDBOX=name-of-s1
 env: OPENSHELL_SANDBOX_ID=s1
 env: OPENSHELL_SSH_SOCKET_PATH=/tmp/openshell-supervisor/ssh.sock
