@@ -86,11 +86,21 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
     };
     agent.log(&text);
     let report = Request::Failed { generation, text };
+    let mut last = String::new();
     loop {
-        if let Err(e) = agent.post(&report) {
-            agent.log(format_args!("the report: {e}"));
-        }
-        std::thread::sleep(REPORT);
+        // The driver holds a report in memory, so it goes again. One that
+        // did not come to the driver goes again soon.
+        let pause = match agent.post(&report) {
+            Ok(_) => {
+                last.clear();
+                REPORT
+            }
+            Err(e) => {
+                agent.log_change(&mut last, format!("the report: {e}"));
+                RETRY
+            }
+        };
+        std::thread::sleep(pause);
         // Process 1 collects what ended in the meantime.
         child::collect(None);
     }
@@ -101,16 +111,25 @@ impl Agent {
         eprintln!("agent[{}] {text}", self.args.role.name());
     }
 
+    /// One line for a text while it repeats.
+    fn log_change(&self, last: &mut String, text: String) {
+        if *last != text {
+            self.log(&text);
+            *last = text;
+        }
+    }
+
     /// The one part of this boot, from the question to the end of its
     /// child. The result is what the driver hears then: the generation of
     /// the part, and why the container has no child.
     fn part(&self) -> (Option<String>, String) {
         // A question fails while no start of the actor is under way.
+        let mut last = String::new();
         let manifest = loop {
             match self.ask() {
                 Ok(manifest) => break manifest,
                 Err(e) => {
-                    self.log(e);
+                    self.log_change(&mut last, e);
                     std::thread::sleep(RETRY);
                 }
             }
