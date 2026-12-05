@@ -231,6 +231,8 @@ impl ActorJwtVerifier {
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[&self.issuer]);
         validation.set_audience(&[&self.audience]);
+        // jsonwebtoken checks the two only in a token that carries them.
+        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
         let claims = jsonwebtoken::decode::<Claims>(token, &key, &validation)
             .map_err(|e| e.to_string())?
             .claims;
@@ -380,7 +382,7 @@ mod tests {
     fn claims() -> Value {
         json!({
             "iss": ISSUER,
-            "aud": AUDIENCE,
+            "aud": [AUDIENCE],
             "exp": jsonwebtoken::get_current_timestamp() + 600,
             "sub": "actor/ws/alice",
             "actor.ate.dev": {"actorUID": "u1"},
@@ -390,6 +392,12 @@ mod tests {
     fn with(claim: &str, value: Value) -> Value {
         let mut claims = claims();
         claims[claim] = value;
+        claims
+    }
+
+    fn without(claim: &str) -> Value {
+        let mut claims = claims();
+        claims.as_object_mut().unwrap().remove(claim);
         claims
     }
 
@@ -448,8 +456,6 @@ mod tests {
             Ok(("ws/alice".to_string(), "u1".to_string()))
         );
 
-        let mut no_uid = claims();
-        no_uid.as_object_mut().unwrap().remove("actor.ate.dev");
         let mut hs256 = Header::new(Algorithm::HS256);
         hs256.kid = Some("k1".to_string());
         let hs256 =
@@ -462,13 +468,18 @@ mod tests {
                 idp.token(&with("iss", json!("https://another.test"))),
                 "InvalidIssuer",
             ),
-            (idp.token(&with("aud", json!("another"))), "InvalidAudience"),
+            (idp.token(&without("iss")), "Missing required claim: iss"),
+            (
+                idp.token(&with("aud", json!(["another"]))),
+                "InvalidAudience",
+            ),
+            (idp.token(&without("aud")), "Missing required claim: aud"),
             (idp.token(&with("exp", json!(expired))), "ExpiredSignature"),
             (
                 idp.token(&with("sub", json!("system:serviceaccount:ws:alice"))),
                 "is not an actor",
             ),
-            (idp.token(&no_uid), "names no actor uid"),
+            (idp.token(&without("actor.ate.dev")), "names no actor uid"),
             (
                 idp.token(&with("actor.ate.dev", json!({"actorUID": ""}))),
                 "names no actor uid",
