@@ -18,20 +18,12 @@ pub fn size(cpu_limit: &str, memory_limit: &str, default: Size) -> Result<Size, 
         cpu_millicores: if cpu_limit.is_empty() {
             default.cpu_millicores
         } else {
-            cpu_millicores(cpu_limit).ok_or_else(|| {
-                format!(
-                    "cpu_limit {cpu_limit:?}: expected a positive quantity such as 2, 0.5 or 500m"
-                )
-            })?
+            cpu_millicores(cpu_limit).map_err(|e| format!("cpu_limit {e}"))?
         },
         memory_bytes: if memory_limit.is_empty() {
             default.memory_bytes
         } else {
-            memory_bytes(memory_limit).ok_or_else(|| {
-                format!(
-                    "memory_limit {memory_limit:?}: expected a positive integer, with Ki, Mi, Gi, Ti, k, M, G or T"
-                )
-            })?
+            memory_bytes(memory_limit).map_err(|e| format!("memory_limit {e}"))?
         },
     })
 }
@@ -42,7 +34,12 @@ fn digits(s: &str) -> bool {
 
 /// A Kubernetes CPU quantity as millicores: "2", "0.5", "500m". Finer than a
 /// millicore, zero, or signed is rejected.
-fn cpu_millicores(q: &str) -> Option<i64> {
+pub fn cpu_millicores(q: &str) -> Result<i64, String> {
+    parse_cpu(q)
+        .ok_or_else(|| format!("{q:?}: expected a positive quantity such as 2, 0.5 or 500m"))
+}
+
+fn parse_cpu(q: &str) -> Option<i64> {
     if let Some(m) = q.strip_suffix('m') {
         if !digits(m) {
             return None;
@@ -67,7 +64,13 @@ fn cpu_millicores(q: &str) -> Option<i64> {
 
 /// A Kubernetes memory quantity as bytes: an unsigned integer, with a binary
 /// (Ki, Mi, Gi, Ti) or decimal (k, M, G, T) suffix or none.
-fn memory_bytes(q: &str) -> Option<i64> {
+pub fn memory_bytes(q: &str) -> Result<i64, String> {
+    parse_memory(q).ok_or_else(|| {
+        format!("{q:?}: expected a positive integer, with Ki, Mi, Gi, Ti, k, M, G or T")
+    })
+}
+
+fn parse_memory(q: &str) -> Option<i64> {
     const SUFFIXES: [(&str, i64); 8] = [
         ("Ki", 1 << 10),
         ("Mi", 1 << 20),
@@ -110,7 +113,7 @@ mod tests {
             ("+1", None),
             ("9223372036854775807", None),
         ] {
-            assert_eq!(cpu_millicores(q), want, "cpu {q:?}");
+            assert_eq!(cpu_millicores(q).ok(), want, "cpu {q:?}");
         }
         for (q, want) in [
             ("256Mi", Some(256 << 20)),
@@ -122,7 +125,7 @@ mod tests {
             ("0", None),
             ("-1Gi", None),
         ] {
-            assert_eq!(memory_bytes(q), want, "memory {q:?}");
+            assert_eq!(memory_bytes(q).ok(), want, "memory {q:?}");
         }
     }
 }
