@@ -427,7 +427,7 @@ sandbox and started the workload.
 
 [`docs/shortcomings.md`](docs/shortcomings.md) lists what the driver, the
 launcher and the harness do not do, and which of it needs a change in
-OpenShell or Substrate. The two that matter most: a resume through the
+OpenShell or Substrate. The two that matter most: a start through the
 gateway restarts the workload, and only an image built on the runtime image
 runs.
 
