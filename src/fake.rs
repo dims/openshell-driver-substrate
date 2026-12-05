@@ -58,9 +58,19 @@ fn state_of(actor: &ateapi::Actor) -> ActorState {
         .map_or(ActorState::Unspecified, |s| s.state())
 }
 
+/// Why every CRASHED actor of the fake crashed.
+pub const CRASH_MESSAGE: &str = "the worker pod is gone";
+
 /// Each write of an actor adds 1 to its version (`../store/atepg/atepg.go:448`).
+/// `crash` is set with CRASHED and cleared with any other state
+/// (`api/ateapi/v1/ateapi.proto:1056-1057`).
 fn set_state(actor: &mut ateapi::Actor, state: ActorState) {
-    actor.status.get_or_insert_default().state = state as i32;
+    let status = actor.status.get_or_insert_default();
+    status.state = state as i32;
+    status.crash = (state == ActorState::Crashed).then(|| ateapi::ActorCrash {
+        message: CRASH_MESSAGE.to_string(),
+        ..Default::default()
+    });
     actor.metadata.get_or_insert_default().version += 1;
 }
 

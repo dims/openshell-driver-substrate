@@ -21,7 +21,7 @@ use tokio_stream::StreamExt;
 use tonic::{Code, Request, Status};
 
 use crate::ateapi::{self, ActorState};
-use crate::fake::{FakeControl, Golden};
+use crate::fake::{CRASH_MESSAGE, FakeControl, Golden};
 use crate::{
     SubstrateComputeConfig, SubstrateComputeDriver, WATCH_POLL_INTERVAL, WatchStream, launch,
     template,
@@ -301,6 +301,27 @@ async fn stop_sets_the_mark_then_suspends_and_reverts_a_crashed_actor() {
     assert_eq!(f.fake.take_calls(), ["GetActor s1", "RevertActor s1"]);
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
     assert!(f.stopped("s1"));
+}
+
+#[tokio::test]
+async fn a_crashed_actor_reports_substrates_reason() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.fake.set_actor_state("s1", ActorState::Crashed);
+    let request = GetSandboxRequest {
+        sandbox_id: "s1".to_string(),
+        ..Default::default()
+    };
+    let got = f.driver.get_sandbox(Request::new(request)).await.unwrap();
+    let conditions = got.into_inner().sandbox.unwrap().status.unwrap().conditions;
+    let [ready] = conditions.as_slice() else {
+        panic!("{conditions:?}");
+    };
+    assert_eq!(
+        (ready.r#type.as_str(), ready.status.as_str()),
+        ("Ready", "False")
+    );
+    assert!(ready.message.contains(CRASH_MESSAGE), "{}", ready.message);
 }
 
 #[tokio::test]
