@@ -150,9 +150,10 @@ upstream and what to fix first here.
 
 ## State and recovery
 
-1. **The stopped mark lives with the bundle store.** It is a `.stopped` file
-   next to the bundle, read when the driver starts (`src/launch.rs`); a second
-   replica would not see the first one's marks.
+1. **The registry is one replica's.** The name and the stopped mark of each
+   sandbox are a file under `state_dir/sandboxes`, read when the driver
+   starts (`src/registry.rs`); a second replica would not see the first
+   one's marks.
 2. **One replica.** Bundles are files on a `ReadWriteOnce` volume plus a
    per-process map, the gateway's database is SQLite on another, the
    Deployment uses `Recreate`, and the launch Service selects every gateway
@@ -165,11 +166,11 @@ upstream and what to fix first here.
    its credential-store key are pointed at the data volume by name
    (`gateway.toml.tmpl`), and anything else it may keep there is lost on a
    restart.
-3. **Little reconciliation.** The driver drops the bundles and marks of
-   vanished actors once, at startup, if `ate-api-server` answers then, and
+3. **Little reconciliation.** The driver drops the bundles and registry
+   entries of vanished actors once, at startup, if `ate-api-server` answers then, and
    suspends a resumed actor the gateway stopped; nothing more. A lost gateway
-   database leaves actors in Substrate that no one owns. A lost bundle store
-   leaves running sandboxes whose launchers get 204 until the next `start`
+   database leaves actors in Substrate that no one owns. A lost state
+   directory leaves running sandboxes whose launchers get 204 until the next `start`
    mints a bundle, and the driver reports them under their ids, which the
    gateway adopts as their names (it takes the name from every snapshot, and
    a start waiting at that moment aborts). The same rename shows for one tick
@@ -190,11 +191,12 @@ upstream and what to fix first here.
    egress makes every sandbox of that template ask one time under the golden
    actor's name. The endpoint answers 403, the launcher reads its name
    again, and it asks again with no wait when the name changed.
-6. **Bundle store housekeeping.** One corrupt file under `state_dir` stops the
-   driver from starting, `.json.tmp` leftovers are never removed, writes are
-   not fsynced, and a bundle left by a crash between `DeleteActor` and
-   `remove` keeps its live secrets until the next driver start reaps it
-   (`src/launch.rs`, `delete_sandbox`, `reap_orphan_bundles`).
+6. **State directory housekeeping.** One corrupt file under `state_dir` stops
+   the driver from starting, `.json.tmp` leftovers are never removed, bundle
+   writes are not fsynced (registry writes are), and a bundle left by a crash
+   between `DeleteActor` and `remove` keeps its live secrets until the next
+   driver start reaps it (`src/launch.rs`, `src/registry.rs`,
+   `delete_sandbox`, `reap_orphans`).
 
 ## Security
 
