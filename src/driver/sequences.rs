@@ -598,6 +598,7 @@ async fn a_start_whose_launch_the_agents_did_not_take_fails_and_puts_the_mark_ba
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
+    let before = f.driver.registry.generation("s1");
     // An operator's resume right before the driver's: no wakeup comes.
     f.fake.before("ResumeActor", |fake| {
         fake.set_actor_state("s1", ActorState::Running);
@@ -609,6 +610,8 @@ async fn a_start_whose_launch_the_agents_did_not_take_fails_and_puts_the_mark_ba
         "actor s1 runs, and its agents did not take the launch of this start"
     );
     assert!(f.stopped("s1"));
+    // The agents keep the launch that they run at a later wakeup.
+    assert_eq!(f.driver.registry.generation("s1"), before);
 
     f.start("s1", "generation-3").await.unwrap();
     assert!(!f.stopped("s1"));
@@ -619,6 +622,7 @@ async fn a_failed_start_puts_the_mark_back_and_says_what_an_agent_reported() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
+    let before = f.driver.registry.generation("s1");
     f.fake.fail_next(
         "ResumeActor",
         Status::resource_exhausted("no worker has room"),
@@ -629,6 +633,7 @@ async fn a_failed_start_puts_the_mark_back_and_says_what_an_agent_reported() {
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
     assert!(f.stopped("s1"));
     assert_eq!(generation_of(&f.tickets, "s1"), None);
+    assert_eq!(f.driver.registry.generation("s1"), before);
 
     // The agent of the sandbox container has no child, and Substrate's
     // probe then ends the resume.
@@ -655,6 +660,7 @@ async fn a_start_that_the_gateway_cancels_ends_its_ticket() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
+    let before = f.driver.registry.generation("s1");
     // What an agent gets while the resume runs.
     let (tickets, got) = (f.tickets.clone(), Arc::new(Mutex::new(None)));
     f.fake.before("ResumeActor", {
@@ -668,6 +674,7 @@ async fn a_start_that_the_gateway_cancels_ends_its_ticket() {
         .unwrap_err();
     assert!(got.lock().unwrap().is_some());
     assert_eq!(generation_of(&f.tickets, "s1"), None);
+    assert_eq!(f.driver.registry.generation("s1"), before);
 }
 
 #[tokio::test]
