@@ -15,8 +15,8 @@ use crate::limits::{self, Size};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Where the driver keeps the name, the stop mark and the generation of
-    /// each sandbox. This path and each other one in the file is absolute.
+    /// Where the driver keeps the name and the generation of each sandbox.
+    /// This path and each other one in the file is absolute.
     pub state_dir: PathBuf,
     pub substrate: Substrate,
     pub control: Control,

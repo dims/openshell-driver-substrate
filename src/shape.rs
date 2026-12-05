@@ -317,11 +317,11 @@ pub fn template(
             },
         ],
         snapshot_config: Some(ateapi::SnapshotConfig {
-            // Whole-memory snapshots, so a restored sandbox is the frozen
-            // process and not a fresh boot.
-            preferred_fidelity: ateapi::SnapshotFidelity::Memory as i32,
-            // Each actor boots its own containers. A golden snapshot would
-            // give every actor the memory of one agent.
+            // The files and no memory: each resume is a boot, and the agents
+            // of a boot have no launch but the one of the start that woke
+            // them.
+            preferred_fidelity: ateapi::SnapshotFidelity::Rootfs as i32,
+            // Each actor boots its own containers.
             golden_snapshot_config: Some(ateapi::GoldenSnapshotConfig {
                 mode: ateapi::GoldenSnapshotMode::Disabled as i32,
             }),
@@ -468,7 +468,7 @@ pub(crate) mod tests {
     fn name_is_stable_and_dns_safe_and_covers_each_input() {
         let config = example();
         let base = name(&template(&config, &key(), IMAGE, config.size.default));
-        assert_eq!(base, "oshl-5a2bdf3f06f50962");
+        assert_eq!(base, "oshl-9698db95747695bc");
         assert!(is_ours(&base));
         assert!(
             base.chars()

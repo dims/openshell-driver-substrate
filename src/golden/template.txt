@@ -202,7 +202,7 @@ ActorTemplate {
     snapshot_config: Some(
         SnapshotConfig {
             storage_location: "",
-            preferred_fidelity: Memory,
+            preferred_fidelity: Rootfs,
             golden_snapshot_config: Some(
                 GoldenSnapshotConfig {
                     mode: Disabled,

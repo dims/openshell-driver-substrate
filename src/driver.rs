@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The `ComputeDriver` service: each call of the gateway as `ateapi.Control`
-//! calls. Which calls a start, a stop and a hold send is in `lifecycle`.
+//! calls. Which calls a start and a stop send is in `lifecycle`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use openshell_core::proto::compute::v1::{
@@ -18,7 +18,7 @@ use openshell_core::proto::compute::v1::{
     ValidateSandboxCreateRequest, ValidateSandboxCreateResponse, WatchSandboxesRequest,
     compute_driver_server::ComputeDriver,
 };
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::broadcast;
 use tonic::{Request, Response, Status};
 use wire::SecretKey;
 
@@ -47,13 +47,9 @@ pub struct SubstrateComputeDriver {
     /// The launch of each start under way, where the endpoint of the agents
     /// reads it.
     tickets: Arc<Tickets>,
-    /// The gateway's name for each sandbox, its stop mark and the generation
-    /// that its agents said they run. The mark goes on before the checkpoint
-    /// and off before the next resume.
+    /// The gateway's name for each sandbox, and the generation that its
+    /// agents said they run.
     registry: Arc<registry::Registry>,
-    /// One lock per actor around a stop, a start and the suspend of an actor
-    /// resumed behind the gateway's stop, so they do not interleave.
-    locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     /// The sandboxes `delete_sandbox` was asked to delete, for the watch
     /// loops: one created and deleted between two polls is in no snapshot,
     /// and the gateway waits for its deleted event.
@@ -87,7 +83,6 @@ impl SubstrateComputeDriver {
             control,
             tickets,
             registry,
-            locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             deleting: broadcast::channel(DELETING_CHANNEL_BUFFER).0,
             closing: tokio::sync::watch::channel(false).0,
         }
@@ -97,21 +92,6 @@ impl SubstrateComputeDriver {
     /// stream ends only with its client, and the drain waits for it.
     pub fn close_watches(&self) {
         self.closing.send_replace(true);
-    }
-
-    fn actor_lock(&self, name: &str) -> Arc<Mutex<()>> {
-        self.locks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(name.to_string())
-            .or_default()
-            .clone()
-    }
-
-    fn mark_stopped(&self, name: &str, stopped: bool) -> Result<(), Status> {
-        self.registry
-            .set_stopped(name, stopped)
-            .map_err(|e| registry_error(name, &e))
     }
 
     /// The launch of a start of `sandbox` in the actor as `read` has it.
@@ -158,14 +138,11 @@ impl SubstrateComputeDriver {
         Ok(())
     }
 
-    /// The calls of `lifecycle::stop`. The mark goes on before the first of
-    /// them, so a stop cut in flight reads as Stopped.
+    /// The calls of `lifecycle::stop`.
     ///
     /// `ABORTED` means the actor is not the one the driver read, or another
     /// operation holds it. The driver reads and decides one more time.
     async fn checkpoint(&self, actor_name: String) -> Result<(), Status> {
-        let lock = self.actor_lock(&actor_name);
-        let _held = lock.lock().await;
         let actor = ateapi::ObjectRef {
             atespace: self.config.substrate.atespace.clone(),
             name: actor_name,
@@ -185,7 +162,6 @@ impl SubstrateComputeDriver {
                 actor: Some(actor.clone()),
             })
             .await?;
-        self.mark_stopped(&actor.name, true)?;
         self.send(actor, &read, lifecycle::stop(state_of(&read)))
             .await
     }
@@ -241,37 +217,6 @@ impl SubstrateComputeDriver {
             }
         }
         Ok(())
-    }
-
-    /// The calls of `lifecycle::hold`, for an actor that the watch loop saw
-    /// run behind the gateway's stop. Runs off the watch loop.
-    async fn suspend_again(self, name: String) {
-        let lock = self.actor_lock(&name);
-        let _held = lock.lock().await;
-        if !self.registry.stopped().contains(&name) {
-            return;
-        }
-        let actor = ateapi::ObjectRef {
-            atespace: self.config.substrate.atespace.clone(),
-            name: name.clone(),
-        };
-        let Ok(read) = self
-            .control
-            .get_actor(ateapi::GetActorRequest {
-                actor: Some(actor.clone()),
-            })
-            .await
-        else {
-            return;
-        };
-        let calls = lifecycle::hold(state_of(&read), true);
-        if calls.is_empty() {
-            return;
-        }
-        tracing::info!(%name, "actor resumed behind the gateway's stop; suspending it again");
-        if let Err(status) = self.send(&actor, &read, calls).await {
-            tracing::warn!(%name, %status, "suspending the actor again failed");
-        }
     }
 
     /// Create `template` under `name` when it is not there.
@@ -471,7 +416,6 @@ impl ComputeDriver for SubstrateComputeDriver {
             sandbox: Some(actor_to_driver_sandbox(
                 &actor,
                 &self.registry.names(),
-                &self.registry.stopped(),
                 &self.tickets,
             )),
         }))
@@ -483,10 +427,9 @@ impl ComputeDriver for SubstrateComputeDriver {
     ) -> Result<Response<ListSandboxesResponse>, Status> {
         let actors = watch::driver_actors(&*self.control, &self.config.substrate.atespace).await?;
         let names = self.registry.names();
-        let stopped = self.registry.stopped();
         let sandboxes = actors
             .iter()
-            .map(|a| actor_to_driver_sandbox(a, &names, &stopped, &self.tickets))
+            .map(|a| actor_to_driver_sandbox(a, &names, &self.tickets))
             .collect();
         Ok(Response::new(ListSandboxesResponse { sandboxes }))
     }
@@ -600,7 +543,6 @@ impl ComputeDriver for SubstrateComputeDriver {
             Err(status) => return Err(status),
         }
         let launch = self.plan(&actor, &sandbox, &launch_authentication)?;
-        self.mark_stopped(&actor_name, false)?;
         self.start(&actor_ref, &actor, launch).await?;
 
         Ok(Response::new(CreateSandboxResponse::default()))
@@ -619,8 +561,6 @@ impl ComputeDriver for SubstrateComputeDriver {
             Status::failed_precondition("the gateway sent no sandbox with the start")
         })?;
         require_launch_authentication(&req.launch_authentication)?;
-        let lock = self.actor_lock(&actor_name);
-        let _held = lock.lock().await;
         let actor_ref = ateapi::ObjectRef {
             atespace: self.config.substrate.atespace.clone(),
             name: actor_name.clone(),
@@ -635,11 +575,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             .put(&actor_name, &sandbox.name)
             .map_err(|e| registry_error(&actor_name, &e))?;
         let launch = self.plan(&read, sandbox, &req.launch_authentication)?;
-        self.mark_stopped(&actor_name, false)?;
-        if let Err(status) = self.start(&actor_ref, &read, launch).await {
-            self.mark_stopped(&actor_name, true)?;
-            return Err(status);
-        }
+        self.start(&actor_ref, &read, launch).await?;
         Ok(Response::new(StartSandboxResponse::default()))
     }
 
@@ -699,7 +635,6 @@ impl ComputeDriver for SubstrateComputeDriver {
         &self,
         _request: Request<WatchSandboxesRequest>,
     ) -> Result<Response<Self::WatchSandboxesStream>, Status> {
-        let driver = self.clone();
         Ok(Response::new(watch::stream(
             self.control.clone(),
             self.config.substrate.atespace.clone(),
@@ -709,9 +644,6 @@ impl ComputeDriver for SubstrateComputeDriver {
             // task runs.
             self.deleting.subscribe(),
             self.closing.subscribe(),
-            move |name| {
-                tokio::spawn(driver.clone().suspend_again(name));
-            },
         )))
     }
 
