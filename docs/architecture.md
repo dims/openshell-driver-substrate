@@ -147,7 +147,10 @@ the process; a launcher polls again.
 | `authenticate_sandbox` | Unimplemented. |
 
 One `Control` channel connects at the first call and again after a lost
-connection; the TLS files are read once, at startup. A connect has 10 s.
+connection; the TLS files are read once, at startup. A TCP connect has 10 s.
+While a call waits, the channel sends an HTTP/2 ping every minute, as
+Substrate's own client does. A connection that does not answer in 10 s is
+closed, and the next call connects again.
 Each call has a deadline, 30 s when it reads or writes ate-api-server's
 store and 6 minutes for a resume, a suspend, a revert and a delete, and ends
 with `DeadlineExceeded` when it passes (`src/control.rs`). An interceptor adds
