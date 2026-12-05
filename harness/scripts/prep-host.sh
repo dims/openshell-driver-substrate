@@ -5,7 +5,7 @@
 #   sudo harness/scripts/prep-host.sh
 #
 # Environment: GO_VERSION and KIND_VERSION (default: the versions Substrate's
-# go.mod files pin, read from upstream main).
+# go.mod files pin at the commit in substrate.rev).
 set -o errexit -o nounset -o pipefail
 shopt -s inherit_errexit
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
@@ -15,7 +15,10 @@ case $(uname -m) in
   aarch64) ARCH=arm64 ;;
   *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
 esac
-SUBSTRATE_RAW=https://raw.githubusercontent.com/agent-substrate/substrate/main
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+# shellcheck source=harness/scripts/pins.sh
+. "$REPO/harness/scripts/pins.sh"
+SUBSTRATE_RAW=https://raw.githubusercontent.com/agent-substrate/substrate/$SUBSTRATE_REV
 
 step() { printf '\n== %s %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
 
