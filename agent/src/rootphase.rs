@@ -1,0 +1,281 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The root phase of the sandbox container. The container starts as uid 0
+//! with CHOWN, SETGID, SETPCAP and SETUID, for four things that an
+//! unchanged image needs: the resolver file in a root-owned `/etc`, a
+//! directory for the agent's files, a working directory for the workload,
+//! and the drop to the workload's identity.
+//!
+//! The phase reads its arguments only: it ends before the agent takes any
+//! input from the network. It follows no link and changes the owner of two
+//! directories, not of a tree. It runs before the agent starts a thread,
+//! because the capability calls change one thread.
+
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::Path;
+
+/// What the phase does. Every value comes from the agent's arguments.
+pub struct RootPhase<'a> {
+    /// The resolver file of the container, and the one address it names
+    /// after the phase.
+    pub resolver: &'a Path,
+    pub nameserver: &'a str,
+    /// The workload's identity.
+    pub uid: u32,
+    pub gid: u32,
+    /// The directory of the agent's files. The phase makes it with its
+    /// parents, for the workload's identity only.
+    pub private: &'a Path,
+    /// The workload's working directory.
+    pub workdir: &'a Path,
+}
+
+/// Why the phase did not end.
+#[derive(Debug)]
+pub enum Failure {
+    /// The container started as this user and not as root, so the process
+    /// has nothing to drop. Substrate starts a container as the `USER` of
+    /// its image, and gives another user than root no capability.
+    NotRoot(u32),
+    /// A step failed while the process was root.
+    AsRoot(io::Error),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRoot(uid) => write!(
+                f,
+                "the container starts as uid {uid}: the image must not name a USER"
+            ),
+            Self::AsRoot(e) => write!(f, "the root phase: {e}"),
+        }
+    }
+}
+
+impl RootPhase<'_> {
+    /// Point the resolver file at the nameserver, give the two directories
+    /// to the workload's identity, become that identity with no capability
+    /// and with `no_new_privs`, and enter the working directory.
+    pub fn run(&self) -> Result<(), Failure> {
+        // SAFETY: geteuid reads one value of the process.
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0 {
+            return Err(Failure::NotRoot(euid));
+        }
+        self.as_root().map_err(Failure::AsRoot)
+    }
+
+    fn as_root(&self) -> io::Result<()> {
+        if self.uid == 0 || self.gid == 0 {
+            return Err(io::Error::other("the workload identity must not be root"));
+        }
+        write_resolver(self.resolver, self.nameserver)?;
+        if let Some(parent) = self.private.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        own_dir(self.private, 0o700, self.uid, self.gid)?;
+        own_dir(self.workdir, 0o755, self.uid, self.gid)?;
+        drop_to(self.uid, self.gid)?;
+        std::env::set_current_dir(self.workdir)
+    }
+}
+
+/// A new file takes the place of `resolver`, so a link there is replaced
+/// and not followed.
+fn write_resolver(resolver: &Path, nameserver: &str) -> io::Result<()> {
+    let mut new = OsString::from(resolver);
+    new.push(".openshell");
+    match fs::remove_file(&new) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&new)?;
+    writeln!(file, "nameserver {nameserver}")?;
+    fs::rename(&new, resolver)
+}
+
+/// `dir` exists as a directory of `uid:gid`. A new one gets `mode`; one that
+/// is there keeps its mode, and what is in it keeps its owner. The process
+/// needs CAP_CHOWN only: it reads no directory that another user closed.
+fn own_dir(dir: &Path, mode: u32, uid: u32, gid: u32) -> io::Result<()> {
+    match DirBuilder::new().mode(mode).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    std::os::unix::fs::lchown(dir, Some(uid), Some(gid))
+}
+
+/// The sequence of `enter_capability_free_identity` in openshell-sandbox:
+/// the bounding set first, while the process may still change it.
+#[cfg(target_os = "linux")]
+fn drop_to(uid: u32, gid: u32) -> io::Result<()> {
+    const NONE: libc::c_ulong = 0;
+    fn check(result: libc::c_long) -> io::Result<()> {
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    // capset(2), version 3: two words for each set.
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    struct Sets {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    let last: libc::c_ulong = fs::read_to_string("/proc/sys/kernel/cap_last_cap")?
+        .trim()
+        .parse()
+        .map_err(io::Error::other)?;
+    for capability in 0..=last {
+        // SAFETY: prctl with integer arguments only.
+        check(unsafe { libc::prctl(libc::PR_CAPBSET_DROP, capability, NONE, NONE, NONE) }.into())?;
+    }
+    // SAFETY: an empty group list; then the three ids of the process, so it
+    // cannot take root back.
+    check(unsafe { libc::setgroups(0, std::ptr::null()) }.into())?;
+    check(unsafe { libc::setresgid(gid, gid, gid) }.into())?;
+    check(unsafe { libc::setresuid(uid, uid, uid) }.into())?;
+    let mut header = Header {
+        version: 0x2008_0522,
+        pid: 0,
+    };
+    let empty = [const {
+        Sets {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        }
+    }; 2];
+    // SAFETY: capset reads the header and the two words of each set.
+    check(unsafe { libc::syscall(libc::SYS_capset, &raw mut header, empty.as_ptr()) })?;
+    // SAFETY: prctl with integer arguments only.
+    check(
+        unsafe {
+            libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong,
+                NONE,
+                NONE,
+                NONE,
+            )
+        }
+        .into(),
+    )?;
+    check(
+        unsafe {
+            libc::prctl(
+                libc::PR_SET_NO_NEW_PRIVS,
+                1 as libc::c_ulong,
+                NONE,
+                NONE,
+                NONE,
+            )
+        }
+        .into(),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn drop_to(_uid: u32, _gid: u32) -> io::Result<()> {
+    Err(io::Error::other("the drop needs Linux"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use super::*;
+
+    #[test]
+    fn the_resolver_file_replaces_a_link_and_leaves_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, "nameserver 169.254.17.1\n").unwrap();
+        let resolver = dir.path().join("resolv.conf");
+        std::os::unix::fs::symlink(&target, &resolver).unwrap();
+        // What a first run left when it ended between the two steps.
+        fs::write(dir.path().join("resolv.conf.openshell"), "old").unwrap();
+
+        write_resolver(&resolver, "127.0.0.53").unwrap();
+
+        assert!(fs::symlink_metadata(&resolver).unwrap().is_file());
+        assert_eq!(
+            fs::read_to_string(&resolver).unwrap(),
+            "nameserver 127.0.0.53\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "nameserver 169.254.17.1\n"
+        );
+        assert!(!dir.path().join("resolv.conf.openshell").exists());
+    }
+
+    #[test]
+    fn a_directory_is_made_or_kept_and_a_link_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = fs::metadata(dir.path()).unwrap();
+        let (uid, gid) = (owner.uid(), owner.gid());
+
+        let made = dir.path().join("sandbox");
+        own_dir(&made, 0o700, uid, gid).unwrap();
+        assert_eq!(fs::metadata(&made).unwrap().mode() & 0o777, 0o700);
+        fs::write(made.join("kept"), "x").unwrap();
+        fs::set_permissions(&made, fs::Permissions::from_mode(0o750)).unwrap();
+        own_dir(&made, 0o700, uid, gid).unwrap();
+        assert!(made.join("kept").exists());
+        assert_eq!(fs::metadata(&made).unwrap().mode() & 0o777, 0o750);
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&made, &link).unwrap();
+        own_dir(&link, 0o700, uid, gid).unwrap_err();
+        own_dir(&made.join("kept"), 0o700, uid, gid).unwrap_err();
+    }
+
+    #[test]
+    fn a_start_as_another_user_than_root_changes_nothing() {
+        // SAFETY: geteuid reads one value of the process.
+        let euid = unsafe { libc::geteuid() };
+        // As root this test would run the phase and drop the test process.
+        assert_ne!(euid, 0, "run the tests as another user than root");
+        let dir = tempfile::tempdir().unwrap();
+        let phase = RootPhase {
+            resolver: &dir.path().join("resolv.conf"),
+            nameserver: "127.0.0.53",
+            uid: 1000,
+            gid: 1000,
+            private: &dir.path().join("private"),
+            workdir: &dir.path().join("sandbox"),
+        };
+        let failure = phase.run().unwrap_err();
+        assert!(matches!(failure, Failure::NotRoot(uid) if uid == euid));
+        assert_eq!(
+            failure.to_string(),
+            format!("the container starts as uid {euid}: the image must not name a USER")
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}

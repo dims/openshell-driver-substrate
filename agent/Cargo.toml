@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "openshell-substrate-agent"
+description = "The first process of both containers of a sandbox's actor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/dims/openshell-driver-substrate"
+publish = false
+
+# Its own workspace: an image build needs these sources and this lock file
+# only, and none of the driver's dependencies.
+[workspace]
+
+[lib]
+name = "agent"
+
+[dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
