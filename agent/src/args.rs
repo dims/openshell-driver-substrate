@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::net::SocketAddrV4;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use wire::{PublicKey, Role};
@@ -16,7 +17,7 @@ use wire::{PublicKey, Role};
 use crate::rootphase::RootPhase;
 
 pub const USAGE: &str = "\
-usage: agent supervisor|sandbox --endpoint HOST:PORT --driver-key KEY --dns ADDRESS:PORT --probe-port PORT
+usage: agent supervisor|sandbox --endpoint HOST:PORT --driver-key KEY --actor-uid-file FILE --dns ADDRESS:PORT --probe-port PORT
        the sandbox role also takes --uid UID --gid GID --resolver-file FILE --nameserver ADDRESS --private-dir DIR --public-dir DIR --workdir DIR";
 
 #[derive(Debug, PartialEq)]
@@ -26,6 +27,8 @@ pub struct Args {
     pub endpoint: Endpoint,
     /// The key that the driver seals each reply from.
     pub driver_key: PublicKey,
+    /// Where Substrate writes the uid of this actor.
+    pub actor_uid_file: PathBuf,
     /// Substrate's resolver in the actor.
     pub dns: SocketAddrV4,
     /// Where the wakeup probe of this container asks.
@@ -90,6 +93,7 @@ impl Args {
             role,
             endpoint: flags.take("--endpoint")?,
             driver_key: flags.take("--driver-key")?,
+            actor_uid_file: flags.take("--actor-uid-file")?,
             dns: flags.take("--dns")?,
             probe_port: flags.take("--probe-port")?,
             root: match role {
@@ -127,6 +131,8 @@ mod tests {
             "openshell-driver.openshell.svc.cluster.local:17790",
             "--driver-key",
             KEY,
+            "--actor-uid-file",
+            "/run/ate/actor-uid",
             "--dns",
             "169.254.17.1:53",
             "--probe-port",
@@ -168,6 +174,7 @@ mod tests {
                     port: 17790,
                 },
                 driver_key: KEY.parse().unwrap(),
+                actor_uid_file: "/run/ate/actor-uid".into(),
                 dns: "169.254.17.1:53".parse().unwrap(),
                 probe_port: 17901,
                 root: None,

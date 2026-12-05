@@ -14,7 +14,10 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use wire::{File, Manifest, Reply, Request, SecretKey};
+use wire::{File, Manifest, Reply, Request, Role, SecretKey};
+
+/// The uid of the agent's actor.
+const ACTOR: &str = "actor-1";
 
 /// What the driver of the test holds for the agent.
 #[derive(Clone)]
@@ -37,6 +40,11 @@ struct Driver {
     /// The key of the agent's container.
     agent: SecretKey,
     holds: Arc<Mutex<Holds>>,
+    /// Where Substrate writes the uid of the agent's actor.
+    actor: tempfile::NamedTempFile,
+    /// The container that the driver makes its replies for. The agent of a
+    /// test is the supervisor of `ACTOR`.
+    to: Arc<Mutex<(&'static str, Role)>>,
     /// The holder of the key of the agent's container makes the replies.
     forges: Arc<Mutex<bool>>,
     /// The driver sends the box of its last reply again.
@@ -49,13 +57,16 @@ impl Driver {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (key, agent) = (SecretKey::generate(), SecretKey::generate());
+        let actor = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(actor.path(), format!("{ACTOR}\n")).unwrap();
+        let to = Arc::new(Mutex::new((ACTOR, Role::Supervisor)));
         let holds = Arc::new(Mutex::new(holds));
         let forges = Arc::new(Mutex::new(false));
         let repeats = Arc::new(Mutex::new(false));
         let (seen, requests) = channel();
         let (own, container, now, forged) =
             (key.clone(), agent.clone(), holds.clone(), forges.clone());
-        let (repeated, mut last) = (repeats.clone(), Vec::new());
+        let (repeated, mut last, container_of) = (repeats.clone(), Vec::new(), to.clone());
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 // The agent of a test that ended sends no whole request.
@@ -88,7 +99,8 @@ impl Driver {
                             &own
                         };
                         if !*repeated.lock().unwrap() {
-                            last = reply.seal(key, from);
+                            let (actor, role) = *container_of.lock().unwrap();
+                            last = reply.seal(actor, role, key, from);
                         }
                         ("200 OK", last.clone())
                     }
@@ -109,6 +121,8 @@ impl Driver {
             port,
             key,
             agent,
+            actor,
+            to,
             holds,
             forges,
             repeats,
@@ -201,6 +215,8 @@ fn command(driver: &Driver, role: &str, probe_port: u16) -> Command {
         .arg(role)
         .args(["--endpoint", &format!("127.0.0.1:{}", driver.port)])
         .args(["--driver-key", &driver.key.public().to_string()])
+        .arg("--actor-uid-file")
+        .arg(driver.actor.path())
         .args(["--dns", "127.0.0.1:53"])
         .args(["--probe-port", &probe_port.to_string()])
         .env(wire::KEY_ENV, driver.agent.hex());
@@ -586,6 +602,51 @@ fn an_agent_with_no_key_in_its_environment_does_not_start() {
         );
         assert!(!said.contains("not a key"), "{said}");
     }
+}
+
+#[test]
+fn an_agent_with_no_uid_of_its_actor_does_not_start() {
+    let driver = Driver::start(Holds::Wait);
+    let file = driver.actor.path();
+    for text in [Some(""), Some("\n"), None] {
+        match text {
+            Some(text) => std::fs::write(file, text).unwrap(),
+            None => std::fs::remove_file(file).unwrap(),
+        }
+        let output = command(&driver, "supervisor", free_port())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{text:?}");
+        let said = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            said.starts_with(&format!("agent: {}", file.display())),
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn a_reply_for_another_container_opens_no_gate() {
+    let driver = Driver::start(Holds::Wait);
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    // The token of another actor was on the question, or the question was
+    // in the box of the other container.
+    for to in [("actor-2", Role::Supervisor), (ACTOR, Role::Sandbox)] {
+        *driver.to.lock().unwrap() = to;
+        driver.hold(Holds::Generation(agent.manifest("1")));
+        while driver.requests.try_recv().is_ok() {}
+        for _ in 0..2 {
+            let question = agent.waking(&driver);
+            assert!(matches!(question, Request::Ask { have: None, .. }));
+        }
+        assert_eq!(agent.probe(), Some(503));
+        assert_eq!(agent.child("1"), None);
+        assert_eq!(read(&agent.token()), None);
+    }
+
+    *driver.to.lock().unwrap() = (ACTOR, Role::Supervisor);
+    agent.wake();
+    agent.running("1");
 }
 
 #[test]

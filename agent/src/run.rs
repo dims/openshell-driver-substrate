@@ -65,12 +65,15 @@ struct Agent {
     /// The key of this container. Each request goes to the driver in a box
     /// from it.
     key: SecretKey,
+    /// The uid of this actor. The agent takes a reply for it only.
+    actor: String,
     gate: Arc<Gate>,
     child: Child,
 }
 
 /// Run the agent. It returns only when it cannot start.
 pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
+    let actor = actor_uid(&args.actor_uid_file)?;
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, args.probe_port))?;
     // Before the first thread: the phase changes the identity of one thread.
     let not_root = match args.root.take().map(|phase| phase.run()) {
@@ -88,6 +91,7 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
     let mut agent = Agent {
         args,
         key,
+        actor,
         gate,
         child: Child::Nothing,
     };
@@ -185,7 +189,15 @@ impl Agent {
             key: question.public(),
         };
         let response = self.post(&request)?;
-        let reply = Reply::open(&response.body, &self.args.driver_key, &question)?;
+        // The token of another actor can be on the question when it comes
+        // to the driver.
+        let reply = Reply::open(
+            &response.body,
+            &self.args.driver_key,
+            &question,
+            &self.actor,
+            self.args.role,
+        )?;
         // The question can change on its way to the driver.
         match reply {
             Reply::Keep(kept) if have.as_ref() != Some(&kept) => Err(format!(
@@ -288,6 +300,19 @@ impl Agent {
         if let Child::Failed(failed) = &mut self.child {
             failed.report = Instant::now() + REPORT;
         }
+    }
+}
+
+/// The uid of this actor, as Substrate writes it into `file`.
+fn actor_uid(file: &Path) -> io::Result<String> {
+    let uid = fs::read_to_string(file)
+        .map_err(|e| io::Error::other(format!("{}: {e}", file.display())))?;
+    match uid.trim() {
+        "" => Err(io::Error::other(format!(
+            "{} has no uid of an actor",
+            file.display()
+        ))),
+        uid => Ok(uid.to_string()),
     }
 }
 

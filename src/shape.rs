@@ -171,8 +171,9 @@ pub fn is_ours(template_name: &str) -> bool {
 /// The template of a sandbox, with no metadata. The sandbox container runs
 /// `image` and the supervisor container runs OpenShell's supervisor image,
 /// both unchanged. The first process of each is the agent, from an image
-/// volume. `key` is the driver's key: an agent takes a reply from it only,
-/// and opens the reply with the key in its container's environment. The
+/// volume. `key` is the driver's key: an agent seals each request to it
+/// with the key in its container's environment, and takes from it only a
+/// reply for its container of the actor in the identity volume. The
 /// supervisor keeps its own container: the sandbox's resolver points at the
 /// sandbox's relay, and the supervisor's policy DNS needs the actor's
 /// resolver for upstream lookups.
@@ -196,6 +197,8 @@ pub fn template(
             &format!("{}:{}", network.launch_host, network.launch_port),
             "--driver-key",
             &key.public().to_string(),
+            "--actor-uid-file",
+            &format!("{}/{}", layout::IDENTITY_DIR, layout::ACTOR_UID_FILE),
             "--dns",
             &layout::ACTOR_DNS.to_string(),
             "--probe-port",
@@ -287,7 +290,10 @@ pub fn template(
                 &images.supervisor,
                 layout::SUPERVISOR_PROBE_PORT,
                 &[],
-                &[(AGENT_VOLUME, layout::AGENT_DIR)],
+                &[
+                    (AGENT_VOLUME, layout::AGENT_DIR),
+                    (IDENTITY_VOLUME, layout::IDENTITY_DIR),
+                ],
                 &[],
             ),
         ],
@@ -462,7 +468,7 @@ pub(crate) mod tests {
     fn name_is_stable_and_dns_safe_and_covers_each_input() {
         let config = example();
         let base = name(&template(&config, &key(), IMAGE, config.size.default));
-        assert_eq!(base, "oshl-e78ce66b3327fe8e");
+        assert_eq!(base, "oshl-5a2bdf3f06f50962");
         assert!(is_ours(&base));
         assert!(
             base.chars()

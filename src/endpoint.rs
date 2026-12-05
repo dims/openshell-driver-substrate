@@ -5,7 +5,7 @@
 //! from the key of its container, and Substrate's egress puts the actor's
 //! token on it. The token says which actor sends the request, and the key
 //! says which container of it. The answer to a question is in a box to the
-//! key of the question.
+//! key of the question, and the box names that actor and that container.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -118,7 +118,7 @@ impl Endpoint {
                         "part of a launch handed out"
                     );
                 }
-                Ok(reply.seal(&key, &self.key))
+                Ok(reply.seal(&uid, role, &key, &self.key))
             }
             Ok(Request::Failed { generation, text }) => {
                 let text = format!("the {} container: {text}", role.name());
@@ -187,6 +187,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::process::CommandExt;
+    use std::path::Path;
     use std::process::{Child, Command};
     use std::sync::Mutex;
     use std::time::Instant;
@@ -282,7 +283,8 @@ mod tests {
         }
 
         /// The question of the agent of `role`, as actor `ws/alice`, and the
-        /// reply that the agent opens with the key of the question.
+        /// reply that the agent of that container opens with the key of the
+        /// question.
         async fn ask(&self, role: Role, have: Option<&str>) -> Result<Reply, (StatusCode, String)> {
             let question = SecretKey::generate();
             let request = Request::Ask {
@@ -292,7 +294,7 @@ mod tests {
             let token = self.idp.token(&claims());
             match self.post(Some(&token), self.sealed(role, &request)).await {
                 (StatusCode::OK, body) => {
-                    Ok(Reply::open(&body, &self.key.public(), &question).unwrap())
+                    Ok(Reply::open(&body, &self.key.public(), &question, "u1", role).unwrap())
                 }
                 (status, body) => Err((status, String::from_utf8(body).unwrap())),
             }
@@ -377,7 +379,7 @@ mod tests {
         let supervisor = container_key(&fixture.key, Role::Supervisor);
         for request in [&question, &report] {
             for body in [
-                br#"{"version":3,"body":{"failed":{"generation":"g2","text":"no child"}}}"#
+                br#"{"version":4,"body":{"failed":{"generation":"g2","text":"no child"}}}"#
                     .to_vec(),
                 request.seal(&driver, &other),
                 // The box of an agent of another driver.
@@ -420,10 +422,19 @@ mod tests {
             container_key(&fixture.key, Role::Supervisor),
             container_key(&fixture.key, Role::Sandbox),
         ] {
-            assert!(Reply::open(&sealed, &driver, &other).is_err());
+            assert!(Reply::open(&sealed, &driver, &other, "u1", Role::Supervisor).is_err());
+        }
+        // The box names the actor of the token and the container of the key
+        // that the question came in.
+        let open = |actor, role| Reply::open(&sealed, &driver, &question, actor, role);
+        for (actor, role) in [("u2", Role::Supervisor), ("u1", Role::Sandbox)] {
+            assert_eq!(
+                open(actor, role).unwrap_err(),
+                "the reply is for the supervisor container of actor u1"
+            );
         }
         assert_eq!(
-            Reply::open(&sealed, &driver, &question),
+            open("u1", Role::Supervisor),
             Ok(Reply::Run(manifest("g2", "supervisor")))
         );
 
@@ -522,7 +533,7 @@ mod tests {
         fixture.tickets.forget("alice");
         let token = fixture.idp.token(&claims());
         let sandbox = container_key(&fixture.key, Role::Sandbox);
-        let no_request = Reply::Wait.seal(&fixture.key.public(), &sandbox);
+        let no_request = Reply::Wait.seal("u1", Role::Sandbox, &fixture.key.public(), &sandbox);
         assert_eq!(
             fixture.post(Some(&token), no_request).await.0,
             StatusCode::BAD_REQUEST
@@ -619,7 +630,9 @@ mod tests {
     }
 
     impl Agent {
-        fn start(endpoint: u16, driver: &SecretKey) -> Self {
+        /// `actor_uid` is the file where Substrate writes the uid of the
+        /// actor.
+        fn start(endpoint: u16, driver: &SecretKey, actor_uid: &Path) -> Self {
             let target = concat!(env!("CARGO_MANIFEST_DIR"), "/agent/target");
             let built = Command::new(env!("CARGO"))
                 .args(["build", "--quiet", "--manifest-path"])
@@ -646,6 +659,8 @@ mod tests {
                 .arg(Role::Supervisor.name())
                 .args(["--endpoint", &format!("127.0.0.1:{endpoint}")])
                 .args(["--driver-key", &driver.public().to_string()])
+                .arg("--actor-uid-file")
+                .arg(actor_uid)
                 .args(["--dns", "127.0.0.1:53"])
                 .args(["--probe-port", &probe_port.to_string()])
                 .env(wire::KEY_ENV, container_key(driver, Role::Supervisor).hex())
@@ -751,7 +766,9 @@ mod tests {
         };
 
         // No start is under way: the gate stays shut.
-        let agent = Agent::start(port, &fixture.key);
+        let actor_uid = dir.path().join("actor-uid");
+        std::fs::write(&actor_uid, "u1").unwrap();
+        let agent = Agent::start(port, &fixture.key, &actor_uid);
         until("the agent listens", || agent.probe().is_some());
         assert_eq!(agent.probe(), Some(503));
 
