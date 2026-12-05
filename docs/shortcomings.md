@@ -244,11 +244,20 @@ needs a change upstream and what to fix first here.
    of its question, in a box for the key of the agent's container
    (`wire/src/lib.rs`). A reader of the hop can use the token for its 600 s,
    from any pod: for a part of a start that is under way, which it cannot open
-   without the key of that container (item 2), and for a false report, which
-   shows the sandbox as Error. Closing it takes two changes: the driver must
-   serve TLS on the endpoint (it serves only HTTP, `src/main.rs`), and the
-   egress must trust an in-cluster origin, which it does not today: an `https`
-   rule re-originates against the public roots only
+   without the key of that container (item 2); for a false report, which
+   shows the sandbox as Error; and for a question that names the generation of
+   a start, which the driver takes as the agent's word that the container runs
+   it. The questions and the reports are not sealed. So one who can change the
+   traffic of the hop can also put the token of another actor on the question
+   of an agent. During a start of that actor, the agent then gets a part of
+   its launch. The sandbox refuses a bootstrap of another actor's uid. The
+   agent of the supervisor container does not know its actor, and it starts
+   the supervisor with what it gets. No one on the hop can make a reply. A
+   `keep` names its generation, so an agent that runs another one does not
+   take it. Closing it takes two changes: the driver must serve TLS on the
+   endpoint (it serves only HTTP, `src/main.rs`), and the egress must trust an
+   in-cluster origin, which it does not today: an `https` rule re-originates
+   against the public roots only
    (`/etc/ssl/certs/ca-certificates.crt` in Substrate's agentgateway egress
    config), so a servicedns or harness-CA certificate would not verify. The
    second part is an upstream change.
@@ -270,9 +279,9 @@ needs a change upstream and what to fix first here.
    reads no environment of process 1 (item 4), and the supervisor's key is in
    another container. A caller with the token and no key gets a box that it
    cannot open. On clusters with such a policy rule, a workload that asked
-   each 5 ms got such a box in 8 starts of 10 and no answer in the other 2,
-   and each start ended `Ready`. The helpdesk policy has no such rule, and the
-   connection fails with `EACCES`.
+   each 5 ms during its starts got such a box or no answer, and each start
+   ended `Ready`. The helpdesk policy has no such rule, and the connection
+   fails with `EACCES`.
 3. **Every per-actor snapshot carries the generation's credentials and the
    keys of both agents.** The supervisor's files sit on its container's
    `/tmp`, a tmpfs in guest memory; the TLS key of the boundary sits on the

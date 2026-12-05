@@ -341,8 +341,9 @@ Then both agents do the same thing (`agent/src/run.rs`):
   the probe of the sandbox container when `openshell-sandbox` is started.
 - `wait` means that the driver has nothing for this container yet. The agent
   stops its child and asks again after 200 ms.
-- `keep` means that the container runs what the driver holds. The gate opens
-  for the probe request that waits.
+- `keep` means that the container runs what the driver holds. It names the
+  generation, and the agent takes it only when it runs that generation. Then
+  the gate opens for the probe request that waits.
 - Between wakeups the agent collects ended processes, as process 1 does. When
   its child ends, it ends each other process of its container, removes the
   child's files and tells the driver which generation ended. The driver shows
@@ -751,8 +752,10 @@ and not the launch. A reader of the template has the container's key, and the
 holder of either key of a box can make the box. The key of the question is the
 agent's alone, and it makes a new one for each question. So the agent takes a
 reply from the driver's key only, which the template gives it, and only as the
-answer to the question that it sent: nothing else on the path can tell it what
-to run. The launch is bound to the actor's uid: the endpoint refuses a token
+answer to a question that it sent. The question is not sealed, and one who
+changes it on the hop changes what the driver answers. A `keep` names its
+generation for that reason: an agent that runs another one does not take it.
+The launch is bound to the actor's uid: the endpoint refuses a token
 whose `actor.ate.dev` uid is not the ticket's, and the sandbox refuses a
 bootstrap whose `substrate.actor_uid` claim does not match
 `/run/ate/actor-uid`, so material for an earlier actor of the same name is
