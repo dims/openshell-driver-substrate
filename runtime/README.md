@@ -63,7 +63,7 @@ directory, which the sandbox role writes to `/run/openshell/workdir`, as
 file, copies the
 files into the channel directory, removes them from the shared dir and starts
 `openshell-sandbox` under `setpriv --no-new-privs`. A newer generation, which
-every gateway `start` and `resume` brings, replaces both processes.
+every gateway `start` brings, replaces both processes.
 
 The supervisor listens on `169.254.17.2:17777`, the address of every Substrate
 actor, and the sandbox dials it; the launcher waits for that listener in
