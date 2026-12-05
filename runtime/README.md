@@ -12,7 +12,7 @@ REGISTRY=localhost:5001 runtime/build.sh
 
 | In the image | Why |
 |---|---|
-| `/openshell-sandbox`, `/openshell-supervisor` | OpenShell's binaries, static musl, copied from `quay.io/ai-openshell/{sandbox,supervisor}` |
+| `/openshell-sandbox`, `/openshell-supervisor` | OpenShell's binaries, copied from `quay.io/ai-openshell/{sandbox,supervisor}`. The sandbox is static musl. The supervisor needs glibc, which the base image has |
 | `/opt/openshell-substrate/launcher.py` | the first process of the sandbox and supervisor containers |
 | `python:3.12-slim`, with `setpriv` | the launcher is Python; `setpriv --no-new-privs` sets the flag Substrate has no field for |
 | `USER 65532:65532`, `/etc` owned by that user | the identity every bundle names; the launcher rewrites `resolv.conf` without root |
