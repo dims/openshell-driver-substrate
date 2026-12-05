@@ -22,7 +22,7 @@ use tonic::Status;
 use crate::conditions::actor_to_driver_sandbox;
 use crate::registry::Registry;
 use crate::substrate::{self, ActorReader};
-use crate::{ateapi, template};
+use crate::{ateapi, lifecycle, template};
 
 /// The time between two polls.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -87,9 +87,8 @@ pub(crate) fn stream(
                     .as_ref()
                     .map(|m| m.name.clone())
                     .unwrap_or_default();
-                let running =
-                    a.status.as_ref().map(|s| s.state()) == Some(ateapi::ActorState::Running);
-                if running && stopped.contains(&name) {
+                let state = a.status.as_ref().map(|s| s.state()).unwrap_or_default();
+                if !lifecycle::hold(state, stopped.contains(&name)).is_empty() {
                     runs_behind_a_stop(name);
                 }
             }

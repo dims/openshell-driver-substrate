@@ -527,6 +527,28 @@ async fn start_stores_the_new_bundle_clears_the_mark_and_resumes() {
 }
 
 #[tokio::test]
+async fn start_finishes_a_suspend_or_a_revert_that_an_earlier_call_left_under_way() {
+    for (state, finish) in [
+        (ActorState::Suspending, "SuspendActor s1"),
+        (ActorState::Reverting, "RevertActor s1"),
+    ] {
+        let f = fixture();
+        f.create("s1").await.unwrap();
+        f.stop("s1").await.unwrap();
+        f.fake.set_actor_state("s1", state);
+        f.fake.take_calls();
+
+        f.start("s1", "generation-2").await.unwrap();
+        assert_eq!(
+            f.fake.take_calls(),
+            ["GetActor s1", finish, "ResumeActor s1"]
+        );
+        assert_eq!(f.state("s1"), Some(ActorState::Running));
+        assert!(!f.stopped("s1"));
+    }
+}
+
+#[tokio::test]
 async fn a_failed_start_puts_the_mark_back_and_keeps_the_new_bundle() {
     let f = fixture();
     f.create("s1").await.unwrap();

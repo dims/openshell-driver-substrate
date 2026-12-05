@@ -71,7 +71,7 @@ Substrate's actor lifecycle:
 | OpenShell call | What the driver does |
 |---|---|
 | `create_sandbox` | `CreateActorTemplate` (reused by content hash), `CreateActor`, `CreateActorEgressPolicy`, store the bundle bound to the actor's uid, `ResumeActor` |
-| `start_sandbox` | store the bundle of the new generation, clear the stopped mark, `ResumeActor` |
+| `start_sandbox` | store the bundle of the new generation, clear the stopped mark, `ResumeActor`; a suspend or a revert that is under way is finished first |
 | `stop_sandbox` | set the stopped mark, then `SuspendActor` with synchronous durability; `RevertActor` for a `CRASHED` or `REVERTING` actor |
 | `delete_sandbox` | name the sandbox to the watch loop, `DeleteActor`, drop the bundle and the mark |
 | `get_sandbox` / `list_sandboxes` | `GetActor` / `ListActors`, the actors of `oshl-` templates |
