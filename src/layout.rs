@@ -50,7 +50,7 @@ pub const SANDBOX_DIR: &str = "/.openshell/channel/sandbox";
 /// Where openshell-sandbox puts the supervisor's CA for the workload.
 pub const SUPERVISOR_CA_DIR: &str = "/run/openshell-supervisor-ca";
 
-/// The uid of this actor, from Substrate, in the sandbox container.
+/// The uid of this actor, from Substrate, in each container.
 pub const IDENTITY_DIR: &str = "/run/ate";
 pub const ACTOR_UID_FILE: &str = "actor-uid";
 

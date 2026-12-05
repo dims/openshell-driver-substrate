@@ -18,6 +18,8 @@ ActorTemplate {
                 "openshell-driver.ate-openshell-microvm.svc.cluster.local:17790",
                 "--driver-key",
                 "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+                "--actor-uid-file",
+                "/run/ate/actor-uid",
                 "--dns",
                 "169.254.17.1:53",
                 "--probe-port",
@@ -98,6 +100,8 @@ ActorTemplate {
                 "openshell-driver.ate-openshell-microvm.svc.cluster.local:17790",
                 "--driver-key",
                 "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+                "--actor-uid-file",
+                "/run/ate/actor-uid",
                 "--dns",
                 "169.254.17.1:53",
                 "--probe-port",
@@ -125,6 +129,10 @@ ActorTemplate {
                 VolumeMount {
                     name: "agent",
                     mount_path: "/opt/openshell-substrate",
+                },
+                VolumeMount {
+                    name: "identity",
+                    mount_path: "/run/ate",
                 },
             ],
             security_context: Some(
