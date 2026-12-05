@@ -50,8 +50,11 @@ axum = "0.8"
 jsonwebtoken = "10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "json"] }
 serde_json = "1"
-# Already in the graph through openshell-core; declared here for the template name.
+# Already in the graph through openshell-core; declared here for the template
+# name and the mark of a launch.
 sha2 = "0.10"
+# The messages to and from the agent.
+wire = { package = "openshell-substrate-wire", path = "wire" }
 tokio-stream = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

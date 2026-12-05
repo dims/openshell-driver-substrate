@@ -1,0 +1,114 @@
+== supervisor
+generation: generation-1-cad5c8625b20ded2
+argv: ["/openshell-supervisor", "--backend-descriptor-file", "/tmp/openshell-supervisor/runtime-descriptor.json", "--auth-bundle-file", "/tmp/openshell-supervisor/auth.json", "--workdir", "/sandbox"]
+env: OPENSHELL_ADMITTED_ISOLATION_BACKEND=openshell-sandbox
+env: OPENSHELL_ENDPOINT=https://gateway.test:17670
+env: OPENSHELL_GATEWAY_TLS_SERVER_NAME=gateway.test
+env: OPENSHELL_LOG_LEVEL=info
+env: OPENSHELL_MAIN_PROCESS_SPEC={"version":1,"command":[],"tty":true,"await_main_process_attachment":false}
+env: OPENSHELL_NETWORK_RUNTIME_CAPABILITIES=policy-dns-transparent-tcp
+env: OPENSHELL_SANDBOX=name-of-s1
+env: OPENSHELL_SANDBOX_ID=s1
+env: OPENSHELL_SSH_SOCKET_PATH=/tmp/openshell-supervisor/ssh.sock
+env: OPENSHELL_TLS_CA=/tmp/openshell-supervisor/gateway-ca.pem
+wait_listen: Some(169.254.17.2:17777)
+stop_grace_secs: 10
+file: /tmp/openshell-supervisor/runtime-descriptor.json 600
+{
+  "boundary_id": "s1",
+  "generation": "generation-1",
+  "host_gateway_ip": null,
+  "provisioning_evidence": {
+    "evidence_digest": "4d4183be348ad4b2ec1a8060087336691caa1ec8339e4570a04f38fcb07f4bac",
+    "generation": "generation-1"
+  },
+  "resource_claims": {
+    "substrate.actor_uid": "u1"
+  },
+  "session_id": "6d1f4a52-0c7e-4b53-9a51-3f2e8c9d0b17",
+  "tls": {
+    "server_name": "sandbox.6d1f4a52-0c7e-4b53-9a51-3f2e8c9d0b17.openshell.internal",
+    "trust_anchor_pem": "trust anchor a"
+  },
+  "transport": {
+    "authority": "sandbox.6d1f4a52-0c7e-4b53-9a51-3f2e8c9d0b17.openshell.internal",
+    "kind": "runtime-initiated-tcp",
+    "listen_address": "169.254.17.2:17777"
+  },
+  "workload_identity": {
+    "gid": 1001,
+    "resource_digest": "img@sha256:abc",
+    "source": "image",
+    "supplementary_gids": [],
+    "uid": 1000
+  }
+}
+file: /tmp/openshell-supervisor/auth.json 600
+{
+  "auth_epoch": 1,
+  "gateway_expires_at": 9223372036854775807,
+  "gateway_token": "gateway.token.value",
+  "runtime_generation": "generation-1",
+  "sandbox_expires_at": 9223372036854775807,
+  "sandbox_token": "sandbox.token.value",
+  "session_id": "6d1f4a52-0c7e-4b53-9a51-3f2e8c9d0b17",
+  "session_rotation": 1
+}
+file: /tmp/openshell-supervisor/gateway-ca.pem 600
+gateway ca
+
+== sandbox
+generation: generation-1-cad5c8625b20ded2
+argv: ["/.openshell/runtime/openshell-sandbox", "--bootstrap", "/.openshell/channel/sandbox/bootstrap.json", "--log-level", "info"]
+wait_listen: None
+stop_grace_secs: 10
+file: /.openshell/channel/sandbox/bootstrap.json 600
+{
+  "auth_epoch": 1,
+  "boundary_id": "s1",
+  "child_env": {
+    "FROM_TEMPLATE": "spec"
+  },
+  "gateway_id": "gateway-test",
+  "generation": "generation-1",
+  "listener": {
+    "addresses": [
+      "169.254.17.2:17777"
+    ],
+    "authority": "sandbox.6d1f4a52-0c7e-4b53-9a51-3f2e8c9d0b17.openshell.internal",
+    "kind": "runtime-initiated-tls-tcp",
+    "tls": {
+      "certificate_chain_path": "/.openshell/channel/sandbox/server.crt",
+      "private_key_path": "/.openshell/channel/sandbox/server.key"
+    }
+  },
+  "provisioning_evidence": {
+    "evidence_digest": "4d4183be348ad4b2ec1a8060087336691caa1ec8339e4570a04f38fcb07f4bac",
+    "generation": "generation-1"
+  },
+  "resource_claim_files": {
+    "substrate.actor_uid": "/run/ate/actor-uid"
+  },
+  "resource_claims": {
+    "substrate.actor_uid": "u1"
+  },
+  "session_id": "6d1f4a52-0c7e-4b53-9a51-3f2e8c9d0b17",
+  "session_rotation": 1,
+  "verification_keys": [
+    {
+      "key_id": "test-key",
+      "public_key_pem": "public-key"
+    }
+  ],
+  "workload_identity": {
+    "gid": 1001,
+    "resource_digest": "img@sha256:abc",
+    "source": "image",
+    "supplementary_gids": [],
+    "uid": 1000
+  }
+}
+file: /.openshell/channel/sandbox/server.crt 600
+certificate chain a
+file: /.openshell/channel/sandbox/server.key 600
+private key a

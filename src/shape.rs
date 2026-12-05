@@ -345,7 +345,7 @@ pub fn egress_rules(config: &Config) -> Vec<ateapi::EgressRule> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
 
     use openshell_core::proto::compute::v1::{
@@ -362,7 +362,7 @@ mod tests {
 
     /// `actual` is the text of the file `name` in `src/golden`. With
     /// `UPDATE_GOLDEN=1`, the test writes the file first.
-    fn golden(name: &str, actual: &str) {
+    pub(crate) fn golden(name: &str, actual: &str) {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src/golden")
             .join(name);

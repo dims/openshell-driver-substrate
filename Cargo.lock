@@ -2237,6 +2237,7 @@ dependencies = [
  "openshell-core",
  "openshell-isolation-interface",
  "openshell-sandbox-backend",
+ "openshell-substrate-wire",
  "prost",
  "prost-types",
  "protoc-bin-vendored",

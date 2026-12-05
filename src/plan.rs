@@ -1,0 +1,507 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The launch of one generation of a sandbox: a manifest for the agent of
+//! each container, from the gateway's launch authentication and the spec.
+//! The files are the ones that openshell-driver-docker writes, with the
+//! boundary on the actor's address. No other module names OpenShell's
+//! boundary types.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+
+use openshell_core::SandboxSessionId;
+use openshell_core::isolation_registration::BUILTIN_BACKEND_NAME;
+use openshell_core::jwt::SandboxLaunchAuthentication;
+use openshell_core::proto::compute::v1::DriverSandbox;
+use openshell_core::sandbox_env::{self, MainProcessConfig};
+use openshell_isolation_interface::contract::{ProvisioningEvidence, ResolvedWorkloadIdentity};
+use openshell_sandbox_backend::boundary_protocol::{
+    BoundaryConfig, BoundaryListener, GatewayVerificationKey, SandboxRuntimeDescriptor,
+    SandboxTlsClientConfig, SandboxTlsMaterial, SandboxTlsServerConfig, SandboxTransport,
+};
+use sha2::{Digest, Sha256};
+use wire::{File, Manifest};
+
+use crate::layout::{
+    ACTOR_UID_FILE, CONTROL_ADDRESS, IDENTITY_DIR, SANDBOX_BINARY, SANDBOX_DIR, STOP_GRACE_SECS,
+    SUPERVISOR_BINARY, SUPERVISOR_DIR, WORKDIR,
+};
+
+/// The gateway as a supervisor reaches it.
+#[derive(Clone, Debug, Default)]
+pub struct Gateway {
+    pub endpoint: String,
+    pub tls_ca_pem: Option<String>,
+    pub tls_server_name: Option<String>,
+}
+
+/// What the two agents of an actor run for one generation. Each generation
+/// restarts the supervisor and the sandbox: the sandbox keeps its first
+/// identity in memory and takes no later one.
+#[derive(Clone, Debug)]
+pub struct Launch {
+    /// The gateway's generation and a mark of the key material. Two
+    /// launches of one gateway generation have other keys, so an agent that
+    /// runs the first does not run the second.
+    pub generation: String,
+    pub supervisor: Manifest,
+    pub sandbox: Manifest,
+}
+
+/// The actor UID as the identity volume writes it in the sandbox container.
+/// The sandbox refuses a launch whose claim is another one.
+const ACTOR_UID_CLAIM: &str = "substrate.actor_uid";
+
+/// The launch of `sandbox` in the actor `actor_uid`, with the workload as
+/// `uid:gid`. `tls` makes the key material of the session.
+pub fn launch(
+    sandbox: &DriverSandbox,
+    launch_authentication: &[u8],
+    gateway: &Gateway,
+    actor_uid: &str,
+    (uid, gid): (u32, u32),
+    tls: impl FnOnce(SandboxSessionId) -> Result<SandboxTlsMaterial, String>,
+) -> Result<Launch, String> {
+    if actor_uid.is_empty() {
+        return Err("the actor has no uid".to_string());
+    }
+    let auth: SandboxLaunchAuthentication = serde_json::from_slice(launch_authentication)
+        .map_err(|e| format!("launch authentication: {e}"))?;
+    auth.validate()
+        .map_err(|e| format!("launch authentication: {e}"))?;
+    let supervisor = &auth.supervisor;
+    let generation = supervisor.runtime_generation.to_string();
+    let session_id = supervisor.session_id;
+    let tls = tls(session_id)?;
+
+    let spec = sandbox.spec.as_ref();
+    let image = spec
+        .and_then(|s| s.template.as_ref())
+        .map(|t| t.image.clone())
+        .unwrap_or_default();
+    let workload_identity =
+        ResolvedWorkloadIdentity::new(uid, gid, Vec::new(), "image".to_string(), image)
+            .map_err(|e| e.to_string())?;
+    // The sandbox and the supervisor only compare their copies of this.
+    let evidence = ProvisioningEvidence::from_enforcement_evidence(
+        &generation,
+        format!(
+            "{{\"backend\":\"agent-substrate\",\"actor\":{:?}}}",
+            sandbox.id
+        )
+        .as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    let verification_keys = auth
+        .verification_keys
+        .iter()
+        .map(|key| {
+            Ok(GatewayVerificationKey {
+                key_id: key.key_id.clone(),
+                public_key_pem: String::from_utf8(key.public_key_pem.clone())
+                    .map_err(|e| format!("verification key {}: {e}", key.key_id))?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    // Both sides carry the claim and compare them. The sandbox also reads
+    // the file, so material from an earlier actor of the name is refused.
+    let resource_claims = BTreeMap::from([(ACTOR_UID_CLAIM.to_string(), actor_uid.to_string())]);
+
+    let boundary = BoundaryConfig {
+        boundary_id: sandbox.id.clone(),
+        generation: generation.clone(),
+        session_id,
+        session_rotation: supervisor.session_rotation,
+        auth_epoch: supervisor.auth_epoch,
+        gateway_id: auth.gateway_id.clone(),
+        verification_keys,
+        listener: BoundaryListener::RuntimeInitiatedTlsTcp {
+            authority: tls.server_name.clone(),
+            addresses: vec![CONTROL_ADDRESS.into()],
+            tls: SandboxTlsServerConfig {
+                certificate_chain_path: PathBuf::from(format!("{SANDBOX_DIR}/server.crt")),
+                private_key_path: PathBuf::from(format!("{SANDBOX_DIR}/server.key")),
+            },
+            route: None,
+        },
+        resource_claims: resource_claims.clone(),
+        resource_claim_files: BTreeMap::from([(
+            ACTOR_UID_CLAIM.to_string(),
+            PathBuf::from(IDENTITY_DIR).join(ACTOR_UID_FILE),
+        )]),
+        workload_identity: workload_identity.clone(),
+        provisioning_evidence: evidence.clone(),
+        child_env: child_env(sandbox),
+    };
+    let descriptor = SandboxRuntimeDescriptor {
+        boundary_id: sandbox.id.clone(),
+        generation: generation.clone(),
+        session_id,
+        workload_identity,
+        transport: SandboxTransport::RuntimeInitiatedTcp {
+            authority: tls.server_name.clone(),
+            listen_address: CONTROL_ADDRESS.into(),
+        },
+        tls: SandboxTlsClientConfig {
+            server_name: tls.server_name.clone(),
+            trust_anchor_pem: tls.trust_anchor_pem.clone(),
+        },
+        host_gateway_ip: None,
+        resource_claims,
+        provisioning_evidence: evidence,
+    };
+
+    let private = |dir: &str, name: &str, data: String| File {
+        path: format!("{dir}/{name}"),
+        mode: 0o600,
+        data,
+    };
+    let in_supervisor = |name: &str| format!("{SUPERVISOR_DIR}/{name}");
+    let mut files = vec![
+        private(
+            SUPERVISOR_DIR,
+            "runtime-descriptor.json",
+            json(&descriptor)?,
+        ),
+        private(SUPERVISOR_DIR, "auth.json", json(supervisor)?),
+    ];
+    let log_level = spec.map(|s| s.log_level.as_str()).unwrap_or_default();
+    let mut env: BTreeMap<String, String> = [
+        (
+            sandbox_env::ADMITTED_ISOLATION_BACKEND,
+            BUILTIN_BACKEND_NAME,
+        ),
+        (sandbox_env::ENDPOINT, &gateway.endpoint),
+        (sandbox_env::SANDBOX_ID, &sandbox.id),
+        (sandbox_env::SANDBOX, &sandbox.name),
+        (
+            sandbox_env::LOG_LEVEL,
+            if log_level.is_empty() {
+                "info"
+            } else {
+                log_level
+            },
+        ),
+        (
+            sandbox_env::NETWORK_RUNTIME_CAPABILITIES,
+            sandbox_env::POLICY_DNS_TRANSPARENT_TCP_CAPABILITY,
+        ),
+        // The SSH relay behind `openshell sandbox exec`.
+        (sandbox_env::SSH_SOCKET_PATH, &in_supervisor("ssh.sock")),
+        (
+            sandbox_env::MAIN_PROCESS_SPEC,
+            &MainProcessConfig::encode_driver_spec(spec).map_err(|e| e.to_string())?,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .collect();
+    if let Some(ca) = &gateway.tls_ca_pem {
+        files.push(private(SUPERVISOR_DIR, "gateway-ca.pem", ca.clone()));
+        env.insert(
+            sandbox_env::TLS_CA.to_string(),
+            in_supervisor("gateway-ca.pem"),
+        );
+    }
+    if let Some(name) = &gateway.tls_server_name {
+        env.insert(
+            sandbox_env::GATEWAY_TLS_SERVER_NAME.to_string(),
+            name.clone(),
+        );
+    }
+    let argv = |words: &[&str]| words.iter().map(|word| word.to_string()).collect();
+
+    let mark: String = Sha256::digest(tls.certificate_chain_pem.as_bytes())[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let generation = format!("{generation}-{mark}");
+    Ok(Launch {
+        supervisor: Manifest {
+            generation: generation.clone(),
+            files,
+            env,
+            argv: argv(&[
+                SUPERVISOR_BINARY,
+                "--backend-descriptor-file",
+                &in_supervisor("runtime-descriptor.json"),
+                "--auth-bundle-file",
+                &in_supervisor("auth.json"),
+                "--workdir",
+                WORKDIR,
+            ]),
+            // The sandbox dials this address when it starts.
+            wait_listen: Some(CONTROL_ADDRESS),
+            stop_grace_secs: STOP_GRACE_SECS,
+        },
+        sandbox: Manifest {
+            generation: generation.clone(),
+            files: vec![
+                private(SANDBOX_DIR, "bootstrap.json", json(&boundary)?),
+                private(SANDBOX_DIR, "server.crt", tls.certificate_chain_pem),
+                private(SANDBOX_DIR, "server.key", tls.private_key_pem),
+            ],
+            env: BTreeMap::new(),
+            argv: argv(&[
+                SANDBOX_BINARY,
+                "--bootstrap",
+                &format!("{SANDBOX_DIR}/bootstrap.json"),
+                "--log-level",
+                "info",
+            ]),
+            wait_listen: None,
+            stop_grace_secs: STOP_GRACE_SECS,
+        },
+        generation,
+    })
+}
+
+fn json<T: serde::Serialize>(value: &T) -> Result<String, String> {
+    serde_json::to_string(value).map_err(|e| e.to_string())
+}
+
+/// The workload's environment: the template's, then the spec's over it,
+/// minus the names OpenShell reserves for itself.
+fn child_env(sandbox: &DriverSandbox) -> HashMap<String, String> {
+    let spec = sandbox.spec.as_ref();
+    let mut env: HashMap<String, String> = spec
+        .and_then(|s| s.template.as_ref())
+        .map(|t| t.environment.clone())
+        .unwrap_or_default();
+    if let Some(spec) = spec {
+        env.extend(spec.environment.clone());
+    }
+    for reserved in [
+        sandbox_env::ENDPOINT,
+        sandbox_env::GATEWAY_TLS_SERVER_NAME,
+        sandbox_env::MAIN_PROCESS_SPEC,
+        sandbox_env::NETWORK_RUNTIME_CAPABILITIES,
+        sandbox_env::OCI_IMAGE_USER,
+        sandbox_env::SANDBOX,
+        sandbox_env::SANDBOX_GID,
+        sandbox_env::SANDBOX_ID,
+        sandbox_env::SANDBOX_TOKEN,
+        sandbox_env::SANDBOX_TOKEN_FILE,
+        sandbox_env::SANDBOX_UID,
+        sandbox_env::SSH_SOCKET_PATH,
+        sandbox_env::TLS_CA,
+        sandbox_env::TLS_CERT,
+        sandbox_env::TLS_KEY,
+        sandbox_env::USER_ENVIRONMENT,
+    ] {
+        env.remove(reserved);
+    }
+    env
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::fmt::Write as _;
+
+    use openshell_core::jwt::{
+        CredentialEpoch, SecretJwt, SessionRotation, SessionVerificationKey, SupervisorAuthBundle,
+    };
+    use openshell_core::proto::compute::v1::{DriverSandboxSpec, DriverSandboxTemplate};
+    use serde_json::Value;
+
+    use super::*;
+
+    /// What the gateway sends with a create or a start, as
+    /// openshell-driver-docker's tests build it.
+    pub(crate) fn launch_authentication(generation: &str) -> Vec<u8> {
+        serde_json::to_vec(&SandboxLaunchAuthentication {
+            supervisor: SupervisorAuthBundle {
+                session_id: "6d1f4a52-0c7e-4b53-9a51-3f2e8c9d0b17".parse().unwrap(),
+                runtime_generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
+                    generation,
+                )
+                .unwrap(),
+                session_rotation: SessionRotation::new(1).unwrap(),
+                auth_epoch: CredentialEpoch::new(1).unwrap(),
+                gateway_token: SecretJwt::parse("gateway.token.value").unwrap(),
+                gateway_expires_at: i64::MAX,
+                sandbox_token: SecretJwt::parse("sandbox.token.value").unwrap(),
+                sandbox_expires_at: i64::MAX,
+                ssh_host_private_key: None,
+                traces_otlp_headers: None,
+                ocsf_otlp_headers: None,
+                agent_otlp_headers: None,
+                otlp_tls: Vec::new(),
+                traces_otlp_tls: None,
+                ocsf_otlp_tls: None,
+                agent_otlp_tls: None,
+            },
+            gateway_id: "gateway-test".to_string(),
+            verification_keys: vec![SessionVerificationKey {
+                key_id: "test-key".to_string(),
+                public_key_pem: b"public-key".to_vec(),
+            }],
+        })
+        .unwrap()
+    }
+
+    /// Key material that names its session and is no key.
+    pub(crate) fn tls(
+        mark: &str,
+    ) -> impl Fn(SandboxSessionId) -> Result<SandboxTlsMaterial, String> {
+        move |session| {
+            Ok(SandboxTlsMaterial {
+                server_name: format!("sandbox.{session}.openshell.internal"),
+                trust_anchor_pem: format!("trust anchor {mark}"),
+                certificate_chain_pem: format!("certificate chain {mark}"),
+                private_key_pem: format!("private key {mark}"),
+            })
+        }
+    }
+
+    fn sandbox() -> DriverSandbox {
+        DriverSandbox {
+            id: "s1".to_string(),
+            name: "name-of-s1".to_string(),
+            spec: Some(DriverSandboxSpec {
+                template: Some(DriverSandboxTemplate {
+                    image: "img@sha256:abc".to_string(),
+                    environment: [("FROM_TEMPLATE", "template"), ("OPENSHELL_SANDBOX", "x")]
+                        .map(|(name, value)| (name.to_string(), value.to_string()))
+                        .into(),
+                    ..Default::default()
+                }),
+                environment: [("FROM_TEMPLATE", "spec")]
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn gateway() -> Gateway {
+        Gateway {
+            endpoint: "https://gateway.test:17670".to_string(),
+            tls_ca_pem: Some("gateway ca".to_string()),
+            tls_server_name: Some("gateway.test".to_string()),
+        }
+    }
+
+    fn planned(gateway: &Gateway, mark: &str) -> Launch {
+        launch(
+            &sandbox(),
+            &launch_authentication("generation-1"),
+            gateway,
+            "u1",
+            (1000, 1001),
+            tls(mark),
+        )
+        .unwrap()
+    }
+
+    /// A manifest as text. A file that holds JSON is shown with its keys in
+    /// order, one on each line.
+    fn text(manifest: &Manifest) -> String {
+        let mut text = format!("generation: {}\n", manifest.generation);
+        writeln!(text, "argv: {:?}", manifest.argv).unwrap();
+        for (name, value) in &manifest.env {
+            writeln!(text, "env: {name}={value}").unwrap();
+        }
+        writeln!(text, "wait_listen: {:?}", manifest.wait_listen).unwrap();
+        writeln!(text, "stop_grace_secs: {}", manifest.stop_grace_secs).unwrap();
+        for file in &manifest.files {
+            writeln!(text, "file: {} {:o}", file.path, file.mode).unwrap();
+            let data = match serde_json::from_str::<Value>(&file.data) {
+                Ok(value) => serde_json::to_string_pretty(&value).unwrap(),
+                Err(_) => file.data.clone(),
+            };
+            writeln!(text, "{data}").unwrap();
+        }
+        text
+    }
+
+    #[test]
+    fn the_manifests_of_a_launch_are_the_golden_ones() {
+        let launch = planned(&gateway(), "a");
+        let actual = format!(
+            "== supervisor\n{}\n== sandbox\n{}",
+            text(&launch.supervisor),
+            text(&launch.sandbox)
+        );
+        crate::shape::tests::golden("launch.txt", &actual);
+    }
+
+    #[test]
+    fn a_launch_names_its_generation_with_a_mark_of_its_keys() {
+        let (first, again, other) = (
+            planned(&gateway(), "a"),
+            planned(&gateway(), "a"),
+            planned(&gateway(), "b"),
+        );
+        assert!(first.generation.starts_with("generation-1-"));
+        assert_eq!(first.generation, again.generation);
+        assert_ne!(first.generation, other.generation);
+        for manifest in [&first.supervisor, &first.sandbox] {
+            assert_eq!(manifest.generation, first.generation);
+        }
+    }
+
+    #[test]
+    fn a_gateway_with_no_ca_gives_the_supervisor_no_ca_file() {
+        let launch = planned(
+            &Gateway {
+                tls_ca_pem: None,
+                ..gateway()
+            },
+            "a",
+        );
+        let files: Vec<&str> = launch
+            .supervisor
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(
+            files,
+            [
+                "/tmp/openshell-supervisor/runtime-descriptor.json",
+                "/tmp/openshell-supervisor/auth.json"
+            ]
+        );
+        assert!(!launch.supervisor.env.contains_key(sandbox_env::TLS_CA));
+    }
+
+    #[test]
+    fn a_launch_needs_the_actor_uid_and_a_valid_authentication() {
+        let plan = |authentication: &[u8], actor_uid: &str| {
+            launch(
+                &sandbox(),
+                authentication,
+                &gateway(),
+                actor_uid,
+                (1000, 1000),
+                tls("a"),
+            )
+            .unwrap_err()
+        };
+        assert_eq!(
+            plan(&launch_authentication("generation-1"), ""),
+            "the actor has no uid"
+        );
+        assert!(plan(b"{}", "u1").starts_with("launch authentication: "));
+        // It parses and is not valid: no key verifies the supervisor's tokens.
+        let mut no_keys: Value =
+            serde_json::from_slice(&launch_authentication("generation-1")).unwrap();
+        no_keys["verification_keys"] = Value::Array(Vec::new());
+        assert!(
+            plan(&serde_json::to_vec(&no_keys).unwrap(), "u1")
+                .starts_with("launch authentication: ")
+        );
+    }
+
+    // openshell-sandbox makes its directory below the one of the layout.
+    #[test]
+    fn the_ca_directory_is_the_one_of_openshell() {
+        assert_eq!(
+            crate::layout::SUPERVISOR_CA_DIR,
+            openshell_sandbox_backend::SUPERVISOR_CA_RUNTIME_ROOT
+        );
+    }
+}
