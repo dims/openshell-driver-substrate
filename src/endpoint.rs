@@ -170,6 +170,15 @@ pub(crate) fn reply(
             Ok(Reply::Keep(taken))
         }
         (Answer::Reply(reply), _) => Ok(reply),
+        (Answer::Again(manifest), _) => {
+            tracing::warn!(
+                actor = name,
+                role = role.name(),
+                generation = manifest.generation,
+                "part of a launch handed out again"
+            );
+            Ok(Reply::Run(manifest))
+        }
         // A wakeup that is no start of the driver: the container keeps the
         // launch of the last start.
         (Answer::NoTicket, Some(have)) if have == kept => Ok(Reply::Keep(kept)),

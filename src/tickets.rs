@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use wire::{Reply, Role};
+use wire::{Manifest, Reply, Role};
 
 use crate::plan::Launch;
 
@@ -30,9 +30,17 @@ struct Actor {
 
 struct Ticket {
     launch: Launch,
-    /// The agent of the container said that it runs its part of the launch.
-    supervisor_runs: bool,
-    sandbox_runs: bool,
+    supervisor: Part,
+    sandbox: Part,
+}
+
+/// How far the agent of a container is with its part of the launch.
+#[derive(Default)]
+struct Part {
+    /// The driver gave it out.
+    given: bool,
+    /// The agent said that it runs it.
+    runs: bool,
 }
 
 /// A start under way. Its ticket ends at the drop.
@@ -49,7 +57,7 @@ impl Start<'_> {
     pub fn taken(&self) -> bool {
         let actors = self.tickets.lock();
         let ticket = actors.get(&self.name).and_then(|a| a.ticket.as_ref());
-        ticket.is_some_and(|t| t.launch.generation == self.generation && t.sandbox_runs)
+        ticket.is_some_and(|t| t.launch.generation == self.generation && t.sandbox.runs)
     }
 }
 
@@ -67,6 +75,9 @@ impl Drop for Start<'_> {
 #[derive(Debug, PartialEq)]
 pub enum Answer {
     Reply(Reply),
+    /// The part of the container, which went out before in this start: the
+    /// first reply did not come to the agent, or another one asked for it.
+    Again(Manifest),
     /// No start of the actor is under way.
     NoTicket,
     /// The token is of another actor of the name.
@@ -91,8 +102,8 @@ impl Tickets {
             uid: uid.to_string(),
             ticket: Some(Ticket {
                 launch,
-                supervisor_runs: false,
-                sandbox_runs: false,
+                supervisor: Part::default(),
+                sandbox: Part::default(),
             }),
             failed: None,
         };
@@ -121,17 +132,20 @@ impl Tickets {
         if actor.failed.is_some() {
             return Answer::Refused("a container of this start has no child");
         }
-        let (runs, manifest) = match role {
-            Role::Supervisor => (&mut ticket.supervisor_runs, &ticket.launch.supervisor),
+        let (part, manifest) = match role {
+            Role::Supervisor => (&mut ticket.supervisor, &ticket.launch.supervisor),
             // The sandbox dials the supervisor at its start.
-            Role::Sandbox if !ticket.supervisor_runs => return Answer::Reply(Reply::Wait),
-            Role::Sandbox => (&mut ticket.sandbox_runs, &ticket.launch.sandbox),
+            Role::Sandbox if !ticket.supervisor.runs => return Answer::Reply(Reply::Wait),
+            Role::Sandbox => (&mut ticket.sandbox, &ticket.launch.sandbox),
         };
         // Nothing proves that the caller runs it. The reply names the
         // generation, and an agent that runs another one does not take it.
         if have == Some(ticket.launch.generation.as_str()) {
-            *runs = true;
+            part.runs = true;
             return Answer::Reply(Reply::Keep(ticket.launch.generation.clone()));
+        }
+        if std::mem::replace(&mut part.given, true) {
+            return Answer::Again(manifest.clone());
         }
         Answer::Reply(Reply::Run(manifest.clone()))
     }
@@ -174,8 +188,6 @@ impl Tickets {
 pub(crate) mod tests {
     use std::collections::BTreeMap;
 
-    use wire::Manifest;
-
     use super::*;
 
     pub(crate) fn manifest(generation: &str, program: &str) -> Manifest {
@@ -201,6 +213,10 @@ pub(crate) mod tests {
         Answer::Reply(Reply::Run(manifest(generation, program)))
     }
 
+    fn again(generation: &str, program: &str) -> Answer {
+        Answer::Again(manifest(generation, program))
+    }
+
     fn keep(generation: &str) -> Answer {
         Answer::Reply(Reply::Keep(generation.to_string()))
     }
@@ -218,10 +234,11 @@ pub(crate) mod tests {
         // The supervisor has its part and does not listen yet.
         assert_eq!(ask(Role::Sandbox, None), WAIT);
         // The first reply was lost.
-        assert_eq!(ask(Role::Supervisor, None), run("g2", "supervisor"));
+        assert_eq!(ask(Role::Supervisor, None), again("g2", "supervisor"));
         assert_eq!(ask(Role::Sandbox, None), WAIT);
         assert_eq!(ask(Role::Supervisor, Some("g2")), keep("g2"));
         assert_eq!(ask(Role::Sandbox, None), run("g2", "sandbox"));
+        assert_eq!(ask(Role::Sandbox, Some("g1")), again("g2", "sandbox"));
         assert!(!start.taken());
         assert_eq!(ask(Role::Sandbox, Some("g2")), keep("g2"));
         assert!(start.taken());
