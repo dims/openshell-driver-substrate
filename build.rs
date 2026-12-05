@@ -49,8 +49,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_client(true)
         // Deterministic map encoding: template names hash the encoded template.
         .btree_map(".")
-        // fragment.rs decodes protojson through this descriptor set.
-        .file_descriptor_set_path(out_dir.join("ateapi.bin"))
         .compile_protos(&[proto], &[proto_dir])?;
 
     Ok(())

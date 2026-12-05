@@ -7,15 +7,12 @@
 //! drivers use) to hand it Substrate as a compute backend.
 
 use std::future::IntoFuture;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Parser;
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
-use openshell_driver_substrate::{
-    ApiConfig, ApiControl, SubstrateComputeConfig, SubstrateComputeDriver, configfile, launch,
-    registry,
-};
+use openshell_driver_substrate::{ApiControl, SubstrateComputeDriver, config, launch, registry};
 
 #[derive(Parser)]
 #[command(name = "openshell-driver-substrate")]
@@ -24,59 +21,16 @@ struct Args {
     #[arg(long, env = "OPENSHELL_COMPUTE_DRIVER_SOCKET")]
     bind_socket: PathBuf,
 
-    /// gRPC endpoint of Substrate's `ate-api-server`.
-    #[arg(long, env = "SUBSTRATE_API_ENDPOINT", default_value = "127.0.0.1:8080")]
-    api_endpoint: String,
-
-    /// Substrate atespace every Actor/ActorTemplate is created in.
-    #[arg(long, env = "SUBSTRATE_ATESPACE", default_value = "default")]
-    atespace: String,
-
-    /// Worker labels the synthesized ActorTemplates select, as key=value pairs
-    /// separated by commas. The pool they name decides the sandbox class.
-    #[arg(
-        long,
-        env = "SUBSTRATE_WORKER_SELECTOR",
-        default_value = "workload=openshell-microvm"
-    )]
-    worker_selector: String,
-
-    /// Seconds to wait for a synthesized ActorTemplate's golden snapshot.
-    #[arg(
-        long,
-        env = "SUBSTRATE_TEMPLATE_READY_TIMEOUT_SECS",
-        default_value_t = 180
-    )]
-    template_ready_timeout_secs: u64,
-
-    /// CA bundle verifying ate-api-server's certificate. Unset dials plaintext.
-    #[arg(long, env = "SUBSTRATE_API_TLS_CA")]
-    api_tls_ca: Option<PathBuf>,
-
-    /// mTLS client certificate (pairs with --api-tls-key).
-    #[arg(long, env = "SUBSTRATE_API_TLS_CERT")]
-    api_tls_cert: Option<PathBuf>,
-
-    /// mTLS client private key (pairs with --api-tls-cert).
-    #[arg(long, env = "SUBSTRATE_API_TLS_KEY")]
-    api_tls_key: Option<PathBuf>,
-
-    /// TLS server-name override for ate-api-server's certificate.
-    #[arg(long, env = "SUBSTRATE_API_TLS_SERVER_NAME")]
-    api_tls_server_name: Option<String>,
-
-    /// Bearer token file (e.g. a projected ServiceAccount token), read for
-    /// every call.
-    #[arg(long, env = "SUBSTRATE_API_BEARER_TOKEN_PATH")]
-    api_bearer_token_path: Option<PathBuf>,
-
-    /// Configuration file (TOML): the ActorTemplate fragment, the egress
-    /// policy, the launch endpoint and the gateway.
+    /// Configuration file (TOML); `src/config.rs` names its values.
     #[arg(long, env = "SUBSTRATE_DRIVER_CONFIG")]
     config: PathBuf,
 
     #[arg(long, env = "OPENSHELL_LOG_LEVEL", default_value = "info")]
     log_level: String,
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[tokio::main]
@@ -90,63 +44,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // startup calls, so a signal during them stops the driver after them.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
-    let worker_selector: std::collections::BTreeMap<String, String> = args
-        .worker_selector
-        .split(',')
-        .filter(|kv| !kv.is_empty())
-        .map(|kv| {
-            kv.split_once('=')
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .ok_or_else(|| format!("--worker-selector: {kv:?} is not key=value"))
-        })
-        .collect::<Result<_, _>>()?;
-    if worker_selector.is_empty() {
-        return Err("--worker-selector needs at least one key=value".into());
-    }
-    let loaded = configfile::load(&args.config)?;
-    let store = Arc::new(launch::BundleStore::open(
-        loaded.launch.state_dir.join("bundles"),
-    )?);
+    let config = config::parse(&read(&args.config)?)
+        .map_err(|e| format!("{}: {e}", args.config.display()))?;
+    let network = &config.network;
+    let gateway = launch::Gateway {
+        endpoint: format!("https://{}:{}", network.gateway_host, network.gateway_port),
+        tls_ca_pem: network.gateway_ca_file.as_deref().map(read).transpose()?,
+        tls_server_name: Some(network.gateway_host.clone()),
+    };
+    let store = Arc::new(launch::BundleStore::open(config.state_dir.join("bundles"))?);
     let registry = Arc::new(registry::Registry::open(
-        loaded.launch.state_dir.join("sandboxes"),
+        config.state_dir.join("sandboxes"),
     )?);
     let verifier = launch::ActorJwtVerifier::new(
-        loaded.launch.issuer,
-        loaded.launch.audience,
-        loaded.launch.jwks_url,
-        &std::fs::read(&loaded.launch.jwks_ca_file)?,
+        config.tokens.issuer.clone(),
+        config.tokens.audience.clone(),
+        config.tokens.jwks_url.clone(),
+        read(&config.tokens.jwks_ca_file)?.as_bytes(),
     )?;
     let service = Arc::new(launch::LaunchService {
-        atespace: args.atespace.clone(),
+        atespace: config.substrate.atespace.clone(),
         store: store.clone(),
         verifier,
     });
-    let launch_listener = tokio::net::TcpListener::bind(&loaded.launch.listen).await?;
-    tracing::info!(listen = %loaded.launch.listen, "serving the launch endpoint");
+    let launch_listener = tokio::net::TcpListener::bind(&network.launch_listen).await?;
+    tracing::info!(listen = %network.launch_listen, "serving the launch endpoint");
 
-    let control = ApiControl::new(ApiConfig {
-        endpoint: args.api_endpoint,
-        tls_ca_path: args.api_tls_ca,
-        client_cert_path: args.api_tls_cert,
-        client_key_path: args.api_tls_key,
-        tls_server_name: args.api_tls_server_name,
-        bearer_token_path: args.api_bearer_token_path,
-    })?;
-    let driver = SubstrateComputeDriver::new(
-        SubstrateComputeConfig {
-            atespace: args.atespace,
-            worker_selector,
-            template_ready_timeout_secs: args.template_ready_timeout_secs,
-            template_fragment: loaded.template_fragment,
-            egress_rules: loaded.egress_rules,
-            gateway: loaded.gateway,
-            default_image: loaded.default_image,
-            ..Default::default()
-        },
-        Arc::new(control),
-        store,
-        registry,
-    );
+    let control = ApiControl::new(&config.control)?;
+    let driver = SubstrateComputeDriver::new(config, gateway, Arc::new(control), store, registry);
     match driver.reap_orphans().await {
         Ok(0) => {}
         Ok(n) => tracing::info!(

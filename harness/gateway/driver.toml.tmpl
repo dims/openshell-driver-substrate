@@ -1,19 +1,35 @@
-# The driver beside the gateway: the helpdesk shape, the egress rules every
-# actor gets, the image of a sandbox that names none, the launch endpoint the
-# launchers poll, and the gateway the supervisors dial.
-template_file = "template.yaml"
-egress_policy_file = "egress-policy.yaml"
-default_image = "${DEFAULT_IMAGE}"
-
-[launch]
-listen = "0.0.0.0:${LAUNCH_PORT}"
+# The driver beside the gateway. src/config.rs says what each value is.
 state_dir = "/var/lib/openshell-driver"
+
+[substrate]
+atespace = "${ATESPACE}"
+worker_selector = { workload = "openshell-microvm" }
+
+[control]
+endpoint = "api.ate-system.svc:443"
+tls_ca_file = "/etc/ate/ctb.crt"
+tls_server_name = "api.ate-system.svc"
+bearer_token_file = "/var/run/secrets/ate/token"
+
+[images]
+runtime = "${RUNTIME_IMAGE}"
+default = "${DEFAULT_IMAGE}"
+
+[size]
+default = { cpu = "2", memory = "1Gi" }
+
+[network]
+launch_listen = "0.0.0.0:${LAUNCH_PORT}"
+launch_host = "${LAUNCH_HOST}"
+launch_port = ${LAUNCH_PORT}
+gateway_host = "${GATEWAY_HOST}"
+gateway_port = ${GATEWAY_PORT}
+gateway_ca_file = "/etc/openshell-gateway-ca/ca.crt"
+# The model endpoint of examples/helpdesk.
+egress = [{ host = "${MODEL_HOST}", port = ${MODEL_PORT} }]
+
+[tokens]
 issuer = "https://idp.ate-system.svc"
 audience = "${LAUNCH_AUDIENCE}"
 jwks_url = "https://idp.ate-system.svc/openid/v1/jwks"
 jwks_ca_file = "/etc/ate/ctb.crt"
-
-[gateway]
-endpoint = "https://${GATEWAY_HOST}:${GATEWAY_PORT}"
-tls_ca_file = "/etc/openshell-gateway-ca/ca.crt"
-tls_server_name = "${GATEWAY_HOST}"

@@ -15,6 +15,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status};
 
 use crate::ateapi;
+use crate::config::Control;
 
 /// A fault of the driver's configuration that the client meets.
 #[derive(Debug, thiserror::Error)]
@@ -118,29 +119,6 @@ pub(crate) async fn list_atespace_actors(
     }
 }
 
-/// How to reach `ate-api-server`.
-#[derive(Debug, Clone, Default)]
-pub struct ApiConfig {
-    /// gRPC endpoint, `host:port` (e.g. `127.0.0.1:8080` when
-    /// port-forwarded).
-    pub endpoint: String,
-    /// Path to the CA bundle used to verify `ate-api-server`'s
-    /// certificate. Set to dial `https://`; unset dials plaintext
-    /// (development only).
-    pub tls_ca_path: Option<PathBuf>,
-    /// Optional mTLS client certificate. Pair with `client_key_path`.
-    pub client_cert_path: Option<PathBuf>,
-    /// Optional mTLS client private key.
-    pub client_key_path: Option<PathBuf>,
-    /// Optional TLS server-name override for the `ate-api-server`
-    /// certificate. Derived from `endpoint`'s host when unset.
-    pub tls_server_name: Option<String>,
-    /// Path to a bearer token file (e.g. a projected Kubernetes
-    /// ServiceAccount token), read for every call, so rotated tokens are
-    /// picked up without a driver restart. Unset disables bearer auth.
-    pub bearer_token_path: Option<PathBuf>,
-}
-
 /// Tonic interceptor that injects `Authorization: Bearer <jwt>` on every
 /// outbound RPC. A `None` token makes the interceptor a no-op, so the same
 /// type covers both the authenticated and the plaintext-dev path.
@@ -189,14 +167,14 @@ type ControlClient =
 /// connects at the first call, and again after it loses the connection.
 pub struct ApiControl {
     channel: Channel,
-    bearer_token_path: Option<PathBuf>,
+    bearer_token_file: Option<PathBuf>,
     store_deadline: Duration,
     worker_deadline: Duration,
 }
 
 impl ApiControl {
     /// Reads the TLS files and dials nothing. Needs a tokio runtime.
-    pub fn new(config: ApiConfig) -> Result<Self, ClientError> {
+    pub fn new(config: &Control) -> Result<Self, ClientError> {
         // The rate of Substrate's own client (`internal/ateapiauth/client.go`).
         Self::with_pings(config, Duration::from_secs(60), Duration::from_secs(10))
     }
@@ -207,11 +185,11 @@ impl ApiControl {
     /// is gone waits for its deadline, until the kernel gives the connection
     /// up.
     fn with_pings(
-        config: ApiConfig,
+        config: &Control,
         interval: Duration,
         timeout: Duration,
     ) -> Result<Self, ClientError> {
-        let tls = load_tls_config(&config)?;
+        let tls = load_tls_config(config)?;
         let invalid = |source| ClientError::InvalidEndpoint {
             endpoint: config.endpoint.clone(),
             source,
@@ -227,7 +205,7 @@ impl ApiControl {
         }
         Ok(Self {
             channel: endpoint.connect_lazy(),
-            bearer_token_path: config.bearer_token_path,
+            bearer_token_file: config.bearer_token_file.clone(),
             store_deadline: STORE_DEADLINE,
             worker_deadline: WORKER_DEADLINE,
         })
@@ -235,7 +213,7 @@ impl ApiControl {
 
     /// A client for one call, with the bearer token as the file has it now.
     async fn client(&self) -> Result<ControlClient, ClientError> {
-        let auth = load_auth_interceptor(self.bearer_token_path.as_deref()).await?;
+        let auth = load_auth_interceptor(self.bearer_token_file.as_deref()).await?;
         Ok(ateapi::control_client::ControlClient::with_interceptor(
             self.channel.clone(),
             auth,
@@ -287,7 +265,7 @@ async fn load_auth_interceptor(path: Option<&Path>) -> Result<AuthInterceptor, C
 }
 
 fn load_tls_config(
-    cfg: &ApiConfig,
+    cfg: &Control,
 ) -> Result<Option<tonic::transport::ClientTlsConfig>, ClientError> {
     let read = |path: &PathBuf| {
         std::fs::read(path).map_err(|source| ClientError::CredentialFile {
@@ -295,16 +273,16 @@ fn load_tls_config(
             source,
         })
     };
-    let Some(ca_path) = cfg.tls_ca_path.as_ref() else {
-        if cfg.client_cert_path.is_some()
-            || cfg.client_key_path.is_some()
+    let Some(ca_path) = cfg.tls_ca_file.as_ref() else {
+        if cfg.client_cert_file.is_some()
+            || cfg.client_key_file.is_some()
             || cfg.tls_server_name.is_some()
         {
             return Err(ClientError::CredentialFile {
-                path: String::from("api_tls_ca_path"),
+                path: String::from("control.tls_ca_file"),
                 source: std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "a client certificate or a TLS server name needs api_tls_ca_path; without it the driver dials plaintext",
+                    "a client certificate or a TLS server name needs control.tls_ca_file; without it the driver dials plaintext",
                 ),
             });
         }
@@ -313,7 +291,7 @@ fn load_tls_config(
     let mut tls = tonic::transport::ClientTlsConfig::new()
         .ca_certificate(tonic::transport::Certificate::from_pem(read(ca_path)?));
 
-    match (cfg.client_cert_path.as_ref(), cfg.client_key_path.as_ref()) {
+    match (cfg.client_cert_file.as_ref(), cfg.client_key_file.as_ref()) {
         (Some(cert), Some(key)) => {
             tls = tls.identity(tonic::transport::Identity::from_pem(
                 read(cert)?,
@@ -322,7 +300,7 @@ fn load_tls_config(
         }
         (Some(_), None) | (None, Some(_)) => {
             return Err(ClientError::CredentialFile {
-                path: String::from("api_client_cert_path + api_client_key_path"),
+                path: String::from("control.client_cert_file + control.client_key_file"),
                 source: std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "both mTLS client cert and key must be set together",
@@ -512,7 +490,7 @@ mod tests {
     #[tokio::test]
     async fn new_dials_nothing_and_a_call_reports_the_refused_connection() {
         // Port 1 on loopback refuses the connection.
-        let api = ApiControl::new(ApiConfig {
+        let api = ApiControl::new(&Control {
             endpoint: "127.0.0.1:1".to_string(),
             ..Default::default()
         })
@@ -535,7 +513,7 @@ mod tests {
                 held.push(silent.accept().await.unwrap());
             }
         });
-        let mut api = ApiControl::new(ApiConfig {
+        let mut api = ApiControl::new(&Control {
             endpoint: address.to_string(),
             ..Default::default()
         })
@@ -581,12 +559,12 @@ mod tests {
                 count.fetch_add(1, Ordering::SeqCst);
             }
         });
-        let config = ApiConfig {
+        let config = Control {
             endpoint: address.to_string(),
             ..Default::default()
         };
         let ping = Duration::from_millis(50);
-        let mut api = ApiControl::with_pings(config, ping, ping).unwrap();
+        let mut api = ApiControl::with_pings(&config, ping, ping).unwrap();
         api.store_deadline = Duration::from_secs(5);
 
         // The missing answer to the ping ends the call, long before its deadline.
@@ -604,7 +582,7 @@ mod tests {
 
     #[tokio::test]
     async fn new_rejects_an_endpoint_that_is_no_authority() {
-        let err = ApiControl::new(ApiConfig {
+        let err = ApiControl::new(&Control {
             endpoint: "not an endpoint".to_string(),
             ..Default::default()
         })
@@ -615,7 +593,7 @@ mod tests {
 
     #[test]
     fn load_tls_config_none_when_unconfigured() {
-        assert!(load_tls_config(&ApiConfig::default()).unwrap().is_none());
+        assert!(load_tls_config(&Control::default()).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -667,7 +645,7 @@ mod tests {
 
     #[test]
     fn load_tls_config_rejects_tls_settings_without_a_ca() {
-        let err = load_tls_config(&ApiConfig {
+        let err = load_tls_config(&Control {
             tls_server_name: Some("api.ate-system.svc".to_string()),
             ..Default::default()
         })
@@ -680,10 +658,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ca = dir.path().join("ca.pem");
         std::fs::write(&ca, "").unwrap();
-        let err = load_tls_config(&ApiConfig {
-            tls_ca_path: Some(ca),
-            client_cert_path: Some("/nonexistent/cert.pem".into()),
-            client_key_path: None,
+        let err = load_tls_config(&Control {
+            tls_ca_file: Some(ca),
+            client_cert_file: Some("/nonexistent/cert.pem".into()),
+            client_key_file: None,
             ..Default::default()
         })
         .unwrap_err();

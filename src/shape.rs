@@ -14,11 +14,13 @@
 //! sandbox token and the request's environment are per sandbox and are left
 //! out for that reason; the bundle carries the environment to the workload.
 
+use openshell_core::proto::compute::v1::DriverSandbox;
 use prost::Message;
 use sha2::{Digest, Sha256};
+use tonic::Status;
 
-use crate::config::Config;
-use crate::limits::Size;
+use crate::config::{Config, Sizes};
+use crate::limits::{self, Size};
 use crate::{ateapi, layout};
 
 const NAME_PREFIX: &str = "oshl-";
@@ -29,6 +31,133 @@ const SUPERVISOR: &str = "supervisor";
 const SOCKET_VOLUME: &str = "socket-dir";
 const SUPERVISOR_CA_VOLUME: &str = "supervisor-ca";
 const IDENTITY_VOLUME: &str = "identity";
+
+/// What a sandbox asks of the shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub image: String,
+    pub size: Size,
+}
+
+/// Why the driver does not run a sandbox.
+#[derive(Debug, thiserror::Error)]
+pub enum Refusal {
+    /// The spec is wrong.
+    #[error("{0}")]
+    Invalid(String),
+    /// The spec asks for what this driver does not do.
+    #[error("{0}")]
+    Unsupported(String),
+}
+
+impl From<Refusal> for Status {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Invalid(text) => Status::invalid_argument(text),
+            Refusal::Unsupported(text) => Status::failed_precondition(text),
+        }
+    }
+}
+
+/// The image and the size that `sandbox` asks for, or why the driver does
+/// not run it. Validate and create both call it, so the gateway gets a
+/// refusal before any platform state is touched.
+pub fn request(sandbox: &DriverSandbox, sizes: &Sizes) -> Result<Request, Refusal> {
+    let invalid = |text: &str| Refusal::Invalid(text.to_string());
+    let unsupported = |text: &str| Refusal::Unsupported(text.to_string());
+    let spec = sandbox
+        .spec
+        .as_ref()
+        .ok_or_else(|| invalid("sandbox.spec is required"))?;
+    let template = spec
+        .template
+        .as_ref()
+        .ok_or_else(|| invalid("sandbox.spec.template is required"))?;
+    if template.image.trim().is_empty() {
+        return Err(invalid("sandbox.spec.template.image is required"));
+    }
+    // ate-api-server rejects an unpinned image at CreateActorTemplate; the
+    // check here saves the round trip.
+    if !template.image.contains("@sha256:") {
+        return Err(invalid(
+            "Substrate sandbox images must be pinned by digest (image@sha256:<digest>)",
+        ));
+    }
+    if spec
+        .resource_requirements
+        .as_ref()
+        .is_some_and(|r| r.gpu.is_some())
+    {
+        return Err(unsupported("the substrate driver does not allocate GPUs"));
+    }
+    if template.user_namespaces == Some(true) {
+        return Err(unsupported(
+            "the substrate driver does not run sandboxes in a user namespace",
+        ));
+    }
+    if !template.agent_socket_path.trim().is_empty() {
+        return Err(unsupported(
+            "the substrate driver does not support template.agent_socket_path",
+        ));
+    }
+    if template
+        .platform_config
+        .as_ref()
+        .is_some_and(|config| !config.fields.is_empty())
+    {
+        return Err(unsupported(
+            "the substrate driver does not support template.platform_config",
+        ));
+    }
+    // Every bundle names this uid and gid, and the sandbox runs the workload
+    // as them whatever the policy says. The gateway takes workload_identity
+    // from the sandbox's own policy and then puts the effective policy in
+    // the spec, so a global policy shows only there.
+    let identity = spec.workload_identity.as_ref();
+    let process = spec.policy.as_ref().and_then(|p| p.process.as_ref());
+    for (field, selector) in [
+        ("run_as_user", identity.map_or("", |i| i.user.trim())),
+        ("run_as_group", identity.map_or("", |i| i.group.trim())),
+        ("run_as_user", process.map_or("", |p| p.run_as_user.trim())),
+        (
+            "run_as_group",
+            process.map_or("", |p| p.run_as_group.trim()),
+        ),
+    ] {
+        if selector
+            .parse::<u32>()
+            .is_ok_and(|id| id != layout::SANDBOX_UID)
+        {
+            return Err(Refusal::Unsupported(format!(
+                "the substrate driver runs the workload as {0}:{0}; the policy's {field} is {selector}",
+                layout::SANDBOX_UID
+            )));
+        }
+    }
+    // The limits are the size of the micro-VM. An actor template has no
+    // field for a request.
+    let resources = template.resources.as_ref();
+    if resources.is_some_and(|r| !r.cpu_request.trim().is_empty()) {
+        return Err(unsupported(
+            "the substrate driver does not support resources.requests.cpu",
+        ));
+    }
+    if resources.is_some_and(|r| !r.memory_request.trim().is_empty()) {
+        return Err(unsupported(
+            "the substrate driver does not support resources.requests.memory",
+        ));
+    }
+    let size = limits::size(
+        resources.map_or("", |r| r.cpu_limit.trim()),
+        resources.map_or("", |r| r.memory_limit.trim()),
+        sizes.default,
+    )
+    .map_err(|e| Refusal::Invalid(format!("invalid sandbox spec: {e}")))?;
+    Ok(Request {
+        image: template.image.clone(),
+        size,
+    })
+}
 
 /// True for the name of a template that this driver made.
 pub fn is_ours(template_name: &str) -> bool {
@@ -219,12 +348,14 @@ mod tests {
     use std::path::Path;
 
     use openshell_core::proto::compute::v1::{
-        DriverSandbox, DriverSandboxSpec, DriverSandboxTemplate,
+        DriverResourceRequirements, DriverSandboxSpec, DriverSandboxTemplate,
+        GpuResourceRequirements, ResourceRequirements, WorkloadIdentityRequest,
     };
+    use openshell_core::proto::sandbox::v1::{ProcessPolicy, SandboxPolicy};
+    use tonic::Code;
 
     use super::*;
     use crate::config::tests::example;
-    use crate::{SubstrateComputeConfig, fragment, template as fragments};
 
     const IMAGE: &str = "registry.example/sandbox@sha256:s";
 
@@ -241,79 +372,30 @@ mod tests {
         assert_eq!(actual, expected, "{}", path.display());
     }
 
-    /// A harness file as `gateway-up.sh` renders it for `example()`.
-    fn rendered(file: &str) -> String {
-        let config = example();
-        let network = &config.network;
-        let mut text = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("harness/gateway")
-                .join(file),
-        )
-        .unwrap();
-        for (var, value) in [
-            ("RUNTIME_IMAGE", config.images.runtime.clone()),
-            ("ATESPACE", config.substrate.atespace.clone()),
-            ("LAUNCH_HOST", network.launch_host.clone()),
-            ("LAUNCH_PORT", network.launch_port.to_string()),
-            ("LAUNCH_AUDIENCE", config.tokens.audience.clone()),
-            ("GATEWAY_HOST", network.gateway_host.clone()),
-            ("GATEWAY_PORT", network.gateway_port.to_string()),
-            ("MODEL_HOST", network.egress[0].host.clone()),
-            ("MODEL_PORT", network.egress[0].port.to_string()),
-        ] {
-            text = text.replace(&format!("${{{var}}}"), &value);
-        }
-        assert!(!text.contains("${"), "{file}: a variable is not rendered");
-        text
-    }
-
-    #[test]
-    fn the_template_is_the_one_of_the_harness_fragment() {
-        let config = example();
-        let built = template(&config, IMAGE, config.size.default);
-
-        let fragment: ateapi::ActorTemplate = fragment::from_yaml(
-            "substrate.ateapi.v1.ActorTemplate",
-            &rendered("template.yaml.tmpl"),
-        )
-        .unwrap();
-        let with_fragment = SubstrateComputeConfig {
-            template_fragment: fragments::Fragment::new(fragment).unwrap(),
-            ..Default::default()
-        };
-        let sandbox = DriverSandbox {
-            spec: Some(DriverSandboxSpec {
-                template: Some(DriverSandboxTemplate {
-                    image: IMAGE.to_string(),
-                    ..Default::default()
-                }),
+    fn sandbox(image: &str, edit: fn(&mut DriverSandboxSpec)) -> DriverSandbox {
+        let mut spec = DriverSandboxSpec {
+            template: Some(DriverSandboxTemplate {
+                image: image.to_string(),
                 ..Default::default()
             }),
             ..Default::default()
         };
-        let mut synthesized = fragments::synthesize("", "", &sandbox, &with_fragment).unwrap();
-        synthesized.metadata = None;
-        assert_eq!(built, synthesized);
-        assert_eq!(
-            name(&built),
-            fragments::name_for(&sandbox, &with_fragment).unwrap()
-        );
-
-        golden("template.txt", &format!("{built:#?}\n"));
+        edit(&mut spec);
+        DriverSandbox {
+            spec: Some(spec),
+            ..Default::default()
+        }
     }
 
     #[test]
-    fn the_egress_rules_are_the_ones_of_the_harness_file() {
-        let rules = egress_rules(&example());
-        let policy: ateapi::EgressPolicy = fragment::from_yaml(
-            "substrate.ateapi.v1.EgressPolicy",
-            &rendered("egress-policy.yaml.tmpl"),
-        )
-        .unwrap();
-        assert_eq!(rules, policy.rules);
-
-        golden("egress-rules.txt", &format!("{rules:#?}\n"));
+    fn the_template_and_the_egress_rules_are_the_golden_ones() {
+        let config = example();
+        let built = template(&config, IMAGE, config.size.default);
+        golden("template.txt", &format!("{built:#?}\n"));
+        golden(
+            "egress-rules.txt",
+            &format!("{:#?}\n", egress_rules(&config)),
+        );
     }
 
     // Pinned: a change to what a template contains renames every template
@@ -361,5 +443,175 @@ mod tests {
         assert_eq!(rule.hostnames, [config.network.egress[0].host.clone()]);
         assert_eq!(rule.ports.as_ref().unwrap().numbers, [11434]);
         assert!(rules[2].http.is_none());
+    }
+
+    #[test]
+    fn request_takes_the_limits_of_the_spec_and_the_default_size_for_the_rest() {
+        let sizes = example().size;
+        let with_limits = |cpu: &'static str, memory: &'static str| {
+            let mut sb = sandbox(IMAGE, |_| {});
+            sb.spec
+                .as_mut()
+                .unwrap()
+                .template
+                .as_mut()
+                .unwrap()
+                .resources = Some(DriverResourceRequirements {
+                cpu_limit: cpu.to_string(),
+                memory_limit: memory.to_string(),
+                ..Default::default()
+            });
+            request(&sb, &sizes)
+        };
+        assert_eq!(
+            request(&sandbox(IMAGE, |_| {}), &sizes).unwrap(),
+            Request {
+                image: IMAGE.to_string(),
+                size: sizes.default,
+            }
+        );
+        assert_eq!(
+            with_limits("500m", "256Mi").unwrap().size,
+            Size {
+                cpu_millicores: 500,
+                memory_bytes: 256 << 20,
+            }
+        );
+        assert_eq!(
+            with_limits("", "512Mi").unwrap().size,
+            Size {
+                memory_bytes: 512 << 20,
+                ..sizes.default
+            }
+        );
+        let status = Status::from(with_limits("two", "").unwrap_err());
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(status.message().contains("cpu_limit \"two\""), "{status}");
+    }
+
+    #[test]
+    fn request_refuses_what_the_driver_does_not_run() {
+        let sizes = example().size;
+        // The one name the gateway accepts, and the uid of every bundle.
+        for selector in ["sandbox", "65532"] {
+            let mut sb = sandbox("img@sha256:abc", |_| {});
+            sb.spec.as_mut().unwrap().workload_identity = Some(WorkloadIdentityRequest {
+                user: selector.to_string(),
+                group: selector.to_string(),
+            });
+            assert!(request(&sb, &sizes).is_ok(), "{selector}");
+        }
+        // Each refusal names what it refuses.
+        for (code, what, sb) in [
+            (
+                Code::InvalidArgument,
+                "pinned by digest",
+                sandbox("img:latest", |_| {}),
+            ),
+            (
+                Code::FailedPrecondition,
+                "GPUs",
+                sandbox("img@sha256:abc", |s| {
+                    s.resource_requirements = Some(ResourceRequirements {
+                        gpu: Some(GpuResourceRequirements::default()),
+                    })
+                }),
+            ),
+            (
+                Code::FailedPrecondition,
+                "user namespace",
+                sandbox("img@sha256:abc", |s| {
+                    s.template.as_mut().unwrap().user_namespaces = Some(true)
+                }),
+            ),
+            (
+                Code::FailedPrecondition,
+                "template.agent_socket_path",
+                sandbox("img@sha256:abc", |s| {
+                    s.template.as_mut().unwrap().agent_socket_path = "/run/agent.sock".to_string()
+                }),
+            ),
+            (
+                Code::FailedPrecondition,
+                "template.platform_config",
+                sandbox("img@sha256:abc", |s| {
+                    s.template.as_mut().unwrap().platform_config = Some(prost_types::Struct {
+                        fields: [("runtime_class_name".to_string(), Default::default())].into(),
+                    })
+                }),
+            ),
+            (
+                Code::FailedPrecondition,
+                "run_as_user is 1000",
+                sandbox("img@sha256:abc", |s| {
+                    s.workload_identity = Some(WorkloadIdentityRequest {
+                        user: "1000".to_string(),
+                        group: "sandbox".to_string(),
+                    })
+                }),
+            ),
+            (
+                Code::FailedPrecondition,
+                "run_as_group is 1000",
+                sandbox("img@sha256:abc", |s| {
+                    s.workload_identity = Some(WorkloadIdentityRequest {
+                        user: "65532".to_string(),
+                        group: "1000".to_string(),
+                    })
+                }),
+            ),
+            // A global policy is in the spec's policy only.
+            (
+                Code::FailedPrecondition,
+                "run_as_user is 1000",
+                sandbox("img@sha256:abc", |s| {
+                    s.policy = Some(SandboxPolicy {
+                        process: Some(ProcessPolicy {
+                            run_as_user: "1000".to_string(),
+                            run_as_group: String::new(),
+                        }),
+                        ..Default::default()
+                    })
+                }),
+            ),
+            (
+                Code::FailedPrecondition,
+                "run_as_group is 1000",
+                sandbox("img@sha256:abc", |s| {
+                    s.policy = Some(SandboxPolicy {
+                        process: Some(ProcessPolicy {
+                            run_as_user: "sandbox".to_string(),
+                            run_as_group: "1000".to_string(),
+                        }),
+                        ..Default::default()
+                    })
+                }),
+            ),
+            (
+                Code::FailedPrecondition,
+                "resources.requests.cpu",
+                sandbox("img@sha256:abc", |s| {
+                    s.template.as_mut().unwrap().resources = Some(DriverResourceRequirements {
+                        cpu_request: "500m".to_string(),
+                        cpu_limit: "1".to_string(),
+                        ..Default::default()
+                    })
+                }),
+            ),
+            (
+                Code::FailedPrecondition,
+                "resources.requests.memory",
+                sandbox("img@sha256:abc", |s| {
+                    s.template.as_mut().unwrap().resources = Some(DriverResourceRequirements {
+                        memory_request: "256Mi".to_string(),
+                        ..Default::default()
+                    })
+                }),
+            ),
+        ] {
+            let status = Status::from(request(&sb, &sizes).unwrap_err());
+            assert_eq!(status.code(), code, "{what}: {status}");
+            assert!(status.message().contains(what), "{what}: {status}");
+        }
     }
 }

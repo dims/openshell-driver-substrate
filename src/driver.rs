@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use openshell_core::proto::compute::v1::{
     AuthenticateSandboxRequest, AuthenticateSandboxResponse, CpuResourceCapabilities,
@@ -22,20 +23,25 @@ use tokio::sync::{Mutex, broadcast};
 use tonic::{Request, Response, Status};
 
 use crate::conditions::actor_to_driver_sandbox;
+use crate::config::Config;
 use crate::substrate::ActorWriter;
-use crate::{
-    SubstrateComputeConfig, ateapi, bundle, launch, layout, lifecycle, registry, template, watch,
-};
+use crate::{ateapi, bundle, launch, lifecycle, registry, shape, watch};
 
 /// How many deletes a watch loop can fall behind between two polls.
 const DELETING_CHANNEL_BUFFER: usize = 1024;
 
 const DRIVER_NAME: &str = "substrate";
 
+/// The time between two reads of a template whose golden snapshot is not
+/// there yet.
+const TEMPLATE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Driver entry point.
 #[derive(Clone)]
 pub struct SubstrateComputeDriver {
-    config: Arc<SubstrateComputeConfig>,
+    config: Arc<Config>,
+    /// The gateway the supervisors dial, put into every bundle.
+    gateway: Arc<launch::Gateway>,
     control: Arc<dyn ActorWriter>,
     /// Where the launch endpoint reads from.
     bundles: Arc<launch::BundleStore>,
@@ -64,13 +70,15 @@ impl std::fmt::Debug for SubstrateComputeDriver {
 impl SubstrateComputeDriver {
     #[must_use]
     pub fn new(
-        config: SubstrateComputeConfig,
+        config: Config,
+        gateway: launch::Gateway,
         control: Arc<dyn ActorWriter>,
         bundles: Arc<launch::BundleStore>,
         registry: Arc<registry::Registry>,
     ) -> Self {
         Self {
             config: Arc::new(config),
+            gateway: Arc::new(gateway),
             control,
             bundles,
             registry,
@@ -109,13 +117,8 @@ impl SubstrateComputeDriver {
         launch_authentication: &[u8],
         actor_uid: &str,
     ) -> Result<(), Status> {
-        let bundle = bundle::build(
-            sandbox,
-            launch_authentication,
-            &self.config.gateway,
-            actor_uid,
-        )
-        .map_err(Status::failed_precondition)?;
+        let bundle = bundle::build(sandbox, launch_authentication, &self.gateway, actor_uid)
+            .map_err(Status::failed_precondition)?;
         self.bundles
             .put(name, bundle)
             .await
@@ -131,7 +134,7 @@ impl SubstrateComputeDriver {
         let lock = self.actor_lock(&actor_name);
         let _held = lock.lock().await;
         let actor = ateapi::ObjectRef {
-            atespace: self.config.atespace.clone(),
+            atespace: self.config.substrate.atespace.clone(),
             name: actor_name,
         };
         match self.checkpoint_as_read(&actor).await {
@@ -216,7 +219,7 @@ impl SubstrateComputeDriver {
             return;
         }
         let actor = ateapi::ObjectRef {
-            atespace: self.config.atespace.clone(),
+            atespace: self.config.substrate.atespace.clone(),
             name: name.clone(),
         };
         let Ok(read) = self
@@ -238,15 +241,105 @@ impl SubstrateComputeDriver {
         }
     }
 
+    /// Create `template` under `name` when it is not there, then wait for its
+    /// golden snapshot. With the same name and a healthy template, the calls
+    /// are `CreateActorTemplate` (`AlreadyExists`) and one `GetActorTemplate`.
+    async fn ensure_template(
+        &self,
+        name: &str,
+        mut template: ateapi::ActorTemplate,
+    ) -> Result<(), Status> {
+        let atespace = &self.config.substrate.atespace;
+        let template_ref = ateapi::ObjectRef {
+            atespace: atespace.clone(),
+            name: name.to_string(),
+        };
+        // The server's code stands: InvalidArgument and PermissionDenied are
+        // not transient.
+        let rpc_failed = |source: Status| {
+            Status::new(
+                source.code(),
+                format!(
+                    "Substrate RPC failed while managing ActorTemplate {atespace}/{name}: {source}"
+                ),
+            )
+        };
+        template.metadata = Some(ateapi::ResourceMetadata {
+            atespace: atespace.clone(),
+            name: name.to_string(),
+            ..Default::default()
+        });
+        match self
+            .control
+            .create_actor_template(ateapi::CreateActorTemplateRequest {
+                actor_template: Some(template),
+            })
+            .await
+        {
+            Ok(()) => {}
+            // Same name means the same inputs, so the existing golden
+            // snapshot is valid for this sandbox too.
+            Err(status) if status.code() == tonic::Code::AlreadyExists => {}
+            Err(status) => return Err(rpc_failed(status)),
+        }
+
+        let timeout = Duration::from_secs(self.config.substrate.template_ready_timeout_secs);
+        let started = tokio::time::Instant::now();
+        loop {
+            let read = self
+                .control
+                .get_actor_template(ateapi::GetActorTemplateRequest {
+                    actor_template: Some(template_ref.clone()),
+                })
+                .await
+                .map_err(rpc_failed)?;
+            if let Some(golden) = read
+                .status
+                .as_ref()
+                .and_then(|s| s.golden_snapshot_status.as_ref())
+            {
+                if !golden.error_message.is_empty() {
+                    // Terminal. Delete the template so the next create
+                    // rebuilds the golden snapshot instead of finding this
+                    // failure again.
+                    if let Err(status) = self
+                        .control
+                        .delete_actor_template(ateapi::DeleteActorTemplateRequest {
+                            actor_template: Some(template_ref),
+                            options: None,
+                        })
+                        .await
+                    {
+                        tracing::warn!(%atespace, %name, %status, "failed template not deleted");
+                    }
+                    return Err(Status::failed_precondition(format!(
+                        "ActorTemplate {atespace}/{name} failed during golden-snapshot creation: {}",
+                        golden.error_message
+                    )));
+                }
+                if golden.golden_tag.is_some() {
+                    return Ok(());
+                }
+            }
+            if started.elapsed() > timeout {
+                return Err(Status::deadline_exceeded(format!(
+                    "timed out waiting for ActorTemplate {atespace}/{name} to reach Ready"
+                )));
+            }
+            tokio::time::sleep(TEMPLATE_POLL_INTERVAL).await;
+        }
+    }
+
     /// Drop the bundles and the registry entries of actors that no longer
     /// exist: a delete the driver did not see through, or a cluster rebuilt
     /// under the same state directory. The number of actors dropped.
     pub async fn reap_orphans(&self) -> Result<usize, Status> {
-        let live: HashSet<String> = watch::driver_actors(&*self.control, &self.config.atespace)
-            .await?
-            .into_iter()
-            .filter_map(|a| a.metadata.map(|m| m.name))
-            .collect();
+        let live: HashSet<String> =
+            watch::driver_actors(&*self.control, &self.config.substrate.atespace)
+                .await?
+                .into_iter()
+                .filter_map(|a| a.metadata.map(|m| m.name))
+                .collect();
         let mut orphans: HashSet<String> = self
             .bundles
             .sweep(&live)
@@ -297,104 +390,6 @@ fn require_launch_authentication(launch_authentication: &[u8]) -> Result<(), Sta
     Ok(())
 }
 
-/// Driver-specific validation applied before `CreateSandbox`, so the
-/// gateway gets a typed error before any platform state is touched.
-fn validate_substrate_sandbox(
-    sandbox: &DriverSandbox,
-    config: &SubstrateComputeConfig,
-) -> Result<(), Status> {
-    let spec = sandbox
-        .spec
-        .as_ref()
-        .ok_or_else(|| Status::invalid_argument("sandbox.spec is required"))?;
-    let template = spec
-        .template
-        .as_ref()
-        .ok_or_else(|| Status::invalid_argument("sandbox.spec.template is required"))?;
-    if template.image.trim().is_empty() {
-        return Err(Status::invalid_argument(
-            "sandbox.spec.template.image is required",
-        ));
-    }
-    // ate-api-server rejects an unpinned image at CreateActorTemplate; the
-    // check here saves the round trip.
-    if !template.image.contains("@sha256:") {
-        return Err(Status::invalid_argument(
-            "Substrate sandbox images must be pinned by digest (image@sha256:<digest>)",
-        ));
-    }
-    if spec
-        .resource_requirements
-        .as_ref()
-        .is_some_and(|r| r.gpu.is_some())
-    {
-        return Err(Status::failed_precondition(
-            "the substrate driver does not allocate GPUs",
-        ));
-    }
-    if template.user_namespaces == Some(true) {
-        return Err(Status::failed_precondition(
-            "the substrate driver does not run sandboxes in a user namespace",
-        ));
-    }
-    if !template.agent_socket_path.trim().is_empty() {
-        return Err(Status::failed_precondition(
-            "the substrate driver does not support template.agent_socket_path",
-        ));
-    }
-    if template
-        .platform_config
-        .as_ref()
-        .is_some_and(|config| !config.fields.is_empty())
-    {
-        return Err(Status::failed_precondition(
-            "the substrate driver does not support template.platform_config",
-        ));
-    }
-    // Every bundle names this uid and gid, and the sandbox runs the workload
-    // as them whatever the policy says. The gateway takes workload_identity
-    // from the sandbox's own policy and then puts the effective policy in
-    // the spec, so a global policy shows only there.
-    let identity = spec.workload_identity.as_ref();
-    let process = spec.policy.as_ref().and_then(|p| p.process.as_ref());
-    for (field, selector) in [
-        ("run_as_user", identity.map_or("", |i| i.user.trim())),
-        ("run_as_group", identity.map_or("", |i| i.group.trim())),
-        ("run_as_user", process.map_or("", |p| p.run_as_user.trim())),
-        (
-            "run_as_group",
-            process.map_or("", |p| p.run_as_group.trim()),
-        ),
-    ] {
-        if selector
-            .parse::<u32>()
-            .is_ok_and(|id| id != layout::SANDBOX_UID)
-        {
-            return Err(Status::failed_precondition(format!(
-                "the substrate driver runs the workload as {0}:{0}; the policy's {field} is {selector}",
-                layout::SANDBOX_UID
-            )));
-        }
-    }
-    // The limits are the size of the micro-VM. An actor template has no
-    // field for a request.
-    if let Some(resources) = template.resources.as_ref() {
-        if !resources.cpu_request.trim().is_empty() {
-            return Err(Status::failed_precondition(
-                "the substrate driver does not support resources.requests.cpu",
-            ));
-        }
-        if !resources.memory_request.trim().is_empty() {
-            return Err(Status::failed_precondition(
-                "the substrate driver does not support resources.requests.memory",
-            ));
-        }
-    }
-    template::resources_for(sandbox, config)
-        .map_err(|err| Status::invalid_argument(err.to_string()))?;
-    Ok(())
-}
-
 #[tonic::async_trait]
 impl ComputeDriver for SubstrateComputeDriver {
     type WatchSandboxesStream = watch::WatchStream;
@@ -442,7 +437,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             driver_version: String::from(env!("CARGO_PKG_VERSION")),
             // Empty when the operator set none: validate_sandbox_create
             // then rejects a sandbox that names no image.
-            default_image: self.config.default_image.clone(),
+            default_image: self.config.images.default.clone().unwrap_or_default(),
             gateway_manages_lifecycle: false,
             supports_sandbox_authentication: false,
             driver_reports_runtime_readiness: false,
@@ -470,7 +465,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             .into_inner()
             .sandbox
             .ok_or_else(|| Status::invalid_argument("sandbox is required"))?;
-        validate_substrate_sandbox(&sandbox, &self.config)?;
+        shape::request(&sandbox, &self.config.size)?;
         Ok(Response::new(ValidateSandboxCreateResponse {}))
     }
 
@@ -484,7 +479,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             .control
             .get_actor(ateapi::GetActorRequest {
                 actor: Some(ateapi::ObjectRef {
-                    atespace: self.config.atespace.clone(),
+                    atespace: self.config.substrate.atespace.clone(),
                     name: actor_name.clone(),
                 }),
             })
@@ -510,7 +505,7 @@ impl ComputeDriver for SubstrateComputeDriver {
         &self,
         _request: Request<ListSandboxesRequest>,
     ) -> Result<Response<ListSandboxesResponse>, Status> {
-        let actors = watch::driver_actors(&*self.control, &self.config.atespace).await?;
+        let actors = watch::driver_actors(&*self.control, &self.config.substrate.atespace).await?;
         let names = self.registry.names();
         let stopped = self.registry.stopped();
         let sandboxes = actors
@@ -528,7 +523,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             .into_inner()
             .sandbox
             .ok_or_else(|| Status::invalid_argument("sandbox is required"))?;
-        validate_substrate_sandbox(&sandbox, &self.config)?;
+        let request = shape::request(&sandbox, &self.config.size)?;
         let actor_name = require_actor_name(&sandbox.id, &sandbox.name)?;
         let launch_authentication = sandbox
             .spec
@@ -536,13 +531,13 @@ impl ComputeDriver for SubstrateComputeDriver {
             .map(|s| s.launch_authentication.clone())
             .unwrap_or_default();
         require_launch_authentication(&launch_authentication)?;
-        let atespace = self.config.atespace.clone();
+        let atespace = self.config.substrate.atespace.clone();
 
-        let template_name = template::name_for(&sandbox, &self.config)?;
+        let template = shape::template(&self.config, &request.image, request.size);
+        let template_name = shape::name(&template);
+        self.ensure_template(&template_name, template).await?;
 
         let control = &*self.control;
-        template::ensure_ready(control, &template_name, &atespace, &sandbox, &self.config).await?;
-
         let actor_ref = ateapi::ObjectRef {
             atespace: atespace.clone(),
             name: actor_name.clone(),
@@ -599,41 +594,39 @@ impl ComputeDriver for SubstrateComputeDriver {
             .map(|m| m.uid.clone())
             .unwrap_or_default();
         // Before the first resume: the egress caches a missing policy.
-        if !self.config.egress_rules.is_empty() {
-            let policy = |metadata| ateapi::EgressPolicy {
-                metadata: Some(metadata),
-                rules: self.config.egress_rules.clone(),
-            };
-            match control
-                .create_actor_egress_policy(ateapi::CreateActorEgressPolicyRequest {
-                    actor: Some(actor_ref.clone()),
-                    egress_policy: Some(policy(ateapi::ResourceMetadata {
-                        atespace: atespace.clone(),
+        let policy = |metadata| ateapi::EgressPolicy {
+            metadata: Some(metadata),
+            rules: shape::egress_rules(&self.config),
+        };
+        match control
+            .create_actor_egress_policy(ateapi::CreateActorEgressPolicyRequest {
+                actor: Some(actor_ref.clone()),
+                egress_policy: Some(policy(ateapi::ResourceMetadata {
+                    atespace: atespace.clone(),
+                    name: "default".to_string(),
+                    ..Default::default()
+                })),
+            })
+            .await
+        {
+            Ok(()) => {}
+            // A retried create: the policy of the first try gets the rules
+            // of this one. An update needs the uid and the version.
+            Err(status) if status.code() == tonic::Code::AlreadyExists => {
+                let existing = control
+                    .get_actor_egress_policy(ateapi::GetActorEgressPolicyRequest {
+                        actor: Some(actor_ref.clone()),
                         name: "default".to_string(),
-                        ..Default::default()
-                    })),
-                })
-                .await
-            {
-                Ok(()) => {}
-                // A retried create: the policy of the first try gets the
-                // rules of this one. An update needs the uid and the version.
-                Err(status) if status.code() == tonic::Code::AlreadyExists => {
-                    let existing = control
-                        .get_actor_egress_policy(ateapi::GetActorEgressPolicyRequest {
-                            actor: Some(actor_ref.clone()),
-                            name: "default".to_string(),
-                        })
-                        .await?;
-                    control
-                        .update_actor_egress_policy(ateapi::UpdateActorEgressPolicyRequest {
-                            actor: Some(actor_ref.clone()),
-                            egress_policy: Some(policy(existing.metadata.unwrap_or_default())),
-                        })
-                        .await?;
-                }
-                Err(status) => return Err(status),
+                    })
+                    .await?;
+                control
+                    .update_actor_egress_policy(ateapi::UpdateActorEgressPolicyRequest {
+                        actor: Some(actor_ref.clone()),
+                        egress_policy: Some(policy(existing.metadata.unwrap_or_default())),
+                    })
+                    .await?;
             }
+            Err(status) => return Err(status),
         }
         self.store_bundle(&actor_name, &sandbox, &launch_authentication, &actor_uid)
             .await?;
@@ -661,7 +654,7 @@ impl ComputeDriver for SubstrateComputeDriver {
         let lock = self.actor_lock(&actor_name);
         let _held = lock.lock().await;
         let actor_ref = ateapi::ObjectRef {
-            atespace: self.config.atespace.clone(),
+            atespace: self.config.substrate.atespace.clone(),
             name: actor_name.clone(),
         };
         let read = self
@@ -723,7 +716,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             .control
             .delete_actor(ateapi::DeleteActorRequest {
                 actor: Some(ateapi::ObjectRef {
-                    atespace: self.config.atespace.clone(),
+                    atespace: self.config.substrate.atespace.clone(),
                     name: actor_name.clone(),
                 }),
                 options: None,
@@ -751,7 +744,7 @@ impl ComputeDriver for SubstrateComputeDriver {
         let driver = self.clone();
         Ok(Response::new(watch::stream(
             self.control.clone(),
-            self.config.atespace.clone(),
+            self.config.substrate.atespace.clone(),
             self.registry.clone(),
             // Here and not in the watch's task: a delete can end before the
             // task runs.
@@ -772,7 +765,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             .control
             .get_atespace(ateapi::GetAtespaceRequest {
                 atespace: Some(ateapi::ObjectRef {
-                    name: self.config.atespace.clone(),
+                    name: self.config.substrate.atespace.clone(),
                     ..Default::default()
                 }),
             })
@@ -787,7 +780,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             .create_atespace(ateapi::CreateAtespaceRequest {
                 atespace: Some(ateapi::Atespace {
                     metadata: Some(ateapi::ResourceMetadata {
-                        name: self.config.atespace.clone(),
+                        name: self.config.substrate.atespace.clone(),
                         ..Default::default()
                     }),
                 }),
@@ -816,18 +809,25 @@ mod sequences;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::tests::example;
     use crate::fake;
 
     /// A driver on an empty state directory and a fake Substrate; the
     /// directory lives as long as it.
-    fn driver(config: SubstrateComputeConfig) -> (tempfile::TempDir, SubstrateComputeDriver) {
+    fn driver(config: Config) -> (tempfile::TempDir, SubstrateComputeDriver) {
         let dir = tempfile::tempdir().unwrap();
         let store = launch::BundleStore::open(dir.path().join("bundles")).unwrap();
         let registry = registry::Registry::open(dir.path().join("sandboxes")).unwrap();
         let control = Arc::new(fake::FakeControl::default());
         (
             dir,
-            SubstrateComputeDriver::new(config, control, Arc::new(store), Arc::new(registry)),
+            SubstrateComputeDriver::new(
+                config,
+                launch::Gateway::default(),
+                control,
+                Arc::new(store),
+                Arc::new(registry),
+            ),
         )
     }
 
@@ -848,16 +848,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capabilities_name_the_driver_and_its_extension() {
+    async fn capabilities_name_the_driver_its_extension_and_the_default_image() {
         use openshell_core::extension_protocol::{ExtensionFamily, gateway_metadata};
-        let (_dir, driver) = driver(SubstrateComputeConfig::default());
-        let caps = driver
-            .get_capabilities(Request::new(GetCapabilitiesRequest {
-                gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
-            }))
-            .await
-            .unwrap()
-            .into_inner();
+        let capabilities = async |config: Config| {
+            let (_dir, driver) = driver(config);
+            driver
+                .get_capabilities(Request::new(GetCapabilitiesRequest {
+                    gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+        };
+        let config = example();
+        let caps = capabilities(config.clone()).await;
         assert_eq!(caps.driver_name, "substrate");
         assert_eq!(
             caps.extension.unwrap().supported_capabilities,
@@ -865,173 +869,10 @@ mod tests {
         );
         assert!(caps.resource_capabilities.is_some());
         assert!(caps.resource_admission_policy.starts_with("v1:"));
-        assert_eq!(caps.default_image, "");
-    }
+        assert_eq!(Some(caps.default_image), config.images.default);
 
-    #[tokio::test]
-    async fn capabilities_carry_the_configured_default_image() {
-        use openshell_core::extension_protocol::{ExtensionFamily, gateway_metadata};
-        let (_dir, driver) = driver(SubstrateComputeConfig {
-            default_image: "registry.example/runtime@sha256:d".to_string(),
-            ..Default::default()
-        });
-        let caps = driver
-            .get_capabilities(Request::new(GetCapabilitiesRequest {
-                gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
-            }))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(caps.default_image, "registry.example/runtime@sha256:d");
-    }
-
-    #[test]
-    fn validate_rejects_what_substrate_cannot_run() {
-        use openshell_core::proto::compute::v1::{
-            DriverResourceRequirements, DriverSandboxSpec, DriverSandboxTemplate,
-            GpuResourceRequirements, ResourceRequirements, WorkloadIdentityRequest,
-        };
-        use openshell_core::proto::sandbox::v1::{ProcessPolicy, SandboxPolicy};
-        use tonic::Code;
-        let config = SubstrateComputeConfig::default();
-        let sandbox = |image: &str, edit: fn(&mut DriverSandboxSpec)| {
-            let mut spec = DriverSandboxSpec {
-                template: Some(DriverSandboxTemplate {
-                    image: image.to_string(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            edit(&mut spec);
-            DriverSandbox {
-                spec: Some(spec),
-                ..Default::default()
-            }
-        };
-        assert!(validate_substrate_sandbox(&sandbox("img@sha256:abc", |_| {}), &config).is_ok());
-        // The one name the gateway accepts, and the uid of every bundle.
-        for selector in ["sandbox", "65532"] {
-            let mut sb = sandbox("img@sha256:abc", |_| {});
-            sb.spec.as_mut().unwrap().workload_identity = Some(WorkloadIdentityRequest {
-                user: selector.to_string(),
-                group: selector.to_string(),
-            });
-            assert!(
-                validate_substrate_sandbox(&sb, &config).is_ok(),
-                "{selector}"
-            );
-        }
-        // Each refusal names what it refuses.
-        for (code, what, sb) in [
-            (
-                Code::InvalidArgument,
-                "pinned by digest",
-                sandbox("img:latest", |_| {}),
-            ),
-            (
-                Code::FailedPrecondition,
-                "GPUs",
-                sandbox("img@sha256:abc", |s| {
-                    s.resource_requirements = Some(ResourceRequirements {
-                        gpu: Some(GpuResourceRequirements::default()),
-                    })
-                }),
-            ),
-            (
-                Code::FailedPrecondition,
-                "user namespace",
-                sandbox("img@sha256:abc", |s| {
-                    s.template.as_mut().unwrap().user_namespaces = Some(true)
-                }),
-            ),
-            (
-                Code::FailedPrecondition,
-                "template.agent_socket_path",
-                sandbox("img@sha256:abc", |s| {
-                    s.template.as_mut().unwrap().agent_socket_path = "/run/agent.sock".to_string()
-                }),
-            ),
-            (
-                Code::FailedPrecondition,
-                "template.platform_config",
-                sandbox("img@sha256:abc", |s| {
-                    s.template.as_mut().unwrap().platform_config = Some(prost_types::Struct {
-                        fields: [("runtime_class_name".to_string(), Default::default())].into(),
-                    })
-                }),
-            ),
-            (
-                Code::FailedPrecondition,
-                "run_as_user is 1000",
-                sandbox("img@sha256:abc", |s| {
-                    s.workload_identity = Some(WorkloadIdentityRequest {
-                        user: "1000".to_string(),
-                        group: "sandbox".to_string(),
-                    })
-                }),
-            ),
-            (
-                Code::FailedPrecondition,
-                "run_as_group is 1000",
-                sandbox("img@sha256:abc", |s| {
-                    s.workload_identity = Some(WorkloadIdentityRequest {
-                        user: "65532".to_string(),
-                        group: "1000".to_string(),
-                    })
-                }),
-            ),
-            // A global policy is in the spec's policy only.
-            (
-                Code::FailedPrecondition,
-                "run_as_user is 1000",
-                sandbox("img@sha256:abc", |s| {
-                    s.policy = Some(SandboxPolicy {
-                        process: Some(ProcessPolicy {
-                            run_as_user: "1000".to_string(),
-                            run_as_group: String::new(),
-                        }),
-                        ..Default::default()
-                    })
-                }),
-            ),
-            (
-                Code::FailedPrecondition,
-                "run_as_group is 1000",
-                sandbox("img@sha256:abc", |s| {
-                    s.policy = Some(SandboxPolicy {
-                        process: Some(ProcessPolicy {
-                            run_as_user: "sandbox".to_string(),
-                            run_as_group: "1000".to_string(),
-                        }),
-                        ..Default::default()
-                    })
-                }),
-            ),
-            (
-                Code::FailedPrecondition,
-                "resources.requests.cpu",
-                sandbox("img@sha256:abc", |s| {
-                    s.template.as_mut().unwrap().resources = Some(DriverResourceRequirements {
-                        cpu_request: "500m".to_string(),
-                        cpu_limit: "1".to_string(),
-                        ..Default::default()
-                    })
-                }),
-            ),
-            (
-                Code::FailedPrecondition,
-                "resources.requests.memory",
-                sandbox("img@sha256:abc", |s| {
-                    s.template.as_mut().unwrap().resources = Some(DriverResourceRequirements {
-                        memory_request: "256Mi".to_string(),
-                        ..Default::default()
-                    })
-                }),
-            ),
-        ] {
-            let status = validate_substrate_sandbox(&sb, &config).unwrap_err();
-            assert_eq!(status.code(), code, "{what}: {status}");
-            assert!(status.message().contains(what), "{what}: {status}");
-        }
+        let mut no_default = config;
+        no_default.images.default = None;
+        assert_eq!(capabilities(no_default).await.default_image, "");
     }
 }

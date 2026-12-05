@@ -22,7 +22,7 @@ use tonic::Status;
 use crate::conditions::actor_to_driver_sandbox;
 use crate::registry::Registry;
 use crate::substrate::{self, ActorReader};
-use crate::{ateapi, lifecycle, template};
+use crate::{ateapi, lifecycle, shape};
 
 /// The time between two polls.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -44,7 +44,7 @@ pub(crate) async fn driver_actors(
     actors.retain(|a| {
         a.actor_template
             .as_ref()
-            .is_some_and(|t| t.name.starts_with(template::NAME_PREFIX))
+            .is_some_and(|t| shape::is_ours(&t.name))
     });
     Ok(actors)
 }
