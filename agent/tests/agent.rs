@@ -4,7 +4,7 @@
 //! The agent binary against a driver that the test plays.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -177,8 +177,10 @@ fn free_port() -> u16 {
             .local_addr()
             .unwrap()
             .port();
-        if TcpListener::bind(("0.0.0.0", port)).is_ok() {
-            return port;
+        match TcpListener::bind(("0.0.0.0", port)) {
+            Ok(_) => return port,
+            Err(e) if e.kind() == ErrorKind::AddrInUse => {}
+            Err(e) => panic!("a listener on port {port} of each address: {e}"),
         }
     }
 }
