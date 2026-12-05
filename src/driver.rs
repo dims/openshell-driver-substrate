@@ -47,8 +47,7 @@ pub struct SubstrateComputeDriver {
     /// The launch of each start under way, where the endpoint of the agents
     /// reads it.
     tickets: Arc<Tickets>,
-    /// The gateway's name for each sandbox, and the generation that its
-    /// agents said they run.
+    /// The gateway's name for each sandbox.
     registry: Arc<registry::Registry>,
     /// The sandboxes `delete_sandbox` was asked to delete, for the watch
     /// loops: one created and deleted between two polls is in no snapshot,
@@ -108,8 +107,9 @@ impl SubstrateComputeDriver {
 
     /// The calls of `lifecycle::start` for the actor as `read` has it. The
     /// agents of the actor get `launch` while the calls run: `ResumeActor`
-    /// returns when each agent runs its part, and a start whose launch the
-    /// agents did not take fails. A failure carries what an agent reported.
+    /// boots the actor and returns when each agent runs a part, and a start
+    /// whose launch the agents did not take fails. A failure carries what
+    /// an agent reported.
     async fn start(
         &self,
         actor: &ateapi::ObjectRef,
@@ -128,8 +128,8 @@ impl SubstrateComputeDriver {
                 ),
                 None => status,
             })?;
-        // The resume was no wakeup, or a probe got its 200 from another
-        // answer of the driver.
+        // The resume was no boot, or the agents of the boot have the parts
+        // of an earlier start.
         if !start.taken() {
             return Err(Status::unavailable(format!(
                 "actor {name} runs, and its agents did not take the launch of this start"
@@ -555,7 +555,7 @@ impl ComputeDriver for SubstrateComputeDriver {
         let req = request.into_inner();
         let actor_name = require_actor_name(&req.sandbox_id, &req.name)?;
         // A start brings the credentials of a new generation, and the agents
-        // of the actor get them at the wakeup. Without the spec there is no
+        // of the actor get them at its boot. Without the spec there is no
         // launch to plan.
         let sandbox = req.sandbox.as_ref().ok_or_else(|| {
             Status::failed_precondition("the gateway sent no sandbox with the start")

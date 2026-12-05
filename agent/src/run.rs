@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The life of the agent. At each wakeup it asks the driver until the
-//! driver says that the container runs what the driver holds. Only then the
-//! probe gets its 200. Between wakeups it collects ended processes, and it
-//! reports a child that ended.
+//! The life of the agent: one boot of its container. It asks the driver for
+//! the part of its container in the launch of the start that woke the actor,
+//! and it starts that part. The wakeup probe gets 200 while the child of the
+//! part runs. An agent takes one part in its life: the next start of the
+//! sandbox is a boot, with a new agent. After the start the agent collects
+//! ended processes, and it reports a child that ended.
 
 use std::convert::Infallible;
 use std::ffi::OsString;
@@ -14,28 +16,23 @@ use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use wire::{Manifest, Reply, Request, SecretKey};
+use wire::{Manifest, Request, SecretKey};
 
 use crate::args::Args;
 use crate::child::{self, Pid};
-use crate::gate::Gate;
 use crate::rootphase::Failure;
 use crate::{dns, http, listen, probe};
 
-/// Between two looks for an ended process, while no wakeup is under way.
+/// Between two looks for an ended process.
 const TICK: Duration = Duration::from_millis(200);
-/// Before the next question, after the driver said `wait`.
-const WAIT: Duration = Duration::from_millis(200);
-/// Before the next question, after a question failed or a child ended.
+/// Before the next question, after a question failed.
 const RETRY: Duration = Duration::from_secs(1);
 /// Between two reports of the same failure.
 const REPORT: Duration = Duration::from_secs(30);
 const LISTEN_POLL: Duration = Duration::from_millis(50);
-/// A request of the probe waits this long for the driver's answer. Substrate
-/// gives a request 250 ms (`internal/wakeupprobe`).
-const HOLD: Duration = Duration::from_millis(100);
 
 /// What the container runs.
 enum Child {
@@ -49,7 +46,6 @@ struct Running {
     generation: String,
     pid: Pid,
     files: Vec<String>,
-    grace: Duration,
 }
 
 struct Failed {
@@ -68,7 +64,9 @@ struct Agent {
     /// The uid of this actor. Each request names it, and the agent takes a
     /// reply for it only.
     actor: String,
-    gate: Arc<Gate>,
+    /// The child of the part runs. The wakeup probe gets 200 while it is
+    /// true.
+    runs: Arc<AtomicBool>,
     child: Child,
 }
 
@@ -92,31 +90,30 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let gate = Arc::new(Gate::default());
+    let runs = Arc::new(AtomicBool::new(false));
     probe::serve(listener, {
-        let gate = gate.clone();
-        move |_path| (if gate.probe(HOLD) { 200 } else { 503 }, String::new())
+        let runs = runs.clone();
+        move |_path| {
+            let runs = runs.load(Ordering::SeqCst);
+            (if runs { 200 } else { 503 }, String::new())
+        }
     });
     let mut agent = Agent {
         args,
         key,
         actor,
-        gate,
+        runs,
         child: Child::Nothing,
     };
     match not_root {
-        None => loop {
-            agent.step();
-        },
-        // The process was never root and can start no child. The gate stays
-        // shut, and the driver gets the reason.
-        Some(text) => {
-            agent.fail(None, text);
-            loop {
-                agent.report();
-                std::thread::sleep(TICK);
-            }
-        }
+        None => agent.launch(),
+        // The process was never root and can start no child. The driver
+        // gets the reason.
+        Some(text) => agent.fail(None, text),
+    }
+    loop {
+        agent.step();
+        std::thread::sleep(TICK);
     }
 }
 
@@ -132,42 +129,34 @@ impl Agent {
         }
     }
 
+    /// Ask until the driver hands out the part of this container, then
+    /// start it. A question fails while no start of the actor is under way.
+    fn launch(&mut self) {
+        let manifest = loop {
+            match self.ask() {
+                Ok(manifest) => break manifest,
+                Err(e) => {
+                    self.log(e);
+                    std::thread::sleep(RETRY);
+                }
+            }
+        };
+        let generation = manifest.generation.clone();
+        if let Err(e) = self.start(manifest) {
+            self.fail(Some(generation), e);
+        }
+    }
+
+    /// Collect the processes that ended. When the child is one of them, the
+    /// driver hears it.
     fn step(&mut self) {
         let pid = self.running().map(|running| running.pid);
         if let Some(status) = child::collect(pid) {
             let generation = self.running().map(|running| running.generation.clone());
             self.clean_up();
             self.fail(generation, format!("the child ended ({status})"));
-            std::thread::sleep(RETRY);
         }
-        // Before the next question: the driver hears first why the last
-        // answer did not hold.
         self.report();
-        if self.gate.checking() {
-            match self.ask() {
-                Ok(Reply::Keep(_)) => self.gate.open(),
-                Ok(Reply::Wait) => {
-                    self.stop();
-                    std::thread::sleep(WAIT);
-                }
-                Ok(Reply::Run(manifest)) => {
-                    self.stop();
-                    let generation = manifest.generation.clone();
-                    if let Err(e) = self.start(manifest) {
-                        self.stop();
-                        self.fail(Some(generation), e);
-                        std::thread::sleep(RETRY);
-                    }
-                }
-                Err(e) => {
-                    self.log(e);
-                    self.gate.give_up();
-                    std::thread::sleep(RETRY);
-                }
-            }
-        } else {
-            self.gate.wait(TICK);
-        }
     }
 
     fn post(&self, request: &Request) -> Result<http::Response, String> {
@@ -189,37 +178,41 @@ impl Agent {
         Ok(response)
     }
 
-    fn ask(&self) -> Result<Reply, String> {
+    fn ask(&self) -> Result<Manifest, String> {
         // A key for this question: the reply opens with it only.
         let question = SecretKey::generate();
-        let have = self.running().map(|running| running.generation.clone());
         let request = Request::Ask {
-            have: have.clone(),
             key: question.public(),
         };
         let response = self.post(&request)?;
         // The token of another actor can be on the question when it comes
         // to the driver.
-        let reply = Reply::open(
+        Manifest::open(
             &response.body,
             &self.args.driver_key,
             &question,
             &self.actor,
             self.args.role,
-        )?;
-        // The question can change on its way to the driver.
-        match reply {
-            Reply::Keep(kept) if have.as_ref() != Some(&kept) => Err(format!(
-                "the driver keeps generation {kept}, and this container runs {}",
-                have.as_deref().unwrap_or("no child")
-            )),
-            reply => Ok(reply),
-        }
+        )
     }
 
-    /// Write the files and start the child. The container runs the
-    /// generation when the address of the manifest listens.
+    /// Write the files and start the child, when the address of the
+    /// manifest listens.
     fn start(&mut self, manifest: Manifest) -> Result<(), String> {
+        if let Some(address) = manifest.wait_listen {
+            self.log(format_args!(
+                "generation {}: the wait for {address}",
+                manifest.generation
+            ));
+            loop {
+                let table = fs::read_to_string(listen::TABLE)
+                    .map_err(|e| format!("{}: {e}", listen::TABLE))?;
+                if listen::listens(&table, address) {
+                    break;
+                }
+                std::thread::sleep(LISTEN_POLL);
+            }
+        }
         let files: Vec<String> = manifest.files.iter().map(|f| f.path.clone()).collect();
         let started = manifest
             .files
@@ -244,34 +237,9 @@ impl Agent {
             generation: manifest.generation,
             pid,
             files,
-            grace: Duration::from_secs(manifest.stop_grace_secs),
         });
-        let Some(address) = manifest.wait_listen else {
-            return Ok(());
-        };
-        loop {
-            let table =
-                fs::read_to_string(listen::TABLE).map_err(|e| format!("{}: {e}", listen::TABLE))?;
-            if listen::listens(&table, address) {
-                return Ok(());
-            }
-            if let Some(status) = child::collect(Some(pid)) {
-                self.clean_up();
-                return Err(format!(
-                    "the child ended ({status}) before {address} listened"
-                ));
-            }
-            std::thread::sleep(LISTEN_POLL);
-        }
-    }
-
-    /// End the child and what it leaves.
-    fn stop(&mut self) {
-        if let Some(running) = self.running() {
-            self.log(format_args!("generation {} stops", running.generation));
-            child::stop(running.pid, running.grace);
-            self.clean_up();
-        }
+        self.runs.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     /// The child is gone: the processes that it left and its files go too.
@@ -285,6 +253,7 @@ impl Agent {
 
     fn fail(&mut self, generation: Option<String>, text: String) {
         self.log(&text);
+        self.runs.store(false, Ordering::SeqCst);
         self.child = Child::Failed(Failed {
             generation,
             text,

@@ -61,6 +61,3 @@ pub const WORKDIR: &str = "/sandbox";
 /// the users of an image.
 pub const WORKLOAD_UID: u32 = openshell_core::sandbox_env::DEFAULT_SANDBOX_UID;
 pub const WORKLOAD_GID: u32 = openshell_core::sandbox_env::DEFAULT_SANDBOX_GID;
-
-/// Seconds that a child has to end after SIGTERM.
-pub const STOP_GRACE_SECS: u64 = 10;
