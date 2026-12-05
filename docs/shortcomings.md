@@ -315,8 +315,8 @@ upstream and what to fix first here.
    interrupts a lifecycle step, races a stop with a start, or recreates an
    actor under the same name.
 4. **26 of OpenShell's 92 conformance tests cannot run.**
-   `harness/scripts/conformance.sh` runs the 66 that
-   `harness/conformance/filters.txt` selects, by hand. They pass at the pins
+   `harness/scripts/conformance.sh` runs the other 66, by hand, and skips
+   the 26 of `harness/conformance/unsupported.txt`. They pass at the pins
    on amd64; arm64 is not run. The others need `host.openshell.internal`
    (What a gateway user loses, item 11): all of `network_egress` and
    `network_l7`, 7 of `credential_gating` and 3 of `provider_credentials`.

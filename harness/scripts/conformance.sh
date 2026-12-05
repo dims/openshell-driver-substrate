@@ -2,7 +2,7 @@
 # OpenShell's conformance program against the harness gateway: builds
 # openshell-conformance at the commit the gateway runs, registers the gateway
 # in a CLI config directory of its own, opens the port-forward, waits for the
-# gateway, then runs the tests the filters select. Needs gateway-up.sh. Most
+# gateway, then runs the suite. Needs gateway-up.sh. Most
 # tests need the Ubuntu image of harness/conformance/build.sh, built before
 # gateway-up.sh so that it is the gateway's default image. The last line
 # printed is CONFORMANCE_EXIT=<rc>: 0 every test passed, 1 a test failed,
@@ -10,8 +10,9 @@
 #
 #   harness/scripts/conformance.sh [FILTER]...
 #
-# A filter selects the tests whose name contains it. With no filter, the
-# filters of harness/conformance/filters.txt: the tests this driver can run.
+# A filter selects the tests whose name contains it. With no filter, the whole
+# suite. The tests of harness/conformance/unsupported.txt are reported as
+# skipped; an entry there that names no test stops the run with exit 2.
 # The report is $WORK/logs/conformance/<UTC time>/junit.xml, beside run.log
 # and list.txt.
 # Environment: WORK (default $HOME/openshell-substrate), ATESPACE (default
@@ -43,10 +44,8 @@ finish() {
 }
 trap finish EXIT
 
-if [ $# -eq 0 ]; then
-  while read -r f; do set -- "$@" "$f"; done < <(grep -v '^#' "$REPO/harness/conformance/filters.txt")
-  [ $# -gt 0 ] || fail "no filter in harness/conformance/filters.txt"
-fi
+OPENSHELL_TEST_UNSUPPORTED=$(grep -v '^#' "$REPO/harness/conformance/unsupported.txt" | paste -sd, -)
+export OPENSHELL_TEST_UNSUPPORTED
 
 step "tools"
 for t in cargo git kubectl openssl ssh ssh-keygen openshell; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
