@@ -15,6 +15,10 @@ build = "build.rs"
 name = "openshell-driver-substrate"
 path = "src/main.rs"
 
+# The agent has its own workspace (agent/Cargo.toml).
+[workspace]
+members = ["wire"]
+
 [dependencies]
 # Genuine upstream OpenShell, unmodified, pinned by rev: the compute-driver
 # proto types, driver_utils, resource_admission, extension_protocol and the
