@@ -17,12 +17,14 @@ pub(crate) enum Call {
     Revert,
 }
 
-/// A start ends with the actor RUNNING. ResumeActor starts a SUSPENDED
-/// actor, does nothing on a RUNNING one and goes on with a RESUMING one.
-/// Substrate refuses it in any other state.
+/// A start ends with the actor RUNNING and its agents on the launch of the
+/// start. The agents take a launch at a wakeup, and ResumeActor does nothing
+/// on a RUNNING actor, so that one is suspended first. ResumeActor starts a
+/// SUSPENDED actor and goes on with a RESUMING one. Substrate refuses it in
+/// any other state.
 pub(crate) fn start(state: ActorState) -> &'static [Call] {
     match state {
-        ActorState::Suspending => &[Call::Suspend, Call::Resume],
+        ActorState::Running | ActorState::Suspending => &[Call::Suspend, Call::Resume],
         ActorState::Reverting => &[Call::Revert, Call::Resume],
         _ => &[Call::Resume],
     }
@@ -66,6 +68,7 @@ mod tests {
             let held = hold(state, true) == [Call::Suspend];
             assert_eq!(held, state == ActorState::Running, "{state:?}");
         }
+        assert_eq!(start(ActorState::Running), [Call::Suspend, Call::Resume]);
         assert_eq!(start(ActorState::Suspending), [Call::Suspend, Call::Resume]);
         assert_eq!(start(ActorState::Reverting), [Call::Revert, Call::Resume]);
         assert_eq!(stop(ActorState::Crashed), [Call::Revert]);

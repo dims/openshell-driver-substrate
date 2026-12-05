@@ -296,6 +296,8 @@ async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_acto
             "CreateActorEgressPolicy s1".to_string(),
             "GetActorEgressPolicy s1".to_string(),
             "UpdateActorEgressPolicy s1".to_string(),
+            // The actor of the first create runs.
+            "SuspendActor s1".to_string(),
             "ResumeActor s1".to_string(),
         ]
     );
@@ -538,8 +540,10 @@ async fn start_records_the_name_of_a_sandbox_that_the_registry_does_not_hold() {
 }
 
 #[tokio::test]
-async fn start_finishes_a_suspend_or_a_revert_that_an_earlier_call_left_under_way() {
-    for (state, finish) in [
+async fn start_suspends_an_actor_that_runs_and_finishes_a_suspend_or_a_revert_under_way() {
+    for (state, first) in [
+        // Substrate resumed the actor behind the gateway's stop.
+        (ActorState::Running, "SuspendActor s1"),
         (ActorState::Suspending, "SuspendActor s1"),
         (ActorState::Reverting, "RevertActor s1"),
     ] {
@@ -552,7 +556,7 @@ async fn start_finishes_a_suspend_or_a_revert_that_an_earlier_call_left_under_wa
         f.start("s1", "generation-2").await.unwrap();
         assert_eq!(
             f.fake.take_calls(),
-            ["GetActor s1", finish, "ResumeActor s1"]
+            ["GetActor s1", first, "ResumeActor s1"]
         );
         assert_eq!(f.state("s1"), Some(ActorState::Running));
         assert!(!f.stopped("s1"));

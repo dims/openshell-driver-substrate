@@ -537,7 +537,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             .await
         {
             Ok(()) => {}
-            // A retried create finds its actor already there, and resuming it
+            // A retried create finds its actor already there, and starting it
             // is still the right next step.
             Err(status) if status.code() == tonic::Code::AlreadyExists => {}
             Err(status) => return Err(status),
