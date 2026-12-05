@@ -4,7 +4,7 @@
 //! The table from an actor's state to the conditions the gateway derives a
 //! sandbox's phase from.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use openshell_core::proto::compute::v1::{DriverCondition, DriverSandbox, DriverSandboxStatus};
 
@@ -27,7 +27,6 @@ const REASON_STARTING: &str = "ContainerStarting";
 pub(crate) fn actor_to_driver_sandbox(
     actor: &ateapi::Actor,
     names: &HashMap<String, String>,
-    stopped: &HashSet<String>,
     tickets: &Tickets,
 ) -> DriverSandbox {
     let meta = actor.metadata.clone().unwrap_or_default();
@@ -42,18 +41,13 @@ pub(crate) fn actor_to_driver_sandbox(
         spec: None,
         status: Some(actor_to_driver_status(
             actor,
-            stopped.contains(&meta.name),
             failed.as_deref().unwrap_or_default(),
         )),
         workspace: meta.atespace,
     }
 }
 
-fn actor_to_driver_status(
-    actor: &ateapi::Actor,
-    gateway_stopped: bool,
-    failed: &str,
-) -> DriverSandboxStatus {
+fn actor_to_driver_status(actor: &ateapi::Actor, failed: &str) -> DriverSandboxStatus {
     let name = actor
         .metadata
         .as_ref()
@@ -73,7 +67,7 @@ fn actor_to_driver_status(
         sandbox_fd: String::new(),
         conditions: actor_state_conditions(
             state,
-            gateway_stopped,
+            !status.snapshots.is_empty(),
             status.crash.as_ref().map_or("", |c| c.message.as_str()),
             failed,
         ),
@@ -105,19 +99,14 @@ fn condition(r#type: &str, status: &str, reason: &str, message: &str) -> DriverC
 /// child. The actor still runs, so Substrate's state does not show it. It
 /// is an Error too, and the next start runs a new child.
 ///
-/// A stop retires the sandbox's credentials on the gateway. While
-/// `gateway_stopped` holds, from the stop to the next start, a running,
-/// resuming, reverting or suspended actor is therefore Stopped whatever
-/// Substrate did with it, and a suspending one shows the `PodTerminating`
-/// row the gateway's recovery reads as a stop in flight. A suspension the
-/// gateway did not ask for (`gateway_stopped` false: an operator or a policy
-/// on the Substrate side) is reported as Provisioning instead: the
-/// supervisor inside the snapshot still holds valid credentials, and the
-/// gateway is Ready again when Substrate resumes the actor and the
-/// supervisor reconnects.
+/// A suspended actor that has a snapshot is Stopped, whoever suspended it:
+/// its next resume is a boot, and the agents get a launch from a start of
+/// the gateway only. `snapshot` is false for an actor that never ran to a
+/// suspend: after its create, and after the revert of a crash before its
+/// first stop. That one waits for a start.
 fn actor_state_conditions(
     state: ateapi::ActorState,
-    gateway_stopped: bool,
+    snapshot: bool,
     crash: &str,
     failed: &str,
 ) -> Vec<DriverCondition> {
@@ -126,21 +115,6 @@ fn actor_state_conditions(
     };
     use openshell_core::driver_utils::{CONDITION_EXITED, CONDITION_STOPPED};
     match state {
-        // A gateway stop holds whatever Substrate does with the actor.
-        Running | Resuming | Reverting | Suspended if gateway_stopped => vec![
-            condition(
-                "Suspended",
-                "True",
-                "Suspended",
-                "actor is stopped by the gateway; start it to resume",
-            ),
-            condition(
-                "Ready",
-                "False",
-                CONDITION_STOPPED,
-                "actor is stopped by the gateway",
-            ),
-        ],
         Running if !failed.is_empty() => vec![condition(
             "Ready",
             "False",
@@ -154,17 +128,26 @@ fn actor_state_conditions(
             "actor is running",
         )],
         // The reason the gateway's lifecycle recovery reads as a stop in flight.
-        Suspending if gateway_stopped => vec![condition(
+        Suspending => vec![condition(
             "Suspended",
             "False",
             "PodTerminating",
             "actor is being checkpointed",
         )],
-        Suspending | Suspended => vec![condition(
+        Suspended if snapshot => vec![
+            condition(
+                "Suspended",
+                "True",
+                "Suspended",
+                "actor is stopped; start it to boot it from its snapshot",
+            ),
+            condition("Ready", "False", CONDITION_STOPPED, "actor is stopped"),
+        ],
+        Suspended => vec![condition(
             "Ready",
             "False",
             "DependenciesNotReady",
-            "actor is checkpointed by Substrate; it is back when Substrate resumes it",
+            "actor has no snapshot; it boots at its start",
         )],
         Resuming => vec![condition(
             "Ready",
@@ -240,7 +223,7 @@ mod tests {
             "a new ActorState needs a row in the match below"
         );
 
-        for (state, gateway_stopped, failed) in states.iter().flat_map(|s| {
+        for (state, snapshot, failed) in states.iter().flat_map(|s| {
             [
                 (*s, true, ""),
                 (*s, false, ""),
@@ -248,7 +231,7 @@ mod tests {
                 (*s, false, "no child"),
             ]
         }) {
-            let conds = actor_state_conditions(state, gateway_stopped, "", failed);
+            let conds = actor_state_conditions(state, snapshot, "", failed);
             let has = |t: &str, s: &str| conds.iter().any(|c| c.r#type == t && c.status == s);
             let reason = |r: &str| conds.iter().any(|c| c.r#type == "Ready" && c.reason == r);
             for c in conds
@@ -264,33 +247,33 @@ mod tests {
                 );
             }
             match state {
-                // A gateway stop holds whatever Substrate does with the actor.
-                Running | Resuming | Reverting | Suspended if gateway_stopped => {
-                    assert!(
-                        has("Suspended", "True") && !has("Ready", "True"),
-                        "{state:?}"
-                    );
-                }
-                // The stop in flight the gateway's recovery looks for.
-                Suspending if gateway_stopped => {
-                    assert!(
-                        conds.iter().any(|c| c.r#type == "Suspended"
-                            && c.status == "False"
-                            && c.reason == "PodTerminating"),
-                        "{state:?}"
-                    );
-                }
                 // The actor runs and a container of it does not.
                 Running if !failed.is_empty() => {
                     assert!(reason(CONDITION_EXITED) && conds.len() == 1);
                     assert!(conds[0].message.ends_with(": no child"), "{conds:?}");
                 }
                 Running => assert!(has("Ready", "True")),
-                // Substrate's own suspension keeps the gateway waiting, with
-                // the credentials valid; the gateway's is a stop.
-                Suspending | Suspended => {
+                // The stop in flight the gateway's recovery looks for.
+                Suspending => {
                     assert!(
-                        reason("DependenciesNotReady") && !has("Suspended", "True"),
+                        conds.iter().any(|c| c.r#type == "Suspended"
+                            && c.status == "False"
+                            && c.reason == "PodTerminating"),
+                        "{state:?}"
+                    );
+                    assert_eq!(conds.len(), 1, "{state:?}");
+                }
+                // Stopped: the gateway ends the sessions of the sandbox.
+                Suspended if snapshot => {
+                    assert!(
+                        has("Suspended", "True") && reason(CONDITION_STOPPED),
+                        "{state:?}"
+                    );
+                }
+                // The gateway waits for the first boot.
+                Suspended => {
+                    assert!(
+                        reason("DependenciesNotReady") && conds.len() == 1,
                         "{state:?}"
                     );
                 }

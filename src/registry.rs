@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! What the driver keeps about each sandbox: the gateway's name for it,
-//! whether the gateway stopped it, and the generation that its agents said
-//! they run.
+//! What the driver keeps about each sandbox: the gateway's name for it, and
+//! the generation that its agents said they run.
 //! One file for each actor, written through to the disk before a call
 //! returns, so a driver restart and a host crash keep them. No file holds a
 //! secret.
@@ -18,12 +17,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Entry {
-    /// Empty for an actor the driver only saw a stop of.
     name: String,
-    /// The gateway stopped the sandbox and did not start it since. Any other
-    /// suspension is Substrate's own and is reported as a wait, so the
-    /// gateway keeps the sandbox's credentials for the supervisor's return.
-    stopped: bool,
     /// The launch of the last start that both agents said they run. Empty
     /// before the first one.
     generation: String,
@@ -64,10 +58,6 @@ impl Registry {
     /// The gateway's name for the sandbox that `actor` runs.
     pub fn put(&self, actor: &str, name: &str) -> std::io::Result<()> {
         self.update(actor, |entry| entry.name = name.to_string())
-    }
-
-    pub fn set_stopped(&self, actor: &str, stopped: bool) -> std::io::Result<()> {
-        self.update(actor, |entry| entry.stopped = stopped)
     }
 
     pub fn set_generation(&self, actor: &str, generation: &str) -> std::io::Result<()> {
@@ -112,16 +102,6 @@ impl Registry {
             .iter()
             .filter(|(_, entry)| !entry.name.is_empty())
             .map(|(actor, entry)| (actor.clone(), entry.name.clone()))
-            .collect()
-    }
-
-    /// The actors the gateway stopped.
-    #[must_use]
-    pub fn stopped(&self) -> HashSet<String> {
-        self.lock()
-            .iter()
-            .filter(|(_, entry)| entry.stopped)
-            .map(|(actor, _)| actor.clone())
             .collect()
     }
 
@@ -184,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn names_and_stop_marks_stay_across_reopen() {
+    fn names_and_generations_stay_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let open = || Registry::open(dir.path().to_path_buf()).unwrap();
 
@@ -192,26 +172,23 @@ mod tests {
         registry.put("a1", "alice").unwrap();
         assert_eq!(registry.generation("a1").unwrap(), "");
         registry.set_generation("a1", "g7").unwrap();
-        registry.set_stopped("a1", true).unwrap();
-        // A stop of an actor that the registry does not know.
-        registry.set_stopped("a2", true).unwrap();
-        // No mark to clear: no entry and no file.
-        registry.set_stopped("a3", false).unwrap();
+        // The generation of an actor that the registry does not know.
+        registry.set_generation("a2", "g1").unwrap();
+        // No change: no entry and no file.
+        registry.set_generation("a3", "").unwrap();
         assert!(!dir.path().join("a3.json").exists());
 
         let registry = open();
         assert_eq!(registry.names(), names(&[("a1", "alice")]));
-        assert_eq!(registry.stopped(), set(&["a1", "a2"]));
         assert_eq!(registry.generation("a1").unwrap(), "g7");
+        assert_eq!(registry.generation("a2").unwrap(), "g1");
         assert_eq!(registry.generation("a3"), None);
-        registry.set_stopped("a1", false).unwrap();
-        registry.set_stopped("a1", false).unwrap();
         registry.remove("a2").unwrap();
         registry.remove("a2").unwrap();
 
         let registry = open();
         assert_eq!(registry.names(), names(&[("a1", "alice")]));
-        assert!(registry.stopped().is_empty());
+        assert_eq!(registry.generation("a2"), None);
     }
 
     #[test]
@@ -220,13 +197,11 @@ mod tests {
         let registry = Registry::open(dir.path().to_path_buf()).unwrap();
         for actor in ["kept", "gone"] {
             registry.put(actor, actor).unwrap();
-            registry.set_stopped(actor, true).unwrap();
         }
         assert_eq!(registry.sweep(&set(&["kept"])).unwrap(), ["gone"]);
 
         let registry = Registry::open(dir.path().to_path_buf()).unwrap();
         assert_eq!(registry.names(), names(&[("kept", "kept")]));
-        assert_eq!(registry.stopped(), set(&["kept"]));
     }
 
     #[test]
@@ -236,7 +211,7 @@ mod tests {
         for actor in ["../outside", "a/b", "..", ""] {
             for result in [
                 registry.put(actor, "name"),
-                registry.set_stopped(actor, true),
+                registry.set_generation(actor, "g1"),
             ] {
                 assert_eq!(
                     result.unwrap_err().kind(),
@@ -246,7 +221,7 @@ mod tests {
             }
         }
         assert!(!dir.path().join("outside.json").exists());
-        assert!(registry.names().is_empty() && registry.stopped().is_empty());
+        assert!(registry.names().is_empty());
     }
 
     #[test]

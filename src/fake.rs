@@ -390,6 +390,12 @@ impl ActorWriter for FakeControl {
             ActorState::Suspended => Ok(()),
             ActorState::Running | ActorState::Suspending => {
                 set_state(actor, ActorState::Suspended);
+                // workflow_suspend.go:193-206: a suspend makes a snapshot.
+                let snapshots = &mut actor.status.get_or_insert_default().snapshots;
+                snapshots.push(ateapi::Snapshot {
+                    generation: 1 + snapshots.last().map_or(0, |s| s.generation),
+                    ..Default::default()
+                });
                 Ok(())
             }
             // workflow_suspend.go:172-175

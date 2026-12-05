@@ -23,7 +23,7 @@ use crate::conditions::actor_to_driver_sandbox;
 use crate::registry::Registry;
 use crate::substrate::{self, ActorReader};
 use crate::tickets::Tickets;
-use crate::{ateapi, lifecycle, shape};
+use crate::{ateapi, shape};
 
 /// The time between two polls.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -50,9 +50,7 @@ pub(crate) async fn driver_actors(
 
 /// A stream of the changes to the driver's sandboxes, from a loop that ends
 /// when the stream is dropped or `closing` turns true. `deleting` names the
-/// sandboxes `delete_sandbox` was asked to delete. `runs_behind_a_stop` gets
-/// the name of each actor that runs although the gateway stopped it, at each
-/// poll.
+/// sandboxes `delete_sandbox` was asked to delete.
 pub(crate) fn stream(
     reader: Arc<dyn ActorReader>,
     atespace: String,
@@ -60,7 +58,6 @@ pub(crate) fn stream(
     tickets: Arc<Tickets>,
     mut deleting: broadcast::Receiver<String>,
     mut closing: watch::Receiver<bool>,
-    runs_behind_a_stop: impl Fn(String) + Send + 'static,
 ) -> WatchStream {
     let (tx, rx) = mpsc::channel(CHANNEL_BUFFER);
     let poll = async move {
@@ -80,22 +77,10 @@ pub(crate) fn stream(
                 }
             };
             let names = registry.names();
-            let stopped = registry.stopped();
-            for a in &actors {
-                let name = a
-                    .metadata
-                    .as_ref()
-                    .map(|m| m.name.clone())
-                    .unwrap_or_default();
-                let state = a.status.as_ref().map(|s| s.state()).unwrap_or_default();
-                if !lifecycle::hold(state, stopped.contains(&name)).is_empty() {
-                    runs_behind_a_stop(name);
-                }
-            }
             let current: HashMap<String, DriverSandbox> = actors
                 .iter()
                 .map(|a| {
-                    let sandbox = actor_to_driver_sandbox(a, &names, &stopped, &tickets);
+                    let sandbox = actor_to_driver_sandbox(a, &names, &tickets);
                     (sandbox.id.clone(), sandbox)
                 })
                 .collect();
@@ -176,8 +161,6 @@ async fn sleep_or_closed<T>(tx: &mpsc::Sender<T>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
 
     fn actor(name: &str) -> ateapi::Actor {
@@ -192,12 +175,8 @@ mod tests {
 
     #[test]
     fn events_report_a_deleted_sandbox_no_poll_saw() {
-        let listed = actor_to_driver_sandbox(
-            &actor("listed"),
-            &HashMap::new(),
-            &HashSet::new(),
-            &Tickets::default(),
-        );
+        let listed =
+            actor_to_driver_sandbox(&actor("listed"), &HashMap::new(), &Tickets::default());
         // What the watch loop holds once delete_sandbox named both.
         let named = |id: &str| DriverSandbox {
             id: id.to_string(),

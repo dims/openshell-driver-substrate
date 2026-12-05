@@ -22,7 +22,7 @@ use crate::fake::{CRASH_MESSAGE, FakeControl};
 use crate::plan::tests::launch_authentication;
 use crate::registry::Registry;
 use crate::tickets::{Answer, Tickets};
-use crate::watch::{POLL_INTERVAL, WatchStream};
+use crate::watch::WatchStream;
 use crate::{SubstrateComputeDriver, endpoint, plan, shape, substrate};
 
 struct Fixture {
@@ -173,8 +173,13 @@ impl Fixture {
             .into_inner()
     }
 
-    fn stopped(&self, id: &str) -> bool {
-        self.driver.registry.stopped().contains(id)
+    async fn get(&self, id: &str) -> DriverSandbox {
+        let request = GetSandboxRequest {
+            sandbox_id: id.to_string(),
+            ..Default::default()
+        };
+        let got = self.driver.get_sandbox(Request::new(request)).await;
+        got.unwrap().into_inner().sandbox.unwrap()
     }
 
     /// What the agents took since the last call.
@@ -232,7 +237,6 @@ async fn create_makes_the_template_the_actor_and_the_policy_and_resumes_with_a_t
         ]
     );
     assert_eq!(f.state("s1"), Some(ActorState::Running));
-    assert!(!f.stopped("s1"));
     // The agents get the launch during the resume only, and the registry
     // keeps its generation.
     let generation = f.driver.registry.generation("s1").unwrap();
@@ -354,14 +358,13 @@ async fn create_stops_at_a_template_that_substrate_refuses() {
 }
 
 #[tokio::test]
-async fn stop_sets_the_mark_then_suspends_and_reverts_a_crashed_actor() {
+async fn stop_suspends_and_reverts_a_crashed_actor() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.fake.take_calls();
     f.stop("s1").await.unwrap();
     assert_eq!(f.fake.take_calls(), ["GetActor s1", "SuspendActor s1"]);
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
-    assert!(f.stopped("s1"));
 
     f.start("s1", "generation-2").await.unwrap();
     f.fake.set_actor_state("s1", ActorState::Crashed);
@@ -369,7 +372,25 @@ async fn stop_sets_the_mark_then_suspends_and_reverts_a_crashed_actor() {
     f.stop("s1").await.unwrap();
     assert_eq!(f.fake.take_calls(), ["GetActor s1", "RevertActor s1"]);
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
-    assert!(f.stopped("s1"));
+}
+
+#[tokio::test]
+async fn a_stop_before_the_first_snapshot_leaves_a_sandbox_that_waits_for_its_start() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    // The worker of the actor died.
+    f.fake.set_actor_state("s1", ActorState::Crashed);
+    f.stop("s1").await.unwrap();
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+    let waits = f.get("s1").await;
+    assert!(!has(&waits, "Suspended", "True"), "{waits:?}");
+    let reason = &waits.status.as_ref().unwrap().conditions[0].reason;
+    assert_eq!(reason, "DependenciesNotReady");
+
+    f.fake.take_calls();
+    f.start("s1", "generation-2").await.unwrap();
+    assert_eq!(f.fake.take_calls(), ["GetActor s1", "ResumeActor s1"]);
+    assert!(has(&f.get("s1").await, "Ready", "True"));
 }
 
 #[tokio::test]
@@ -408,11 +429,10 @@ async fn suspend_is_refused_and_touches_no_actor() {
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unimplemented);
     assert!(f.fake.take_calls().is_empty());
-    assert!(!f.stopped("s1"));
 }
 
 #[tokio::test]
-async fn stop_tries_once_more_after_aborted_and_a_failed_stop_leaves_the_mark() {
+async fn stop_tries_once_more_after_aborted() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.fake.take_calls();
@@ -434,7 +454,6 @@ async fn stop_tries_once_more_after_aborted_and_a_failed_stop_leaves_the_mark() 
         ]
     );
     assert_eq!(f.state("s1"), Some(ActorState::Running));
-    assert!(f.stopped("s1"));
 }
 
 #[tokio::test]
@@ -532,11 +551,10 @@ async fn stop_decides_again_and_start_fails_when_a_later_actor_has_the_name() {
     assert_eq!(err.code(), Code::Aborted);
     assert_eq!(f.fake.take_calls(), ["GetActor s1", "ResumeActor s1"]);
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
-    assert!(f.stopped("s1"));
 }
 
 #[tokio::test]
-async fn start_plans_a_new_launch_clears_the_mark_and_resumes() {
+async fn start_plans_a_new_launch_and_resumes() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
@@ -545,7 +563,6 @@ async fn start_plans_a_new_launch_clears_the_mark_and_resumes() {
     f.start("s1", "generation-2").await.unwrap();
     assert_eq!(f.fake.take_calls(), ["GetActor s1", "ResumeActor s1"]);
     assert_eq!(f.state("s1"), Some(ActorState::Running));
-    assert!(!f.stopped("s1"));
     let generation = f.driver.registry.generation("s1").unwrap();
     assert!(generation.starts_with("generation-2-"), "{generation}");
     assert_eq!(f.take_took(), [format!("s1 {generation}")]);
@@ -566,11 +583,13 @@ async fn start_records_the_name_of_a_sandbox_that_the_registry_does_not_hold() {
 }
 
 #[tokio::test]
-async fn start_suspends_an_actor_that_runs_and_finishes_a_suspend_or_a_revert_under_way() {
+async fn start_suspends_an_actor_that_runs_and_reverts_a_crashed_one_before_the_resume() {
     for (state, first) in [
-        // Substrate resumed the actor behind the gateway's stop.
+        // The agents take a launch at a wakeup only.
         (ActorState::Running, "SuspendActor s1"),
         (ActorState::Suspending, "SuspendActor s1"),
+        // A resume that the driver did not start: no agent got a launch.
+        (ActorState::Crashed, "RevertActor s1"),
         (ActorState::Reverting, "RevertActor s1"),
     ] {
         let f = fixture();
@@ -586,14 +605,13 @@ async fn start_suspends_an_actor_that_runs_and_finishes_a_suspend_or_a_revert_un
             ["GetActor s1", first, "ResumeActor s1"]
         );
         assert_eq!(f.state("s1"), Some(ActorState::Running));
-        assert!(!f.stopped("s1"));
         let generation = f.driver.registry.generation("s1").unwrap();
         assert_eq!(f.take_took(), [format!("s1 {generation}")], "{state:?}");
     }
 }
 
 #[tokio::test]
-async fn a_start_whose_launch_the_agents_did_not_take_fails_and_puts_the_mark_back() {
+async fn a_start_whose_launch_the_agents_did_not_take_fails() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
@@ -608,16 +626,14 @@ async fn a_start_whose_launch_the_agents_did_not_take_fails_and_puts_the_mark_ba
         err.message(),
         "actor s1 runs, and its agents did not take the launch of this start"
     );
-    assert!(f.stopped("s1"));
     // The agents keep the launch that they run at a later wakeup.
     assert_eq!(f.driver.registry.generation("s1"), before);
 
     f.start("s1", "generation-3").await.unwrap();
-    assert!(!f.stopped("s1"));
 }
 
 #[tokio::test]
-async fn a_failed_start_puts_the_mark_back_and_says_what_an_agent_reported() {
+async fn a_failed_start_says_what_an_agent_reported() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
@@ -630,7 +646,6 @@ async fn a_failed_start_puts_the_mark_back_and_says_what_an_agent_reported() {
     assert_eq!(err.code(), Code::ResourceExhausted);
     assert_eq!(err.message(), "no worker has room");
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
-    assert!(f.stopped("s1"));
     assert_eq!(generation_of(&f.tickets, "s1"), None);
     assert_eq!(f.driver.registry.generation("s1"), before);
 
@@ -651,7 +666,6 @@ async fn a_failed_start_puts_the_mark_back_and_says_what_an_agent_reported() {
         err.message(),
         "the wakeup probe got no 200; an agent reported: the sandbox container: no child"
     );
-    assert!(f.stopped("s1"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -753,11 +767,10 @@ async fn start_without_the_sandbox_or_its_launch_authentication_calls_nothing() 
         assert_eq!(err.code(), Code::FailedPrecondition);
     }
     assert!(f.fake.take_calls().is_empty());
-    assert!(f.stopped("s1"));
 }
 
 #[tokio::test]
-async fn delete_removes_the_actor_the_report_and_the_mark() {
+async fn delete_removes_the_actor_and_the_report() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
@@ -774,7 +787,6 @@ async fn delete_removes_the_actor_the_report_and_the_mark() {
     assert_eq!(f.state("s1"), None);
     assert_eq!(f.tickets.failed("s1", "uid-1"), None);
     assert_eq!(f.driver.registry.generation("s1"), None);
-    assert!(!f.stopped("s1"));
 
     assert!(!f.delete("s1").await.unwrap(), "the actor is gone");
 }
@@ -987,44 +999,40 @@ async fn close_watches_ends_the_open_watch_and_a_later_one() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn watch_suspends_again_an_actor_resumed_behind_the_gateways_stop() {
+async fn watch_reports_what_substrate_does_with_an_actor_and_sends_no_call() {
     let f = fixture();
     f.create("s1").await.unwrap();
-    f.stop("s1").await.unwrap();
     let mut events = f.watch().await;
-    assert!(has(&next_sandbox(&mut events).await, "Suspended", "True"));
+    assert!(has(&next_sandbox(&mut events).await, "Ready", "True"));
 
-    // An operator's resume.
-    f.fake.set_actor_state("s1", ActorState::Running);
+    // An operator's suspend is a stop.
+    let request = ateapi::SuspendActorRequest {
+        actor: Some(ateapi::ObjectRef {
+            atespace: config().substrate.atespace,
+            name: "s1".to_string(),
+        }),
+        options: None,
+    };
+    substrate::ActorWriter::suspend_actor(&*f.fake, request)
+        .await
+        .unwrap();
     f.fake.take_calls();
-    tokio::time::sleep(POLL_INTERVAL * 2).await;
+    let stopped = next_sandbox(&mut events).await;
+    assert!(has(&stopped, "Suspended", "True") && !has(&stopped, "Ready", "True"));
 
-    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
-    assert!(f.stopped("s1"));
-    let suspends = f
-        .fake
-        .take_calls()
-        .iter()
-        .filter(|call| *call == "SuspendActor s1")
-        .count();
-    assert_eq!(suspends, 1);
-}
+    // An operator's resume: no agent gets a launch, and Substrate's probe
+    // ends the resume.
+    f.fake.set_actor_state("s1", ActorState::Resuming);
+    let resuming = next_sandbox(&mut events).await;
+    assert!(!has(&resuming, "Suspended", "True") && !has(&resuming, "Ready", "True"));
+    f.fake.set_actor_state("s1", ActorState::Crashed);
+    let crashed = next_sandbox(&mut events).await;
+    let message = &crashed.status.as_ref().unwrap().conditions[0].message;
+    assert!(message.contains(CRASH_MESSAGE), "{message}");
 
-#[tokio::test(start_paused = true)]
-async fn watch_does_not_suspend_a_later_actor_of_the_name_on_the_read_of_the_earlier_one() {
-    let f = fixture();
-    f.create("s1").await.unwrap();
-    f.stop("s1").await.unwrap();
-    let mut events = f.watch().await;
-    next_sandbox(&mut events).await;
-
-    f.fake.set_actor_state("s1", ActorState::Running);
-    let t = template_name();
-    f.fake.before("SuspendActor", move |fake| {
-        fake.add_actor("s1", &t, ActorState::Running);
-    });
-    // One poll: the next one reads the later actor and suspends it.
-    tokio::time::sleep(POLL_INTERVAL * 3 / 2).await;
-
-    assert_eq!(f.state("s1"), Some(ActorState::Running));
+    let calls = f.fake.take_calls();
+    assert!(
+        calls.iter().all(|call| call.starts_with("ListActors ")),
+        "{calls:?}"
+    );
 }
