@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The endpoint of the agents. An agent POSTs a `wire::Request`, and
-//! Substrate's egress puts the actor's token on it, so the token alone says
-//! which actor sends it. The answer to a question is in a box that only the
-//! key of the agent's container opens, around a box to the key of the
-//! question.
+//! The endpoint of the agents. An agent POSTs a `wire::Request` in a box
+//! from the key of its container, and Substrate's egress puts the actor's
+//! token on it. The token says which actor sends the request, and the key
+//! says which container of it. The answer to a question is in a box to the
+//! key of the question.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,8 +33,9 @@ pub struct Endpoint {
     pub verifier: ActorJwtVerifier,
     pub registry: Arc<Registry>,
     pub tickets: Arc<Tickets>,
-    /// Each agent has the public half and takes a reply from it only. The
-    /// key of each container's agent is made from it.
+    /// Each agent has the public half: it seals each request to it and
+    /// takes a reply from it only. The key of each container's agent is
+    /// made from it.
     pub key: SecretKey,
 }
 
@@ -90,8 +91,23 @@ impl Endpoint {
             .await
             .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "the request did not come"))?
             .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "the request is too long"))?;
-        match Request::from_json(&body) {
-            Ok(Request::Ask { role, have, key }) => {
+        // The token says which actor asks, not which process of it. Only
+        // an agent has the key of its container.
+        let opened = [Role::Supervisor, Role::Sandbox]
+            .into_iter()
+            .find_map(|role| {
+                let container = keys::agent(&self.key, role).public();
+                Request::open(&body, &container, &self.key).map(|request| (role, request))
+            });
+        let Some((role, request)) = opened else {
+            tracing::warn!(actor = name, "request in no box of an agent");
+            return Err((
+                StatusCode::FORBIDDEN,
+                "the request is in no box of an agent of this driver",
+            ));
+        };
+        match request {
+            Ok(Request::Ask { have, key }) => {
                 let (actor, have) = ((name, uid.as_str()), have.as_deref());
                 let reply = reply(&self.registry, &self.tickets, actor, role, have)?;
                 if let Reply::Run(manifest) = &reply {
@@ -102,16 +118,9 @@ impl Endpoint {
                         "part of a launch handed out"
                     );
                 }
-                // The token says which actor asks, not which process of
-                // it. Only the agent of the container opens this.
-                let container = keys::agent(&self.key, role).public();
-                Ok(wire::seal(&reply, &key, &container, &self.key))
+                Ok(reply.seal(&key, &self.key))
             }
-            Ok(Request::Failed {
-                role,
-                generation,
-                text,
-            }) => {
+            Ok(Request::Failed { generation, text }) => {
                 let text = format!("the {} container: {text}", role.name());
                 self.report(name, &uid, generation.as_deref(), &text)
                     .then(Vec::new)
@@ -267,20 +276,23 @@ mod tests {
             (status, body.to_vec())
         }
 
+        /// `request` in the box of the agent of `role`.
+        fn sealed(&self, role: Role, request: &Request) -> Vec<u8> {
+            request.seal(&self.key.public(), &container_key(&self.key, role))
+        }
+
         /// The question of the agent of `role`, as actor `ws/alice`, and the
-        /// reply that the agent opens with the key of its container.
+        /// reply that the agent opens with the key of the question.
         async fn ask(&self, role: Role, have: Option<&str>) -> Result<Reply, (StatusCode, String)> {
             let question = SecretKey::generate();
             let request = Request::Ask {
-                role,
                 have: have.map(str::to_string),
                 key: question.public(),
             };
             let token = self.idp.token(&claims());
-            let (driver, agent) = (self.key.public(), container_key(&self.key, role));
-            match self.post(Some(&token), request.to_json()).await {
+            match self.post(Some(&token), self.sealed(role, &request)).await {
                 (StatusCode::OK, body) => {
-                    Ok(wire::open(&body, &driver, &agent, &question).unwrap())
+                    Ok(Reply::open(&body, &self.key.public(), &question).unwrap())
                 }
                 (status, body) => Err((status, String::from_utf8(body).unwrap())),
             }
@@ -288,12 +300,12 @@ mod tests {
 
         async fn report(&self, text: &str) -> StatusCode {
             let request = Request::Failed {
-                role: Role::Sandbox,
                 generation: None,
                 text: text.to_string(),
             };
             let token = self.idp.token(&claims());
-            self.post(Some(&token), request.to_json()).await.0
+            let sealed = self.sealed(Role::Sandbox, &request);
+            self.post(Some(&token), sealed).await.0
         }
     }
 
@@ -302,12 +314,10 @@ mod tests {
         let fixture = fixture().await;
         let _start = fixture.tickets.put("alice", "u1", launch("g1"));
         let question = Request::Ask {
-            role: Role::Supervisor,
             have: None,
             key: SecretKey::generate().public(),
         };
         let report = Request::Failed {
-            role: Role::Supervisor,
             generation: None,
             text: "no child".to_string(),
         };
@@ -334,7 +344,8 @@ mod tests {
             ),
         ] {
             for request in [&question, &report] {
-                let (answer, _) = fixture.post(token.as_deref(), request.to_json()).await;
+                let sealed = fixture.sealed(Role::Supervisor, request);
+                let (answer, _) = fixture.post(token.as_deref(), sealed).await;
                 assert_eq!(answer, status, "{token:?} {request:?}");
             }
         }
@@ -347,38 +358,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_question_gets_its_answer_in_a_box_for_its_key_and_the_key_of_its_container() {
+    async fn a_request_in_no_box_of_an_agent_gets_nothing_and_changes_nothing() {
+        let fixture = fixture().await;
+        let _start = fixture.tickets.put("alice", "u1", launch("g2"));
+        let token = fixture.idp.token(&claims());
+        let question = Request::Ask {
+            have: Some("g2".to_string()),
+            key: SecretKey::generate().public(),
+        };
+        let report = Request::Failed {
+            generation: Some("g2".to_string()),
+            text: "no child".to_string(),
+        };
+
+        // Another process of the actor: the egress puts the token of the
+        // actor on its request too, and it has no key of a container.
+        let (driver, other) = (fixture.key.public(), SecretKey::generate());
+        let supervisor = container_key(&fixture.key, Role::Supervisor);
+        for request in [&question, &report] {
+            for body in [
+                br#"{"version":3,"body":{"failed":{"generation":"g2","text":"no child"}}}"#
+                    .to_vec(),
+                request.seal(&driver, &other),
+                // The box of an agent of another driver.
+                request.seal(&other.public(), &supervisor),
+                Vec::new(),
+            ] {
+                let (status, said) = fixture.post(Some(&token), body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                assert_eq!(
+                    String::from_utf8(said).unwrap(),
+                    "the request is in no box of an agent of this driver"
+                );
+            }
+        }
+        // None of them is a report, and none said that the supervisor
+        // container runs the launch.
+        assert_eq!(fixture.tickets.failed("alice", "u1"), None);
+        assert_eq!(fixture.ask(Role::Sandbox, None).await, Ok(Reply::Wait));
+    }
+
+    #[tokio::test]
+    async fn a_question_gets_the_part_of_its_container_in_a_box_for_its_key() {
         let fixture = fixture().await;
         let _start = fixture.tickets.put("alice", "u1", launch("g2"));
 
-        // Another process of the actor asks first. The egress puts the
-        // token of the actor on its request too.
         let question = SecretKey::generate();
         let request = Request::Ask {
-            role: Role::Supervisor,
             have: None,
             key: question.public(),
         };
         let token = fixture.idp.token(&claims());
-        let (status, sealed) = fixture.post(Some(&token), request.to_json()).await;
+        let sealed = fixture.sealed(Role::Supervisor, &request);
+        let (status, sealed) = fixture.post(Some(&token), sealed).await;
         assert_eq!(status, StatusCode::OK);
+        // A reader of the template and of the hop has the keys of the
+        // containers and not the key of the question.
         let driver = fixture.key.public();
         for other in [
             SecretKey::generate(),
+            container_key(&fixture.key, Role::Supervisor),
             container_key(&fixture.key, Role::Sandbox),
         ] {
-            assert!(wire::open(&sealed, &driver, &other, &question).is_err());
+            assert!(Reply::open(&sealed, &driver, &other).is_err());
         }
-        // A reader of the template and of the hop has the key of the
-        // container and not the key of the question.
-        let supervisor = container_key(&fixture.key, Role::Supervisor);
-        assert!(wire::open(&sealed, &driver, &supervisor, &SecretKey::generate()).is_err());
         assert_eq!(
-            wire::open(&sealed, &driver, &supervisor, &question),
+            Reply::open(&sealed, &driver, &question),
             Ok(Reply::Run(manifest("g2", "supervisor")))
         );
 
-        // The start goes on.
+        // The key of the box says which container asks. The start goes on.
         assert_eq!(
             fixture.ask(Role::Sandbox, Some("g1")).await,
             Ok(Reply::Wait)
@@ -468,16 +517,20 @@ mod tests {
         assert_eq!(fixture.report(&"x".repeat(2000)).await, StatusCode::OK);
         assert_eq!(failed().unwrap().chars().count(), TEXT_LIMIT);
 
+        // A box of an agent that holds no request of this version: here
+        // a reply.
         fixture.tickets.forget("alice");
         let token = fixture.idp.token(&claims());
-        let other_version = br#"{"version":1,"body":[]}"#.to_vec();
+        let sandbox = container_key(&fixture.key, Role::Sandbox);
+        let no_request = Reply::Wait.seal(&fixture.key.public(), &sandbox);
         assert_eq!(
-            fixture.post(Some(&token), other_version).await.0,
+            fixture.post(Some(&token), no_request).await.0,
             StatusCode::BAD_REQUEST
         );
-        assert_eq!(
-            failed().unwrap(),
-            "the agent's request: the message has version 1 and this side has version 2"
+        assert!(
+            failed().unwrap().starts_with("the agent's request: "),
+            "{:?}",
+            failed()
         );
     }
 
