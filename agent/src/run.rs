@@ -73,6 +73,10 @@ struct Agent {
 pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
     let actor = actor_uid(&args.actor_uid_file)?;
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, args.probe_port))?;
+    // The kernel collects the children of a process that ignores this
+    // signal, and gives no status. The setting comes with the exec.
+    // SAFETY: the default action, and no handler.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     // Before the first thread: the phase changes the identity of one thread.
     let not_root = match args.root.take().map(|phase| phase.run()) {
         None | Some(Ok(())) => None,
@@ -123,7 +127,7 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
         };
         std::thread::sleep(pause);
         // Process 1 collects what ended in the meantime.
-        child::collect(None);
+        child::collect();
     }
 }
 
@@ -158,11 +162,14 @@ impl Agent {
         let text = match self.start(&manifest) {
             Ok(child) => {
                 self.runs.set(true);
-                let status = child::wait(child);
+                let end = child::wait(child);
                 self.runs.set(false);
                 // The processes that the child left go too.
                 child::sweep();
-                format!("the child ended ({status})")
+                match end {
+                    Ok(status) => format!("the child ended ({status})"),
+                    Err(e) => format!("the wait for the child: {e}"),
+                }
             }
             Err(e) => e,
         };
