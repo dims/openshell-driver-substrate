@@ -440,7 +440,7 @@ question that failed
 (`the lookup of <host>`, `the request to <host>`, `<host> answered 401`,
 `403`, `404` or `409` with the driver's reason, or a reply that is for
 another container), `the child ended (<status>)`, and `the report: <why>`
-when a report did not come to the driver. A text that repeats is one line.
+when a report got no 200. A text that repeats is one line.
 An agent asks again one second after a question that failed. The driver logs `part
 of a launch handed out` for each part, and `part of a launch handed out
 again` when a part goes out a second time in one start: the first reply did
