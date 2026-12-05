@@ -267,8 +267,8 @@ makes the gateway's TLS pair and Ed25519 JWT keys, renders
 gives the driver's ServiceAccount the `editor` role on the atespace, and
 installs the `openshell` CLI under `$WORK/bin`. It fails when the CLI on `PATH` is not
 `OPENSHELL_VERSION`. Rerun it after `build.sh` or a driver change:
-the pod restarts, its database, its credential key and the driver's bundles
-are on volumes, and the supervisors reconnect. Knobs: `WORK`, `REGISTRY`,
+the pod restarts, its database, its credential key and the driver's state
+directory are on volumes, and the supervisors reconnect. Knobs: `WORK`, `REGISTRY`,
 `ATESPACE`, `OPENSHELL_VERSION`, `OPENSHELL_REGISTRY`, `OPENSHELL_CLI_DIR`,
 `MODEL_HOST`, `MODEL_PORT`.
 

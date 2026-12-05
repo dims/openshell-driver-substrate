@@ -139,7 +139,7 @@ effects:
 | `shape` | The `ActorTemplate`, its hash name, the egress rules, and what a spec may ask | Rules |
 | `conditions` | Actor state to gateway conditions | Rules |
 | `lifecycle` | Which calls a start, a stop and a hold send, by actor state | Rules |
-| `jwt` | A token against a key set | Rules |
+| `jwt` | A token against a key | Rules |
 | `bundle` | A launch bundle from the gateway's launch authentication | Rules |
 | `substrate` | The `Control` client: `ActorReader` and `ActorWriter` | Effects |
 | `registry` | The name and the stop mark of each sandbox, on disk | Effects |
@@ -212,7 +212,8 @@ change to what the template contains gets a new one.
 Nothing per sandbox may be in a template. A snapshot freezes process memory,
 so a per-sandbox value baked into it would come back identical in every actor
 restored from it. The sandbox id and the gateway-minted token are left out for
-that reason, and a test asserts it. The per-sandbox part arrives after the
+that reason, and the golden file of the template shows what is in it
+(`src/golden/template.txt`). The per-sandbox part arrives after the
 restore; see [Credentials](#credentials).
 
 The shape is code: two containers (`sandbox` with the request's image,

@@ -17,9 +17,9 @@ pub(crate) enum Call {
     Revert,
 }
 
-/// A start ends with the actor RUNNING. ResumeActor does nothing on a
-/// RUNNING actor and goes on with a RESUMING one. Substrate refuses it in
-/// any other state.
+/// A start ends with the actor RUNNING. ResumeActor starts a SUSPENDED
+/// actor, does nothing on a RUNNING one and goes on with a RESUMING one.
+/// Substrate refuses it in any other state.
 pub(crate) fn start(state: ActorState) -> &'static [Call] {
     match state {
         ActorState::Suspending => &[Call::Suspend, Call::Resume],
