@@ -26,7 +26,7 @@ members = ["wire"]
 # HTTP client nothing here uses. The driver registers out of process
 # (ComputeDriverServer over a socket), so no gateway code or fork is needed.
 openshell-core = { git = "https://github.com/ai-openshell/openshell", rev = "a043bc5bbc873bdb503d7481e38aedf5239546a7", default-features = false, features = ["jwt"] }
-# The boundary and descriptor types the bundles are built from.
+# The boundary and descriptor types that a launch is made of.
 openshell-sandbox-backend = { git = "https://github.com/ai-openshell/openshell", rev = "a043bc5bbc873bdb503d7481e38aedf5239546a7" }
 openshell-isolation-interface = { git = "https://github.com/ai-openshell/openshell", rev = "a043bc5bbc873bdb503d7481e38aedf5239546a7" }
 
@@ -44,8 +44,8 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 # Server reflection on the socket, so grpcurl needs no proto files.
 tonic-reflection = "=0.14.6"
-# The launch endpoint: HTTP on the tonic stack's hyper, actor JWTs verified
-# against the IdP's keys, fetched over TLS with the CA the file names.
+# The endpoint of the agents: HTTP on the tonic stack's hyper, actor JWTs
+# verified against the IdP's keys, fetched over TLS with the CA the file names.
 axum = "0.8"
 jsonwebtoken = "10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "json"] }
@@ -68,7 +68,9 @@ protoc-bin-vendored = "3"
 tempfile = "3"
 # The paused clock, for the tests that wait on a poll or a deadline.
 tokio = { version = "1.53", features = ["test-util"] }
-# A signing key and a CA certificate for the launch endpoint's tests.
+# A signing key and a CA certificate for the tests of the token verifier.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-# `oneshot` on the launch router.
+# `oneshot` on the router of the endpoint, and the layer that plays the egress.
 tower = { version = "0.5", features = ["util"] }
+# Signals to the agent binary and its child, in the test that runs it.
+libc = "0.2"

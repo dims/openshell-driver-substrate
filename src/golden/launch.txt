@@ -36,7 +36,7 @@ file: /tmp/openshell-supervisor/runtime-descriptor.json 600
     "listen_address": "169.254.17.2:17777"
   },
   "workload_identity": {
-    "gid": 1001,
+    "gid": 1000,
     "resource_digest": "img@sha256:abc",
     "source": "image",
     "supplementary_gids": [],
@@ -101,7 +101,7 @@ file: /.openshell/channel/sandbox/bootstrap.json 600
     }
   ],
   "workload_identity": {
-    "gid": 1001,
+    "gid": 1000,
     "resource_digest": "img@sha256:abc",
     "source": "image",
     "supplementary_gids": [],

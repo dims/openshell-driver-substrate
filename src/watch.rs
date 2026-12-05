@@ -22,6 +22,7 @@ use tonic::Status;
 use crate::conditions::actor_to_driver_sandbox;
 use crate::registry::Registry;
 use crate::substrate::{self, ActorReader};
+use crate::tickets::Tickets;
 use crate::{ateapi, lifecycle, shape};
 
 /// The time between two polls.
@@ -33,9 +34,7 @@ const CHANNEL_BUFFER: usize = 64;
 pub(crate) type WatchStream =
     Pin<Box<dyn Stream<Item = Result<WatchSandboxesEvent, Status>> + Send>>;
 
-/// The actors of `oshl-` templates: this driver's, and for the half minute
-/// a golden snapshot takes, the reconciler's golden actor too. The gateway
-/// drops an id it does not know.
+/// The actors of `oshl-` templates: this driver's.
 pub(crate) async fn driver_actors(
     reader: &dyn ActorReader,
     atespace: &str,
@@ -58,6 +57,7 @@ pub(crate) fn stream(
     reader: Arc<dyn ActorReader>,
     atespace: String,
     registry: Arc<Registry>,
+    tickets: Arc<Tickets>,
     mut deleting: broadcast::Receiver<String>,
     mut closing: watch::Receiver<bool>,
     runs_behind_a_stop: impl Fn(String) + Send + 'static,
@@ -95,7 +95,7 @@ pub(crate) fn stream(
             let current: HashMap<String, DriverSandbox> = actors
                 .iter()
                 .map(|a| {
-                    let sandbox = actor_to_driver_sandbox(a, &names, &stopped);
+                    let sandbox = actor_to_driver_sandbox(a, &names, &stopped, &tickets);
                     (sandbox.id.clone(), sandbox)
                 })
                 .collect();
@@ -192,7 +192,12 @@ mod tests {
 
     #[test]
     fn events_report_a_deleted_sandbox_no_poll_saw() {
-        let listed = actor_to_driver_sandbox(&actor("listed"), &HashMap::new(), &HashSet::new());
+        let listed = actor_to_driver_sandbox(
+            &actor("listed"),
+            &HashMap::new(),
+            &HashSet::new(),
+            &Tickets::default(),
+        );
         // What the watch loop holds once delete_sandbox named both.
         let named = |id: &str| DriverSandbox {
             id: id.to_string(),

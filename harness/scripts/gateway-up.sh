@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # A stock OpenShell gateway and this driver as one pod in the harness cluster,
-# the Services the actors dial, the access policy the driver needs, and the
-# openshell CLI on this host. Needs a cluster from kind-up.sh and the runtime
-# image from runtime/build.sh. Rerun after either changes.
+# the Services the actors dial, the access policy the driver needs, the images
+# the driver puts into each actor, and the openshell CLI on this host. Needs a
+# cluster from kind-up.sh and an image for the sandboxes that name none, from
+# harness/conformance/build.sh or examples/helpdesk/build.sh. Rerun after any
+# of them changes.
 #
 #   harness/scripts/gateway-up.sh
 #
@@ -11,14 +13,16 @@
 # $WORK/substrate), REGISTRY (default localhost:5001), ATESPACE (default
 # ate-openshell-microvm), OPENSHELL_VERSION
 # (an image tag: a release version, or the commit of a main build; default the
-# commit Cargo.toml pins), OPENSHELL_REGISTRY (default quay.io/ai-openshell),
+# commit Cargo.toml pins), OPENSHELL_REGISTRY (default quay.io/ai-openshell;
+# its supervisor and sandbox images are mirrored into REGISTRY for this
+# platform only, so run this on the architecture the cluster runs),
 # OPENSHELL_CLI_DIR (a directory with the CLI tarball and
 # openshell-checksums-sha256.txt, in place of the download), MODEL_HOST and
 # MODEL_PORT (default the Ollama Service examples/helpdesk/model-up.sh deploys
 # in the atespace, 11434): the one host the egress rules let a workload reach
 # besides the gateway and the driver, DEFAULT_IMAGE (the image of a sandbox
 # that names none, by digest; default the image of harness/conformance/build.sh
-# when out/conformance.env exists, otherwise the runtime image).
+# when out/conformance.env exists, otherwise the one of out/helpdesk.env).
 set -o errexit -o nounset -o pipefail
 shopt -s inherit_errexit
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
@@ -43,16 +47,15 @@ fail() { echo "FAILED: $*" >&2; exit 1; }
 
 step "tools"
 for t in docker kubectl kubectl-ate cargo go openssl curl python3; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
-[ -f "$REPO/out/runtime.env" ] || fail "no out/runtime.env: run runtime/build.sh"
-set -o allexport
-# shellcheck source=/dev/null
-. "$REPO/out/runtime.env"
 # shellcheck source=/dev/null  # CONFORMANCE_IMAGE
 [ ! -f "$REPO/out/conformance.env" ] || . "$REPO/out/conformance.env"
-set +o allexport
-export DEFAULT_IMAGE=${DEFAULT_IMAGE:-${CONFORMANCE_IMAGE:-$RUNTIME_IMAGE}}
-CRANE=$REPO/out/bin/crane
-[ -x "$CRANE" ] || GOBIN=$REPO/out/bin go install github.com/google/go-containerregistry/cmd/crane@v0.22.1
+# shellcheck source=/dev/null  # SANDBOX_IMAGE
+[ ! -f "$REPO/out/helpdesk.env" ] || . "$REPO/out/helpdesk.env"
+DEFAULT_IMAGE=${DEFAULT_IMAGE:-${CONFORMANCE_IMAGE:-${SANDBOX_IMAGE:-}}}
+[ -n "$DEFAULT_IMAGE" ] || fail "no image for a sandbox that names none: run harness/conformance/build.sh or examples/helpdesk/build.sh"
+export DEFAULT_IMAGE
+# shellcheck source=harness/scripts/crane.sh
+. "$REPO/harness/scripts/crane.sh"
 
 step "openshell CLI"
 # The CLI of a main build is in the rolling dev release, and only until the
@@ -94,7 +97,26 @@ export DRIVER_IMAGE GATEWAY_IMAGE
 echo "$DRIVER_IMAGE"
 echo "$GATEWAY_IMAGE"
 
-step "gateway TLS and JWT keys"
+step "agent and OpenShell images"
+# Same inputs, same digest: a new digest means a new template.
+SOURCE_DATE_EPOCH=0 docker build -q --provenance=false --sbom=false -f "$REPO/agent/Dockerfile" \
+  -t "$REGISTRY/openshell-substrate-agent:dev" "$REPO" >/dev/null
+docker push -q "$REGISTRY/openshell-substrate-agent:dev" >/dev/null
+platform=linux/$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
+mirror() {  # name: OpenShell's image of the name, in REGISTRY, by digest
+  local to=$REGISTRY/openshell-$1:$OPENSHELL_VERSION
+  "$CRANE" copy --platform "$platform" "$OPENSHELL_REGISTRY/$1:$OPENSHELL_VERSION" "$to" >/dev/null
+  echo "$to@$("$CRANE" digest "$to")"
+}
+AGENT_IMAGE=$REGISTRY/openshell-substrate-agent:dev@$("$CRANE" digest "$REGISTRY/openshell-substrate-agent:dev")
+OPENSHELL_SUPERVISOR_IMAGE=$(mirror supervisor)
+OPENSHELL_SANDBOX_IMAGE=$(mirror sandbox)
+export AGENT_IMAGE OPENSHELL_SUPERVISOR_IMAGE OPENSHELL_SANDBOX_IMAGE
+echo "$AGENT_IMAGE"
+echo "$OPENSHELL_SUPERVISOR_IMAGE"
+echo "$OPENSHELL_SANDBOX_IMAGE"
+
+step "gateway TLS and JWT keys, the driver's key"
 if [ ! -f "$DIR/pki/tls.key" ]; then
   (
     cd "$DIR/pki"
@@ -109,9 +131,12 @@ if [ ! -f "$DIR/pki/tls.key" ]; then
     printf 'kind-1' > kid
   )
 fi
+# The agents of each actor take a reply from this key only.
+[ -f "$DIR/pki/launch.key" ] || (umask 077; openssl rand -hex 32 > "$DIR/pki/launch.key")
 kubectl label namespace "$ATESPACE" ate.dev/api-access=true --overwrite >/dev/null
 kubectl -n "$ATESPACE" create secret tls openshell-gateway-tls --cert="$DIR/pki/tls.crt" --key="$DIR/pki/tls.key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n "$ATESPACE" create secret generic openshell-gateway-jwt --from-file=signing.pem="$DIR/pki/signing.pem" --from-file=public.pem="$DIR/pki/public.pem" --from-file=kid="$DIR/pki/kid" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl -n "$ATESPACE" create secret generic openshell-driver-key --from-file=launch.key="$DIR/pki/launch.key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n "$ATESPACE" create configmap openshell-gateway-ca --from-file=ca.crt="$DIR/pki/ca.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl get clustertrustbundle servicedns.podcert.ate.dev:identity:primary-bundle -o jsonpath='{.spec.trustBundle}' > "$DIR/ctb.crt"
 kubectl -n "$ATESPACE" create configmap ate-ca --from-file=ctb.crt="$DIR/ctb.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
@@ -140,6 +165,6 @@ render "$REPO/harness/gateway/deployment.yaml.tmpl" | kubectl apply -f - >/dev/n
 kubectl -n "$ATESPACE" rollout restart deploy/openshell-gateway >/dev/null
 kubectl -n "$ATESPACE" rollout status deploy/openshell-gateway --timeout=300s >/dev/null ||
   { kubectl -n "$ATESPACE" logs deploy/openshell-gateway --all-containers --tail=40; fail "the gateway pod did not come up"; }
-echo "gateway https://$GATEWAY_HOST:$GATEWAY_PORT, launch endpoint http://$LAUNCH_HOST:$LAUNCH_PORT"
+echo "gateway https://$GATEWAY_HOST:$GATEWAY_PORT, endpoint of the agents http://$LAUNCH_HOST:$LAUNCH_PORT"
 echo "CLI: kubectl -n $ATESPACE port-forward svc/openshell-gateway $GATEWAY_PORT:$GATEWAY_PORT, then"
 echo "     openshell --gateway-endpoint https://127.0.0.1:$GATEWAY_PORT --gateway-insecure sandbox list"

@@ -14,35 +14,20 @@ use tonic::Status;
 use crate::ateapi::{self, ActorState};
 use crate::substrate::{ActorReader, ActorWriter};
 
-/// What the golden snapshot of every template does.
-#[derive(Default)]
-pub enum Golden {
-    /// The tag is there at the first `GetActorTemplate`.
-    #[default]
-    Ready,
-    /// This many `GetActorTemplate` calls see no tag, the next one does.
-    ReadyAfter(usize),
-    /// The build failed with this message.
-    Failed(String),
-    /// The build does not end.
-    Never,
-}
-
 #[derive(Default)]
 struct State {
     atespaces: BTreeSet<String>,
-    /// Template name to the `GetActorTemplate` calls it has answered.
-    templates: BTreeMap<String, usize>,
+    templates: BTreeSet<String>,
     actors: BTreeMap<String, ateapi::Actor>,
     /// Actor name to its egress policy.
     policies: BTreeMap<String, ateapi::EgressPolicy>,
     uids: u64,
-    golden: Golden,
     /// RPC to the answers a test set for its next calls, oldest first.
     failures: HashMap<&'static str, VecDeque<Status>>,
     /// RPC to what a test does right before its next call.
     hooks: HashMap<&'static str, Hook>,
     pages: VecDeque<ateapi::ListActorsResponse>,
+    resume_hangs: bool,
     calls: Vec<String>,
 }
 
@@ -141,14 +126,6 @@ impl FakeControl {
         self.state().hooks.insert(rpc, Box::new(change));
     }
 
-    pub fn set_golden(&self, golden: Golden) {
-        self.state().golden = golden;
-    }
-
-    pub fn has_template(&self, name: &str) -> bool {
-        self.state().templates.contains_key(name)
-    }
-
     /// An actor that something other than the driver made. It replaces an
     /// actor of the same name, as a delete and a create do.
     pub fn add_actor(&self, name: &str, template: &str, state: ActorState) {
@@ -168,6 +145,11 @@ impl FakeControl {
         };
         set_state(&mut actor, state);
         fake.actors.insert(name.to_string(), actor);
+    }
+
+    /// The next `ResumeActor` does not return: no wakeup probe gets its 200.
+    pub fn hang_next_resume(&self) {
+        self.state().resume_hangs = true;
     }
 
     /// The rules of the actor's egress policy.
@@ -202,47 +184,6 @@ impl ActorReader for FakeControl {
             return Err(Status::not_found(format!("Atespace {name} not found")));
         }
         Ok(())
-    }
-
-    async fn get_actor_template(
-        &self,
-        req: ateapi::GetActorTemplateRequest,
-    ) -> Result<ateapi::ActorTemplate, Status> {
-        let name = name_of(req.actor_template.as_ref());
-        let mut state = self.call("GetActorTemplate", &name)?;
-        let state = &mut *state;
-        // actor_template.go:91
-        let answered = state
-            .templates
-            .get_mut(&name)
-            .ok_or_else(|| Status::not_found(format!("ActorTemplate {name} not found")))?;
-        let tagged = ateapi::GoldenSnapshotStatus {
-            golden_tag: Some(ateapi::ObjectRef {
-                name: format!("{name}-golden"),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let golden = match &state.golden {
-            Golden::Ready => Some(tagged),
-            Golden::ReadyAfter(polls) if *answered >= *polls => Some(tagged),
-            Golden::ReadyAfter(_) | Golden::Never => None,
-            Golden::Failed(message) => Some(ateapi::GoldenSnapshotStatus {
-                error_message: message.clone(),
-                ..Default::default()
-            }),
-        };
-        *answered += 1;
-        Ok(ateapi::ActorTemplate {
-            metadata: Some(ateapi::ResourceMetadata {
-                name,
-                ..Default::default()
-            }),
-            status: Some(ateapi::ActorTemplateStatus {
-                golden_snapshot_status: golden,
-            }),
-            ..Default::default()
-        })
     }
 
     async fn get_actor_egress_policy(
@@ -319,23 +260,11 @@ impl ActorWriter for FakeControl {
             .unwrap_or_default();
         let mut state = self.call("CreateActorTemplate", &name)?;
         // actor_template.go:53
-        if state.templates.contains_key(&name) {
+        if !state.templates.insert(name.clone()) {
             return Err(Status::already_exists(format!(
                 "ActorTemplate {name} already exists"
             )));
         }
-        state.templates.insert(name, 0);
-        Ok(())
-    }
-
-    async fn delete_actor_template(
-        &self,
-        req: ateapi::DeleteActorTemplateRequest,
-    ) -> Result<(), Status> {
-        let name = name_of(req.actor_template.as_ref());
-        self.call("DeleteActorTemplate", &name)?
-            .templates
-            .remove(&name);
         Ok(())
     }
 
@@ -413,7 +342,11 @@ impl ActorWriter for FakeControl {
     async fn resume_actor(&self, req: ateapi::ResumeActorRequest) -> Result<(), Status> {
         let name = name_of(req.actor.as_ref());
         let options = req.options.unwrap_or_default();
-        let mut state = self.call("ResumeActor", &name)?;
+        let hangs = std::mem::take(&mut self.call("ResumeActor", &name)?.resume_hangs);
+        if hangs {
+            std::future::pending::<()>().await;
+        }
+        let mut state = self.state();
         let actor = state.actors.get_mut(&name).ok_or_else(|| no_actor(&name))?;
         // workflow_resume.go:87
         check_guards(actor, &options.uid, options.version)?;

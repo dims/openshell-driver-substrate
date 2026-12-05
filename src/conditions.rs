@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use openshell_core::proto::compute::v1::{DriverCondition, DriverSandbox, DriverSandboxStatus};
 
 use crate::ateapi;
+use crate::tickets::Tickets;
 
 /// `Ready` reasons the gateway treats as transient. Any reason not on its
 /// allowlist (`is_terminal_failure_reason` in openshell-server) turns a
@@ -21,13 +22,16 @@ const REASON_STARTING: &str = "ContainerStarting";
 /// it is in `names` when the driver recorded one, and the gateway takes the
 /// name from every snapshot, so an actor with no recorded name shows under
 /// its id. `spec` is `None`: the gateway already has the spec it gave us at
-/// create time.
+/// create time. `tickets` has what an agent of the actor reported since
+/// the last start.
 pub(crate) fn actor_to_driver_sandbox(
     actor: &ateapi::Actor,
     names: &HashMap<String, String>,
     stopped: &HashSet<String>,
+    tickets: &Tickets,
 ) -> DriverSandbox {
     let meta = actor.metadata.clone().unwrap_or_default();
+    let failed = tickets.failed(&meta.name, &meta.uid);
     DriverSandbox {
         id: meta.name.clone(),
         name: names
@@ -36,12 +40,20 @@ pub(crate) fn actor_to_driver_sandbox(
             .unwrap_or_else(|| meta.name.clone()),
         namespace: meta.atespace.clone(),
         spec: None,
-        status: Some(actor_to_driver_status(actor, stopped.contains(&meta.name))),
+        status: Some(actor_to_driver_status(
+            actor,
+            stopped.contains(&meta.name),
+            failed.as_deref().unwrap_or_default(),
+        )),
         workspace: meta.atespace,
     }
 }
 
-fn actor_to_driver_status(actor: &ateapi::Actor, gateway_stopped: bool) -> DriverSandboxStatus {
+fn actor_to_driver_status(
+    actor: &ateapi::Actor,
+    gateway_stopped: bool,
+    failed: &str,
+) -> DriverSandboxStatus {
     let name = actor
         .metadata
         .as_ref()
@@ -63,6 +75,7 @@ fn actor_to_driver_status(actor: &ateapi::Actor, gateway_stopped: bool) -> Drive
             state,
             gateway_stopped,
             status.crash.as_ref().map_or("", |c| c.message.as_str()),
+            failed,
         ),
         deleting: state == ateapi::ActorState::Deleting,
         resolved_identity: None,
@@ -88,6 +101,10 @@ fn condition(r#type: &str, status: &str, reason: &str, message: &str) -> DriverC
 /// `RevertActor`.
 /// Its message carries `crash`, Substrate's reason, when there is one.
 ///
+/// `failed` is the report of an agent: a container of the actor has no
+/// child. The actor still runs, so Substrate's state does not show it. It
+/// is an Error too, and the next start runs a new child.
+///
 /// A stop retires the sandbox's credentials on the gateway. While
 /// `gateway_stopped` holds, from the stop to the next start, a running,
 /// resuming, reverting or suspended actor is therefore Stopped whatever
@@ -102,6 +119,7 @@ fn actor_state_conditions(
     state: ateapi::ActorState,
     gateway_stopped: bool,
     crash: &str,
+    failed: &str,
 ) -> Vec<DriverCondition> {
     use ateapi::ActorState::{
         Crashed, Deleting, Resuming, Reverting, Running, Suspended, Suspending, Unspecified,
@@ -123,6 +141,12 @@ fn actor_state_conditions(
                 "actor is stopped by the gateway",
             ),
         ],
+        Running if !failed.is_empty() => vec![condition(
+            "Ready",
+            "False",
+            CONDITION_EXITED,
+            &format!("a container of the actor has no child: {failed}"),
+        )],
         Running => vec![condition(
             "Ready",
             "True",
@@ -159,8 +183,13 @@ fn actor_state_conditions(
             "False",
             CONDITION_EXITED,
             &format!(
-                "actor crashed{}{crash}; it needs RevertActor before it can start",
-                if crash.is_empty() { "" } else { ": " }
+                "actor crashed{}{crash}{}{failed}; it needs RevertActor before it can start",
+                if crash.is_empty() { "" } else { ": " },
+                if failed.is_empty() {
+                    ""
+                } else {
+                    "; an agent reported: "
+                }
             ),
         )],
         Deleting => vec![condition(
@@ -211,8 +240,15 @@ mod tests {
             "a new ActorState needs a row in the match below"
         );
 
-        for (state, gateway_stopped) in states.iter().flat_map(|s| [(*s, true), (*s, false)]) {
-            let conds = actor_state_conditions(state, gateway_stopped, "");
+        for (state, gateway_stopped, failed) in states.iter().flat_map(|s| {
+            [
+                (*s, true, ""),
+                (*s, false, ""),
+                (*s, true, "no child"),
+                (*s, false, "no child"),
+            ]
+        }) {
+            let conds = actor_state_conditions(state, gateway_stopped, "", failed);
             let has = |t: &str, s: &str| conds.iter().any(|c| c.r#type == t && c.status == s);
             let reason = |r: &str| conds.iter().any(|c| c.r#type == "Ready" && c.reason == r);
             for c in conds
@@ -244,6 +280,11 @@ mod tests {
                         "{state:?}"
                     );
                 }
+                // The actor runs and a container of it does not.
+                Running if !failed.is_empty() => {
+                    assert!(reason(CONDITION_EXITED) && conds.len() == 1);
+                    assert!(conds[0].message.ends_with(": no child"), "{conds:?}");
+                }
                 Running => assert!(has("Ready", "True")),
                 // Substrate's own suspension keeps the gateway waiting, with
                 // the credentials valid; the gateway's is a stop.
@@ -257,7 +298,14 @@ mod tests {
                 Resuming | Reverting => {
                     assert!(reason(REASON_STARTING) && conds.len() == 1, "{state:?}");
                 }
-                Crashed => assert!(reason(CONDITION_EXITED)),
+                Crashed => {
+                    assert!(reason(CONDITION_EXITED));
+                    assert_eq!(
+                        conds[0].message.contains("an agent reported: no child"),
+                        !failed.is_empty(),
+                        "{conds:?}"
+                    );
+                }
                 Deleting | Unspecified => {
                     assert!(
                         !has("Ready", "True") && !has("Suspended", "True"),

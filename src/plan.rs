@@ -19,13 +19,14 @@ use openshell_isolation_interface::contract::{ProvisioningEvidence, ResolvedWork
 use openshell_sandbox_backend::boundary_protocol::{
     BoundaryConfig, BoundaryListener, GatewayVerificationKey, SandboxRuntimeDescriptor,
     SandboxTlsClientConfig, SandboxTlsMaterial, SandboxTlsServerConfig, SandboxTransport,
+    generate_sandbox_tls_material,
 };
 use sha2::{Digest, Sha256};
 use wire::{File, Manifest};
 
 use crate::layout::{
     ACTOR_UID_FILE, CONTROL_ADDRESS, IDENTITY_DIR, SANDBOX_BINARY, SANDBOX_DIR, STOP_GRACE_SECS,
-    SUPERVISOR_BINARY, SUPERVISOR_DIR, WORKDIR,
+    SUPERVISOR_BINARY, SUPERVISOR_DIR, WORKDIR, WORKLOAD_GID, WORKLOAD_UID,
 };
 
 /// The gateway as a supervisor reaches it.
@@ -53,14 +54,28 @@ pub struct Launch {
 /// The sandbox refuses a launch whose claim is another one.
 const ACTOR_UID_CLAIM: &str = "substrate.actor_uid";
 
-/// The launch of `sandbox` in the actor `actor_uid`, with the workload as
-/// `uid:gid`. `tls` makes the key material of the session.
+/// The launch of `sandbox` in the actor `actor_uid`, with new key material.
 pub fn launch(
     sandbox: &DriverSandbox,
     launch_authentication: &[u8],
     gateway: &Gateway,
     actor_uid: &str,
-    (uid, gid): (u32, u32),
+) -> Result<Launch, String> {
+    launch_with(
+        sandbox,
+        launch_authentication,
+        gateway,
+        actor_uid,
+        |session| generate_sandbox_tls_material(session).map_err(|e| e.to_string()),
+    )
+}
+
+/// `tls` makes the key material of the session.
+fn launch_with(
+    sandbox: &DriverSandbox,
+    launch_authentication: &[u8],
+    gateway: &Gateway,
+    actor_uid: &str,
     tls: impl FnOnce(SandboxSessionId) -> Result<SandboxTlsMaterial, String>,
 ) -> Result<Launch, String> {
     if actor_uid.is_empty() {
@@ -80,9 +95,14 @@ pub fn launch(
         .and_then(|s| s.template.as_ref())
         .map(|t| t.image.clone())
         .unwrap_or_default();
-    let workload_identity =
-        ResolvedWorkloadIdentity::new(uid, gid, Vec::new(), "image".to_string(), image)
-            .map_err(|e| e.to_string())?;
+    let workload_identity = ResolvedWorkloadIdentity::new(
+        WORKLOAD_UID,
+        WORKLOAD_GID,
+        Vec::new(),
+        "image".to_string(),
+        image,
+    )
+    .map_err(|e| e.to_string())?;
     // The sandbox and the supervisor only compare their copies of this.
     let evidence = ProvisioningEvidence::from_enforcement_evidence(
         &generation,
@@ -342,9 +362,7 @@ pub(crate) mod tests {
     }
 
     /// Key material that names its session and is no key.
-    pub(crate) fn tls(
-        mark: &str,
-    ) -> impl Fn(SandboxSessionId) -> Result<SandboxTlsMaterial, String> {
+    fn tls(mark: &str) -> impl Fn(SandboxSessionId) -> Result<SandboxTlsMaterial, String> {
         move |session| {
             Ok(SandboxTlsMaterial {
                 server_name: format!("sandbox.{session}.openshell.internal"),
@@ -385,12 +403,11 @@ pub(crate) mod tests {
     }
 
     fn planned(gateway: &Gateway, mark: &str) -> Launch {
-        launch(
+        launch_with(
             &sandbox(),
             &launch_authentication("generation-1"),
             gateway,
             "u1",
-            (1000, 1001),
             tls(mark),
         )
         .unwrap()
@@ -471,15 +488,7 @@ pub(crate) mod tests {
     #[test]
     fn a_launch_needs_the_actor_uid_and_a_valid_authentication() {
         let plan = |authentication: &[u8], actor_uid: &str| {
-            launch(
-                &sandbox(),
-                authentication,
-                &gateway(),
-                actor_uid,
-                (1000, 1000),
-                tls("a"),
-            )
-            .unwrap_err()
+            launch_with(&sandbox(), authentication, &gateway(), actor_uid, tls("a")).unwrap_err()
         };
         assert_eq!(
             plan(&launch_authentication("generation-1"), ""),

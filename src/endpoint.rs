@@ -126,14 +126,23 @@ impl Endpoint {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+
     use axum::body::Body;
-    use axum::http::Request as HttpRequest;
+    use axum::http::{HeaderValue, Request as HttpRequest};
     use serde_json::json;
     use tower::ServiceExt;
-    use wire::{PublicKey, Role};
+    use tower::util::MapRequestLayer;
+    use wire::{Manifest, PublicKey, Role};
 
     use super::*;
     use crate::jwt::tests::{Idp, claims, with};
+    use crate::layout;
+    use crate::plan::Launch;
     use crate::tickets::tests::{launch, manifest};
 
     /// The endpoint of atespace `ws` with the sandbox `alice`. The token of
@@ -222,7 +231,7 @@ mod tests {
     #[tokio::test]
     async fn only_the_token_of_a_sandbox_of_the_driver_gets_an_answer() {
         let fixture = fixture().await;
-        fixture.tickets.put("alice", "u1", launch("g1"));
+        let _start = fixture.tickets.put("alice", "u1", launch("g1"));
         let question = Request::Ask {
             role: Role::Supervisor,
             have: None,
@@ -271,7 +280,7 @@ mod tests {
     #[tokio::test]
     async fn a_question_gets_its_answer_in_a_box_for_its_key() {
         let fixture = fixture().await;
-        fixture.tickets.put("alice", "u1", launch("g2"));
+        let _start = fixture.tickets.put("alice", "u1", launch("g2"));
         let (supervisor, sandbox) = (SecretKey::generate(), SecretKey::generate());
 
         assert_eq!(
@@ -336,6 +345,170 @@ mod tests {
         assert_eq!(
             failed().unwrap(),
             "the agent's request: the message has version 2 and this side has version 1"
+        );
+    }
+
+    /// The agent binary of `agent/` in the supervisor role, in a process
+    /// group of its own with each child that it starts.
+    struct Agent {
+        process: Child,
+        probe_port: u16,
+    }
+
+    impl Agent {
+        fn start(endpoint: u16, driver: &PublicKey) -> Self {
+            let target = concat!(env!("CARGO_MANIFEST_DIR"), "/agent/target");
+            let built = Command::new(env!("CARGO"))
+                .args(["build", "--quiet", "--manifest-path"])
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/agent/Cargo.toml"))
+                .args(["--target-dir", target])
+                .status()
+                .unwrap();
+            assert!(built.success(), "the agent builds");
+            let probe_port = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let process = Command::new(format!("{target}/debug/openshell-substrate-agent"))
+                .arg(Role::Supervisor.name())
+                .args(["--endpoint", &format!("127.0.0.1:{endpoint}")])
+                .args(["--driver-key", &driver.to_string()])
+                .args(["--dns", "127.0.0.1:53"])
+                .args(["--probe-port", &probe_port.to_string()])
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            Self {
+                process,
+                probe_port,
+            }
+        }
+
+        /// One request of the wakeup probe: the status, or nothing while
+        /// the agent does not listen yet.
+        fn probe(&self) -> Option<u16> {
+            let mut stream = TcpStream::connect(("127.0.0.1", self.probe_port)).ok()?;
+            let request = format!("GET {} HTTP/1.1\r\nHost: probe\r\n\r\n", layout::PROBE_PATH);
+            stream.write_all(request.as_bytes()).ok()?;
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).ok()?;
+            answer.split(' ').nth(1)?.parse().ok()
+        }
+
+        /// Ask as Substrate does at a wakeup: until the first 200.
+        fn wake(&self) {
+            until("the probe gets 200", || self.probe() == Some(200));
+        }
+    }
+
+    impl Drop for Agent {
+        fn drop(&mut self) {
+            let group = i32::try_from(self.process.id()).unwrap();
+            // SAFETY: kill takes two integers. A negative id is a process group.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+            let _ = self.process.wait();
+            // Again, for a child that the agent started during the first call.
+            // SAFETY: as above.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+    }
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let begin = Instant::now();
+        while !done() {
+            assert!(begin.elapsed() < Duration::from_secs(30), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn runs(pid: i32) -> bool {
+        // SAFETY: kill with signal 0 only asks if the process is there.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// The two halves of a start, each of them the real one. A layer puts
+    /// the token of the actor on each request, as Substrate's egress does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_agent_binary_runs_what_the_endpoint_hands_out() {
+        let fixture = fixture().await;
+        let token = format!("Bearer {}", fixture.idp.token(&claims()));
+        let token = HeaderValue::try_from(token).unwrap();
+        let egress = MapRequestLayer::new(move |mut request: HttpRequest<Body>| {
+            request
+                .headers_mut()
+                .insert(header::AUTHORIZATION, token.clone());
+            request
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = fixture.app.clone().layer(egress);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // The supervisor of a generation writes its process id.
+        let dir = tempfile::tempdir().unwrap();
+        let file = |generation: &str| dir.path().join(generation);
+        let start = |generation: &str| {
+            let supervisor = Manifest {
+                argv: ["/bin/sh", "-c", r#"echo $$ > "$0"; exec sleep 600"#]
+                    .map(str::to_string)
+                    .into_iter()
+                    .chain([file(generation).to_str().unwrap().to_string()])
+                    .collect(),
+                ..manifest(generation, "")
+            };
+            fixture
+                .registry
+                .set_generation("alice", generation)
+                .unwrap();
+            let launch = Launch {
+                supervisor,
+                ..launch(generation)
+            };
+            fixture.tickets.put("alice", "u1", launch)
+        };
+        let child = |generation: &str| -> i32 {
+            let written = || {
+                std::fs::read_to_string(file(generation))
+                    .ok()
+                    .filter(|pid| pid.ends_with('\n'))
+            };
+            until("the child writes its process id", || written().is_some());
+            written().unwrap().trim_end().parse().unwrap()
+        };
+
+        // No start is under way: the gate stays shut.
+        let agent = Agent::start(port, &fixture.driver);
+        until("the agent listens", || agent.probe().is_some());
+        assert_eq!(agent.probe(), Some(503));
+
+        let first_start = start("g1");
+        agent.wake();
+        let first = child("g1");
+        assert!(runs(first));
+
+        // A wakeup that is no start of the driver: the child stays.
+        drop(first_start);
+        assert_eq!(agent.probe(), Some(503));
+        agent.wake();
+        assert!(runs(first));
+
+        // The next start: a new child.
+        let _second_start = start("g2");
+        assert_eq!(agent.probe(), Some(503));
+        agent.wake();
+        let second = child("g2");
+        assert!(!runs(first));
+
+        // The child ends: the driver has the report of the agent.
+        // SAFETY: kill takes two integers.
+        unsafe { libc::kill(second, libc::SIGKILL) };
+        until("the agent reports the child", || {
+            fixture.tickets.failed("alice", "u1").is_some()
+        });
+        assert_eq!(
+            fixture.tickets.failed("alice", "u1").unwrap(),
+            "the supervisor container: the child ended (signal: 9 (SIGKILL))"
         );
     }
 }

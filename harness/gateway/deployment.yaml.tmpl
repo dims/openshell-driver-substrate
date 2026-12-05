@@ -1,8 +1,8 @@
 # The stock OpenShell gateway and this driver in one pod, as OpenShell's own
 # e2e runs an external driver: the driver serves ComputeDriver on a socket in
-# a shared emptyDir, and its launch endpoint on a port. Both images run as
-# uid 1000, so the socket is writable by both. The gateway's database and
-# credential key and the driver's bundles live on volumes, so a new pod keeps
+# a shared emptyDir, and the endpoint of the agents on a port. Both images run
+# as uid 1000, so the socket is writable by both. The gateway's database and
+# credential key and the driver's registry live on volumes, so a new pod keeps
 # every sandbox.
 apiVersion: v1
 kind: ServiceAccount
@@ -146,6 +146,8 @@ spec:
               mountPath: /var/run/openshell-compute
             - name: driver-config
               mountPath: /etc/openshell-driver
+            - name: driver-key
+              mountPath: /etc/openshell-driver-key
             - name: ate-ca
               mountPath: /etc/ate
             - name: ate-token
@@ -177,6 +179,10 @@ spec:
         - name: driver-config
           configMap:
             name: openshell-driver-config
+        - name: driver-key
+          secret:
+            secretName: openshell-driver-key
+            defaultMode: 0440
         - name: ate-ca
           configMap:
             name: ate-ca

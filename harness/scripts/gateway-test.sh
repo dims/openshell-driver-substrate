@@ -4,7 +4,7 @@
 # the gateway refuses, stop and start, a Substrate-side resume behind a stop,
 # a gateway pod restart behind a stop, a Substrate-side suspend and resume with the
 # workload's memory kept, her worker's death (Error, then stop and start),
-# delete. bob: created after her from the same golden snapshot and untouched
+# delete. bob: created after her from the same template and untouched
 # until the end. The agent is reached with `openshell sandbox exec`. Needs
 # gateway-up.sh, examples/helpdesk/build.sh and two free workers. With
 # WITH_MODEL=1 the chats go to the model endpoint (examples/helpdesk/model-up.sh)
@@ -100,7 +100,7 @@ egress() {  # name url true|false: whether the agent reaches the url
 actor_messages() {
   echo "#### actor container messages"
   kubectl logs -n "$ATESPACE" -l ate.dev/worker-pool --tail=-1 2>/dev/null |
-    jq -r --arg a "${ID[alice]:-}" 'select(.labels."ate.actor.name" == $a and (.message | test("launcher|Error|error|exited|attached|accepted|agent started|PROC:|SSH"))) | "\(.time[11:19]) \(.labels."ate.actor.container.name")\t\(.message)"' 2>/dev/null |
+    jq -r --arg a "${ID[alice]:-}" 'select(.labels."ate.actor.name" == $a and (.message | test("agent|Error|error|exited|attached|accepted|PROC:|SSH"))) | "\(.time[11:19]) \(.labels."ate.actor.container.name")\t\(.message)"' 2>/dev/null |
     tail -60 | cut -c1-220
 }
 diagnose() {
@@ -121,23 +121,20 @@ trap finish EXIT
 
 for t in kubectl kubectl-ate openshell jq; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
 [ -f "$REPO/out/helpdesk.env" ] || fail "no out/helpdesk.env: run examples/helpdesk/build.sh"
-# shellcheck source=/dev/null  # SANDBOX_IMAGE, and the RUNTIME_IMAGE it is built on
+# shellcheck source=/dev/null  # SANDBOX_IMAGE
 . "$REPO/out/helpdesk.env"
-# The two launchers must be one version: the supervisor's waits for a file the sandbox's writes.
-grep -qx "RUNTIME_IMAGE=$RUNTIME_IMAGE" "$REPO/out/runtime.env" ||
-  fail "the helpdesk image is built on another runtime image than out/runtime.env names: run examples/helpdesk/build.sh"
 "$REPO/harness/scripts/render.sh" "$REPO/examples/helpdesk/data.yaml.tmpl" > "$TMP/policy.yaml"
 
 step "port-forward"; port_forward
 step "cleanup"
 for s in alice bob; do os sandbox delete "$s" >/dev/null 2>&1; done; sleep 2
 
-step "create alice, then bob from the same golden snapshot"
+step "create alice, then bob"
 create alice || fail "create alice"
 wait_phase alice Ready 180 || fail "alice did not reach Ready"
 echo "GATEWAY_SANDBOX_READY $(date -u +%H:%M:%SZ)"
 create bob || fail "create bob"
-wait_phase bob Ready 60 || fail "bob did not reach Ready"
+wait_phase bob Ready 180 || fail "bob did not reach Ready"
 [ "$(worker_pod alice)" != "$(worker_pod bob)" ] || fail "alice and bob share a worker; a sandbox should take a whole one"
 
 step "exec and logs"

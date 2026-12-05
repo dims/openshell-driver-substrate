@@ -1,25 +1,20 @@
 #!/usr/bin/env bash
-# Build the runtime image, then the image OpenShell's conformance tests run
-# their sandboxes from on top of it, and write its digest to
-# out/conformance.env.
+# Build the image OpenShell's conformance tests run their sandboxes from, and
+# write its digest to out/conformance.env.
 #
 #   REGISTRY=localhost:5001 harness/conformance/build.sh
-#
-# Knobs: REGISTRY (required), OPENSHELL_VERSION and OPENSHELL_REGISTRY (as
-# runtime/build.sh).
 set -o errexit -o nounset -o pipefail
 shopt -s inherit_errexit
 REGISTRY=${REGISTRY:?e.g. localhost:5001}
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "${HERE}/../.." && pwd)
 OUT=${REPO}/out
-REGISTRY=${REGISTRY} "${REPO}/runtime/build.sh"
-# shellcheck source=/dev/null  # RUNTIME_IMAGE
-. "${OUT}/runtime.env"
-CRANE=${OUT}/bin/crane  # installed by runtime/build.sh
+for t in docker go; do command -v "$t" >/dev/null || { echo "$t is not on PATH" >&2; exit 1; }; done
+mkdir -p "${OUT}"
+# shellcheck source=harness/scripts/crane.sh
+. "${REPO}/harness/scripts/crane.sh"
 
 docker build -q --provenance=false --sbom=false \
-  --build-arg "RUNTIME_IMAGE=${RUNTIME_IMAGE}" \
   -t "${REGISTRY}/openshell-conformance-workload:dev" "${HERE}" >/dev/null
 docker push -q "${REGISTRY}/openshell-conformance-workload:dev" >/dev/null
 

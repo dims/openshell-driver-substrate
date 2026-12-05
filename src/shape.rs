@@ -5,19 +5,18 @@
 //! and the egress rules, from the configuration, the image and the size.
 //!
 //! A template is named by a hash of its own encoding, so each create with
-//! the same inputs uses the golden snapshot again, and a change to what the
-//! template contains gets a new one.
+//! the same inputs finds the template of the first one, and a change to
+//! what the template contains gets a new one.
 //!
-//! Nothing that varies per sandbox goes into a template. A snapshot freezes
-//! process memory, so an environment variable set here comes back identical
-//! in every actor restored from it. The sandbox id, the gateway-minted
-//! sandbox token and the request's environment are per sandbox and are left
-//! out for that reason; the bundle carries the environment to the workload.
+//! Nothing of one sandbox goes into a template. The sandbox id, the
+//! gateway's tokens and the request's environment come to the agents with
+//! the launch of each start (`plan`).
 
 use openshell_core::proto::compute::v1::DriverSandbox;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use tonic::Status;
+use wire::{PublicKey, Role};
 
 use crate::config::{Config, Sizes};
 use crate::limits::{self, Size};
@@ -25,12 +24,13 @@ use crate::{ateapi, layout};
 
 const NAME_PREFIX: &str = "oshl-";
 
-const SANDBOX: &str = "sandbox";
-const SUPERVISOR: &str = "supervisor";
-
-const SOCKET_VOLUME: &str = "socket-dir";
-const SUPERVISOR_CA_VOLUME: &str = "supervisor-ca";
+const AGENT_VOLUME: &str = "agent";
+const RUNTIME_VOLUME: &str = "runtime";
 const IDENTITY_VOLUME: &str = "identity";
+
+/// Seconds that the agents of an actor have at a wakeup to run the launch
+/// of the start: the supervisor to its listener, then the sandbox.
+const PROBE_TIMEOUT_SECS: i32 = 120;
 
 /// What a sandbox asks of the shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,28 +109,30 @@ pub fn request(sandbox: &DriverSandbox, sizes: &Sizes) -> Result<Request, Refusa
             "the substrate driver does not support template.platform_config",
         ));
     }
-    // Every bundle names this uid and gid, and the sandbox runs the workload
+    // Every launch names this uid and gid, and the sandbox runs the workload
     // as them whatever the policy says. The gateway takes workload_identity
     // from the sandbox's own policy and then puts the effective policy in
     // the spec, so a global policy shows only there.
     let identity = spec.workload_identity.as_ref();
     let process = spec.policy.as_ref().and_then(|p| p.process.as_ref());
-    for (field, selector) in [
-        ("run_as_user", identity.map_or("", |i| i.user.trim())),
-        ("run_as_group", identity.map_or("", |i| i.group.trim())),
-        ("run_as_user", process.map_or("", |p| p.run_as_user.trim())),
+    let (uid, gid) = (layout::WORKLOAD_UID, layout::WORKLOAD_GID);
+    for (field, selector, id) in [
+        ("run_as_user", identity.map_or("", |i| i.user.trim()), uid),
+        ("run_as_group", identity.map_or("", |i| i.group.trim()), gid),
+        (
+            "run_as_user",
+            process.map_or("", |p| p.run_as_user.trim()),
+            uid,
+        ),
         (
             "run_as_group",
             process.map_or("", |p| p.run_as_group.trim()),
+            gid,
         ),
     ] {
-        if selector
-            .parse::<u32>()
-            .is_ok_and(|id| id != layout::SANDBOX_UID)
-        {
+        if selector.parse::<u32>().is_ok_and(|asked| asked != id) {
             return Err(Refusal::Unsupported(format!(
-                "the substrate driver runs the workload as {0}:{0}; the policy's {field} is {selector}",
-                layout::SANDBOX_UID
+                "the substrate driver runs the workload as {uid}:{gid}; the policy's {field} is {selector}"
             )));
         }
     }
@@ -166,30 +168,51 @@ pub fn is_ours(template_name: &str) -> bool {
 }
 
 /// The template of a sandbox, with no metadata. The sandbox container runs
-/// `image`. The supervisor keeps its own container: the sandbox's resolver
-/// points at the sandbox's relay, and the supervisor's policy DNS needs the
-/// actor's resolver for upstream lookups.
-pub fn template(config: &Config, image: &str, size: Size) -> ateapi::ActorTemplate {
-    let network = &config.network;
-    let container = |name: &str, image: &str, probe_port, mounts: &[(&str, &str)]| {
+/// `image` and the supervisor container runs OpenShell's supervisor image,
+/// both unchanged. The first process of each is the agent, from an image
+/// volume, and `key` is the key that the agent takes a reply from. The
+/// supervisor keeps its own container: the sandbox's resolver points at the
+/// sandbox's relay, and the supervisor's policy DNS needs the actor's
+/// resolver for upstream lookups.
+pub fn template(
+    config: &Config,
+    key: &PublicKey,
+    image: &str,
+    size: Size,
+) -> ateapi::ActorTemplate {
+    let (network, images) = (&config.network, &config.images);
+    let container = |role: Role,
+                     image: &str,
+                     probe_port: u16,
+                     arguments: &[&str],
+                     mounts: &[(&str, &str)],
+                     capabilities: &[&str]| {
+        let command = [
+            layout::AGENT,
+            role.name(),
+            "--endpoint",
+            &format!("{}:{}", network.launch_host, network.launch_port),
+            "--driver-key",
+            &key.to_string(),
+            "--dns",
+            &layout::ACTOR_DNS.to_string(),
+            "--probe-port",
+            &probe_port.to_string(),
+        ]
+        .into_iter()
+        .chain(arguments.iter().copied())
+        .map(str::to_string)
+        .collect();
         ateapi::Container {
-            name: name.to_string(),
+            name: role.name().to_string(),
             image: image.to_string(),
-            command: layout::LAUNCHER
-                .into_iter()
-                .chain([name])
-                .map(str::to_string)
-                .collect(),
-            env: vec![ateapi::EnvVar {
-                name: "LAUNCH_URL".to_string(),
-                value: format!("http://{}:{}", network.launch_host, network.launch_port),
-            }],
+            command,
             wakeup_probe: Some(ateapi::WakeupProbe {
                 http_get: Some(ateapi::HttpGetAction {
                     path: layout::PROBE_PATH.to_string(),
-                    port: probe_port,
+                    port: i32::from(probe_port),
                 }),
-                timeout_seconds: 30,
+                timeout_seconds: PROBE_TIMEOUT_SECS,
             }),
             volume_mounts: mounts
                 .iter()
@@ -198,67 +221,80 @@ pub fn template(config: &Config, image: &str, size: Size) -> ateapi::ActorTempla
                     mount_path: path.to_string(),
                 })
                 .collect(),
-            // openshell-sandbox refuses to run with a capability in its
-            // bounding set, and Substrate grants a few by default.
+            // Substrate grants a few capabilities by default, and
+            // openshell-sandbox refuses to run with one in its bounding
+            // set. A container gets the ones of `capabilities` only.
             security_context: Some(ateapi::SecurityContext {
                 capabilities: Some(ateapi::Capabilities {
+                    add: capabilities.iter().map(|c| c.to_string()).collect(),
                     drop: vec!["ALL".to_string()],
-                    ..Default::default()
                 }),
             }),
             ..Default::default()
         }
     };
-    let durable_dir = |name: &str| ateapi::Volume {
+    let image_volume = |name: &str, reference: &str| ateapi::Volume {
         name: name.to_string(),
-        durable_dir: Some(ateapi::DurableDirVolumeSource {}),
+        image: Some(ateapi::ImageVolumeSource {
+            reference: reference.to_string(),
+        }),
         ..Default::default()
     };
-    let identity = [
-        (ateapi::ActorMetadataField::Name, layout::ACTOR_NAME_FILE),
-        (ateapi::ActorMetadataField::Atespace, layout::ATESPACE_FILE),
-        (ateapi::ActorMetadataField::Uid, layout::ACTOR_UID_FILE),
-    ];
     ateapi::ActorTemplate {
         worker_selector: Some(ateapi::Selector {
             match_labels: config.substrate.worker_selector.clone(),
         }),
         containers: vec![
             container(
-                SANDBOX,
+                Role::Sandbox,
                 image,
                 layout::SANDBOX_PROBE_PORT,
+                // The agent starts as root, makes these for the workload,
+                // and drops to the workload's identity for good.
                 &[
-                    (SOCKET_VOLUME, layout::SOCKET_DIR),
-                    (SUPERVISOR_CA_VOLUME, layout::SUPERVISOR_CA_DIR),
+                    "--uid",
+                    &layout::WORKLOAD_UID.to_string(),
+                    "--gid",
+                    &layout::WORKLOAD_GID.to_string(),
+                    "--resolver-file",
+                    layout::RESOLVER_FILE,
+                    "--nameserver",
+                    layout::SANDBOX_DNS,
+                    "--private-dir",
+                    layout::SANDBOX_DIR,
+                    "--public-dir",
+                    layout::SUPERVISOR_CA_DIR,
+                    "--workdir",
+                    layout::WORKDIR,
+                ],
+                &[
+                    (AGENT_VOLUME, layout::AGENT_DIR),
+                    (RUNTIME_VOLUME, layout::RUNTIME_DIR),
                     (IDENTITY_VOLUME, layout::IDENTITY_DIR),
                 ],
+                &["CHOWN", "SETGID", "SETPCAP", "SETUID"],
             ),
             container(
-                SUPERVISOR,
-                &config.images.runtime,
+                Role::Supervisor,
+                &images.supervisor,
                 layout::SUPERVISOR_PROBE_PORT,
-                &[
-                    (SOCKET_VOLUME, layout::SOCKET_DIR),
-                    (IDENTITY_VOLUME, layout::IDENTITY_DIR),
-                ],
+                &[],
+                &[(AGENT_VOLUME, layout::AGENT_DIR)],
+                &[],
             ),
         ],
         volumes: vec![
-            durable_dir(SOCKET_VOLUME),
-            durable_dir(SUPERVISOR_CA_VOLUME),
+            image_volume(AGENT_VOLUME, &images.agent),
+            image_volume(RUNTIME_VOLUME, &images.sandbox),
             ateapi::Volume {
                 name: IDENTITY_VOLUME.to_string(),
                 system_info: Some(ateapi::SystemInfoVolumeSource {
                     data_sources: vec![ateapi::SystemInfoDataSource {
                         actor_metadata: Some(ateapi::ActorMetadataDataSource {
-                            items: identity
-                                .into_iter()
-                                .map(|(field, path)| ateapi::ActorMetadataItem {
-                                    field: field as i32,
-                                    path: path.to_string(),
-                                })
-                                .collect(),
+                            items: vec![ateapi::ActorMetadataItem {
+                                field: ateapi::ActorMetadataField::Uid as i32,
+                                path: layout::ACTOR_UID_FILE.to_string(),
+                            }],
                         }),
                         ..Default::default()
                     }],
@@ -266,10 +302,15 @@ pub fn template(config: &Config, image: &str, size: Size) -> ateapi::ActorTempla
                 ..Default::default()
             },
         ],
-        // Whole-memory snapshots, so a restored sandbox is the frozen
-        // process and not a fresh boot.
         snapshot_config: Some(ateapi::SnapshotConfig {
+            // Whole-memory snapshots, so a restored sandbox is the frozen
+            // process and not a fresh boot.
             preferred_fidelity: ateapi::SnapshotFidelity::Memory as i32,
+            // Each actor boots its own containers. A golden snapshot would
+            // give every actor the memory of one agent, and its key.
+            golden_snapshot_config: Some(ateapi::GoldenSnapshotConfig {
+                mode: ateapi::GoldenSnapshotMode::Disabled as i32,
+            }),
             ..Default::default()
         }),
         resources: Some(ateapi::ResourceRequirements {
@@ -293,9 +334,9 @@ pub fn name(template: &ateapi::ActorTemplate) -> String {
     format!("{NAME_PREFIX}{hex}")
 }
 
-/// The egress rules of every actor: the launch endpoint, with the actor's
-/// JWT put on the request; the gateway, whose TLS passes through; and the
-/// hosts the operator lets the workloads reach.
+/// The egress rules of every actor: the endpoint of the agents, with the
+/// actor's JWT put on the request; the gateway, whose TLS passes through;
+/// and the hosts the operator lets the workloads reach.
 pub fn egress_rules(config: &Config) -> Vec<ateapi::EgressRule> {
     let network = &config.network;
     let ports = |port: u16| {
@@ -358,7 +399,14 @@ pub(crate) mod tests {
     use super::*;
     use crate::config::tests::example;
 
-    const IMAGE: &str = "registry.example/sandbox@sha256:s";
+    const IMAGE: &str = "registry.example/image@sha256:i";
+
+    /// The public key of RFC 7748, section 6.1.
+    pub(crate) fn key() -> PublicKey {
+        "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+            .parse()
+            .unwrap()
+    }
 
     /// `actual` is the text of the file `name` in `src/golden`. With
     /// `UPDATE_GOLDEN=1`, the test writes the file first.
@@ -391,7 +439,7 @@ pub(crate) mod tests {
     #[test]
     fn the_template_and_the_egress_rules_are_the_golden_ones() {
         let config = example();
-        let built = template(&config, IMAGE, config.size.default);
+        let built = template(&config, &key(), IMAGE, config.size.default);
         golden("template.txt", &format!("{built:#?}\n"));
         golden(
             "egress-rules.txt",
@@ -399,13 +447,14 @@ pub(crate) mod tests {
         );
     }
 
-    // Pinned: a change to what a template contains renames every template
-    // and orphans its golden snapshot, so it must be a deliberate change.
+    // Pinned: a change to what a template contains renames every template,
+    // and a sandbox of the old one keeps the old one, so it must be a
+    // deliberate change.
     #[test]
     fn name_is_stable_and_dns_safe_and_covers_each_input() {
         let config = example();
-        let base = name(&template(&config, IMAGE, config.size.default));
-        assert_eq!(base, "oshl-7dd10dba90e4a23d");
+        let base = name(&template(&config, &key(), IMAGE, config.size.default));
+        assert_eq!(base, "oshl-f20f59b991d4bb6a");
         assert!(is_ours(&base));
         assert!(
             base.chars()
@@ -414,6 +463,7 @@ pub(crate) mod tests {
 
         let other_image = template(
             &config,
+            &key(),
             "registry.example/other@sha256:o",
             config.size.default,
         );
@@ -422,7 +472,12 @@ pub(crate) mod tests {
             cpu_millicores: 500,
             ..config.size.default
         };
-        assert_ne!(base, name(&template(&config, IMAGE, other_size)));
+        assert_ne!(base, name(&template(&config, &key(), IMAGE, other_size)));
+        let other_key = wire::SecretKey::generate().public();
+        assert_ne!(
+            base,
+            name(&template(&config, &other_key, IMAGE, config.size.default))
+        );
         let mut other_pool = config.clone();
         other_pool
             .substrate
@@ -430,7 +485,7 @@ pub(crate) mod tests {
             .insert("workload".to_string(), "other".to_string());
         assert_ne!(
             base,
-            name(&template(&other_pool, IMAGE, config.size.default))
+            name(&template(&other_pool, &key(), IMAGE, config.size.default))
         );
     }
 
@@ -500,8 +555,8 @@ pub(crate) mod tests {
     #[test]
     fn request_refuses_what_the_driver_does_not_run() {
         let sizes = example().size;
-        // The one name the gateway accepts, and the uid of every bundle.
-        for selector in ["sandbox", "65532"] {
+        // The one name the gateway accepts, and the uid of every launch.
+        for selector in ["sandbox", "1000"] {
             let mut sb = sandbox("img@sha256:abc", |_| {});
             sb.spec.as_mut().unwrap().workload_identity = Some(WorkloadIdentityRequest {
                 user: selector.to_string(),
@@ -550,32 +605,32 @@ pub(crate) mod tests {
             ),
             (
                 Code::FailedPrecondition,
-                "run_as_user is 1000",
+                "run_as_user is 65532",
                 sandbox("img@sha256:abc", |s| {
                     s.workload_identity = Some(WorkloadIdentityRequest {
-                        user: "1000".to_string(),
+                        user: "65532".to_string(),
                         group: "sandbox".to_string(),
                     })
                 }),
             ),
             (
                 Code::FailedPrecondition,
-                "run_as_group is 1000",
+                "run_as_group is 65532",
                 sandbox("img@sha256:abc", |s| {
                     s.workload_identity = Some(WorkloadIdentityRequest {
-                        user: "65532".to_string(),
-                        group: "1000".to_string(),
+                        user: "1000".to_string(),
+                        group: "65532".to_string(),
                     })
                 }),
             ),
             // A global policy is in the spec's policy only.
             (
                 Code::FailedPrecondition,
-                "run_as_user is 1000",
+                "run_as_user is 65532",
                 sandbox("img@sha256:abc", |s| {
                     s.policy = Some(SandboxPolicy {
                         process: Some(ProcessPolicy {
-                            run_as_user: "1000".to_string(),
+                            run_as_user: "65532".to_string(),
                             run_as_group: String::new(),
                         }),
                         ..Default::default()
@@ -584,12 +639,12 @@ pub(crate) mod tests {
             ),
             (
                 Code::FailedPrecondition,
-                "run_as_group is 1000",
+                "run_as_group is 65532",
                 sandbox("img@sha256:abc", |s| {
                     s.policy = Some(SandboxPolicy {
                         process: Some(ProcessPolicy {
                             run_as_user: "sandbox".to_string(),
-                            run_as_group: "1000".to_string(),
+                            run_as_group: "65532".to_string(),
                         }),
                         ..Default::default()
                     })

@@ -2,9 +2,9 @@
 # OpenShell's conformance program against the harness gateway: builds
 # openshell-conformance at the commit the gateway runs, registers the gateway
 # in a CLI config directory of its own, opens the port-forward, waits for the
-# gateway, then runs the suite. Needs gateway-up.sh. Most
-# tests need the Ubuntu image of harness/conformance/build.sh, built before
-# gateway-up.sh so that it is the gateway's default image. The last line
+# gateway, then runs the suite. Needs the Ubuntu image of
+# harness/conformance/build.sh, built before gateway-up.sh so that it is the
+# gateway's default image. The last line
 # printed is CONFORMANCE_EXIT=<rc>: 0 every test passed, 1 a test failed,
 # 2 tests could not run.
 #
@@ -19,7 +19,7 @@
 # ate-openshell-microvm), OPENSHELL_VERSION (a commit; default the one
 # Cargo.toml pins), GATEWAY_LOCAL_PORT (default 17670),
 # OPENSHELL_TEST_BASE_IMAGE and OPENSHELL_TEST_PYTHON_IMAGE (by digest;
-# default the image of out/conformance.env, otherwise the runtime image).
+# default the image of out/conformance.env).
 set -u -o pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${WORK:-$HOME/openshell-substrate}
@@ -50,12 +50,10 @@ export OPENSHELL_TEST_UNSUPPORTED
 step "tools"
 for t in cargo git kubectl openssl ssh ssh-keygen openshell; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
 [ -f "$PKI/ca.key" ] || fail "no $PKI/ca.key: run gateway-up.sh"
-[ -f "$REPO/out/runtime.env" ] || fail "no out/runtime.env: run runtime/build.sh"
-# shellcheck source=/dev/null  # RUNTIME_IMAGE
-. "$REPO/out/runtime.env"
+[ -f "$REPO/out/conformance.env" ] || fail "no out/conformance.env: run harness/conformance/build.sh, then gateway-up.sh"
 # shellcheck source=/dev/null  # CONFORMANCE_IMAGE
-[ ! -f "$REPO/out/conformance.env" ] || . "$REPO/out/conformance.env"
-TEST_IMAGE=${CONFORMANCE_IMAGE:-$RUNTIME_IMAGE}
+. "$REPO/out/conformance.env"
+TEST_IMAGE=$CONFORMANCE_IMAGE
 mkdir -p "$OUT"
 
 step "openshell-conformance at $OPENSHELL_VERSION"

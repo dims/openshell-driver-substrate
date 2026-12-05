@@ -13,7 +13,7 @@ use std::sync::Arc;
 use clap::Parser;
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
 use openshell_driver_substrate::{
-    ApiControl, SubstrateComputeDriver, bundle, config, jwt, launch, registry,
+    ApiControl, SubstrateComputeDriver, config, endpoint, jwt, plan, registry, tickets,
 };
 
 #[derive(Parser)]
@@ -49,31 +49,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = config::parse(&read(&args.config)?)
         .map_err(|e| format!("{}: {e}", args.config.display()))?;
     let network = &config.network;
-    let gateway = bundle::Gateway {
+    let gateway = plan::Gateway {
         endpoint: format!("https://{}:{}", network.gateway_host, network.gateway_port),
         tls_ca_pem: network.gateway_ca_file.as_deref().map(read).transpose()?,
         tls_server_name: Some(network.gateway_host.clone()),
     };
-    let store = Arc::new(launch::BundleStore::open(config.state_dir.join("bundles"))?);
     let registry = Arc::new(registry::Registry::open(
         config.state_dir.join("sandboxes"),
     )?);
+    let tickets = Arc::new(tickets::Tickets::default());
+    let key: wire::SecretKey = read(&network.launch_key_file)?
+        .trim()
+        .parse()
+        .map_err(|e| format!("{}: {e}", network.launch_key_file.display()))?;
+    let public_key = key.public();
     let verifier = jwt::ActorJwtVerifier::new(
         config.tokens.issuer.clone(),
         config.tokens.audience.clone(),
         config.tokens.jwks_url.clone(),
         read(&config.tokens.jwks_ca_file)?.as_bytes(),
     )?;
-    let service = Arc::new(launch::LaunchService {
+    let endpoint = Arc::new(endpoint::Endpoint {
         atespace: config.substrate.atespace.clone(),
-        store: store.clone(),
         verifier,
+        registry: registry.clone(),
+        tickets: tickets.clone(),
+        key,
     });
-    let launch_listener = tokio::net::TcpListener::bind(&network.launch_listen).await?;
-    tracing::info!(listen = %network.launch_listen, "serving the launch endpoint");
+    let endpoint_listener = tokio::net::TcpListener::bind(&network.launch_listen).await?;
+    tracing::info!(listen = %network.launch_listen, "serving the endpoint of the agents");
 
     let control = ApiControl::new(&config.control)?;
-    let driver = SubstrateComputeDriver::new(config, gateway, Arc::new(control), store, registry);
+    let driver = SubstrateComputeDriver::new(
+        config,
+        gateway,
+        public_key,
+        Arc::new(control),
+        tickets,
+        registry,
+    );
     match driver.reap_orphans().await {
         Ok(0) => {}
         Ok(n) => tracing::info!(
@@ -119,12 +133,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tokio_stream::wrappers::UnixListenerStream::new(listener),
             stopping,
         );
-    let launch_server = axum::serve(launch_listener, launch::router(service)).into_future();
+    let endpoint_server = axum::serve(endpoint_listener, endpoint::router(endpoint)).into_future();
     tokio::select! {
         result = grpc_server => result?,
-        result = launch_server => {
+        result = endpoint_server => {
             result?;
-            return Err("the launch endpoint stopped".into());
+            return Err("the endpoint of the agents stopped".into());
         }
     }
     Ok(())

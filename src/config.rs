@@ -15,8 +15,8 @@ use crate::limits::{self, Size};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Where the driver keeps the name, the stop mark and the bundle of each
-    /// sandbox. This path and each other one in the file is absolute.
+    /// Where the driver keeps the name, the stop mark and the generation of
+    /// each sandbox. This path and each other one in the file is absolute.
     pub state_dir: PathBuf,
     pub substrate: Substrate,
     pub control: Control,
@@ -36,13 +36,6 @@ pub struct Substrate {
     /// Worker labels every template selects. The pool they name decides the
     /// sandbox class.
     pub worker_selector: BTreeMap<String, String>,
-    /// Seconds to wait for the golden snapshot of a new template.
-    #[serde(default = "template_ready_timeout_secs")]
-    pub template_ready_timeout_secs: u64,
-}
-
-fn template_ready_timeout_secs() -> u64 {
-    180
 }
 
 /// How to reach ate-api-server.
@@ -69,10 +62,14 @@ pub struct Control {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Images {
-    /// The image of the supervisor container (`runtime/`).
-    pub runtime: String,
-    /// The image of a sandbox whose spec names none. It must meet
-    /// runtime/README.md like any sandbox image.
+    /// The agent (`agent/`): an image volume of both containers.
+    pub agent: String,
+    /// OpenShell's supervisor image, unchanged: the supervisor container.
+    pub supervisor: String,
+    /// OpenShell's sandbox image, unchanged: an image volume of the sandbox
+    /// container.
+    pub sandbox: String,
+    /// The image of a sandbox whose spec names none.
     pub default: Option<String>,
 }
 
@@ -91,11 +88,16 @@ pub struct Sizes {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
-    /// Where the launch endpoint listens, such as `0.0.0.0:17790`.
+    /// Where the endpoint of the agents listens, such as `0.0.0.0:17790`.
     pub launch_listen: String,
-    /// The launch endpoint as an actor reaches it.
+    /// The endpoint as an actor reaches it. An agent resolves the name as
+    /// it is written here: no search list applies.
     pub launch_host: String,
     pub launch_port: u16,
+    /// The driver's secret key for its replies to the agents: 64
+    /// hexadecimal digits, from `openssl rand -hex 32`. Each template has
+    /// the public half, so a new key gives each new sandbox a new template.
+    pub launch_key_file: PathBuf,
     /// The gateway as a supervisor reaches it: over TLS, with this name on
     /// the gateway's certificate.
     pub gateway_host: String,
@@ -118,7 +120,7 @@ pub struct EgressHost {
     pub tls: bool,
 }
 
-/// The actor JWT that Substrate's egress puts on each launch request.
+/// The actor JWT that Substrate's egress puts on each request of an agent.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tokens {
@@ -149,7 +151,11 @@ fn size<'de, D: Deserializer<'de>>(d: D) -> Result<Size, D::Error> {
 pub fn parse(text: &str) -> Result<Config, String> {
     let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
     let (control, network, tokens) = (&config.control, &config.network, &config.tokens);
-    for image in std::iter::once(&config.images.runtime).chain(&config.images.default) {
+    let images = &config.images;
+    for image in [&images.agent, &images.supervisor, &images.sandbox]
+        .into_iter()
+        .chain(&images.default)
+    {
         if !image
             .split_once("@sha256:")
             .is_some_and(|(name, digest)| !name.is_empty() && !digest.is_empty())
@@ -221,6 +227,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "control.bearer_token_file",
             control.bearer_token_file.as_ref(),
         ),
+        ("network.launch_key_file", Some(&network.launch_key_file)),
         ("network.gateway_ca_file", network.gateway_ca_file.as_ref()),
         ("tokens.jwks_ca_file", Some(&tokens.jwks_ca_file)),
     ] {
@@ -240,7 +247,15 @@ pub(crate) mod tests {
         let mut text = include_str!("../harness/gateway/driver.toml.tmpl").to_string();
         for (var, value) in [
             ("ATESPACE", "ate-openshell-microvm"),
-            ("RUNTIME_IMAGE", "registry.example/runtime@sha256:r"),
+            ("AGENT_IMAGE", "registry.example/agent@sha256:a"),
+            (
+                "OPENSHELL_SUPERVISOR_IMAGE",
+                "registry.example/supervisor@sha256:s",
+            ),
+            (
+                "OPENSHELL_SANDBOX_IMAGE",
+                "registry.example/sandbox@sha256:b",
+            ),
             ("DEFAULT_IMAGE", "registry.example/default@sha256:d"),
             (
                 "LAUNCH_HOST",
@@ -279,7 +294,6 @@ pub(crate) mod tests {
                 memory_bytes: 1 << 30,
             }
         );
-        assert_eq!(config.substrate.template_ready_timeout_secs, 180);
         assert_eq!(config.network.launch_port, 17790);
         assert!(!config.network.egress[0].tls);
         assert_eq!(config.control.client_cert_file, None);
@@ -302,9 +316,21 @@ pub(crate) mod tests {
                 "unknown field `tokenz`",
             ),
             (
-                "an image with no digest",
-                "runtime@sha256:r",
-                "runtime:latest",
+                "an agent image with no digest",
+                "agent@sha256:a",
+                "agent:latest",
+                "is not name@sha256:digest",
+            ),
+            (
+                "a supervisor image with no digest",
+                "supervisor@sha256:s",
+                "supervisor:latest",
+                "is not name@sha256:digest",
+            ),
+            (
+                "a sandbox image with no digest",
+                "sandbox@sha256:b",
+                "sandbox:latest",
                 "is not name@sha256:digest",
             ),
             (
@@ -315,8 +341,8 @@ pub(crate) mod tests {
             ),
             (
                 "an image with no name",
-                "registry.example/runtime@sha256:r",
-                "@sha256:r",
+                "registry.example/agent@sha256:a",
+                "@sha256:a",
                 "is not name@sha256:digest",
             ),
             (
@@ -391,6 +417,12 @@ pub(crate) mod tests {
                 "bearer_token_file = \"/var",
                 "bearer_token_file = \"var",
                 "control.bearer_token_file is not an absolute path",
+            ),
+            (
+                "a relative key file",
+                "launch_key_file = \"/etc",
+                "launch_key_file = \"etc",
+                "network.launch_key_file is not an absolute path",
             ),
         ] {
             assert_eq!(text.matches(from).count(), 1, "{what}");
