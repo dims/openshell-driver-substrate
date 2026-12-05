@@ -77,6 +77,7 @@ pub mod control;
 mod fake;
 pub mod fragment;
 pub mod launch;
+pub mod limits;
 #[cfg(test)]
 mod sequences;
 pub mod template;
