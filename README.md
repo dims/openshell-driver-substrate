@@ -92,8 +92,8 @@ builds the template in code (`src/shape.rs`): a `sandbox` container with the
 request's image and a `supervisor` container with OpenShell's supervisor
 image. The first process of each is the agent of this repository (`agent/`), a
 static binary from an image volume. OpenShell's sandbox image is a second
-image volume of the sandbox container, and an identity volume gives that
-container the actor's uid. The environment of each container holds the key of
+image volume of the sandbox container, and an identity volume gives both
+containers the actor's uid. The environment of each container holds the key of
 its agent. The driver makes that key from its own, and it is the same in each
 sandbox of the driver. The supervisor container drops all capabilities. The
 sandbox container starts as root with `CHOWN`, `SETGID`, `SETPCAP` and
@@ -110,7 +110,7 @@ typed values that the driver checks at start (`src/config.rs`;
 selector, the `Control` address and credentials, the images (the agent,
 OpenShell's supervisor and sandbox images, and the image of a spec that names
 none), the default and the largest size, the address of the agents' endpoint
-and the key of its replies, the gateway's address, more hosts a workload may
+and the driver's key, the gateway's address, more hosts a workload may
 reach, and the token settings. Every actor gets its egress rules from it
 before its first resume: the agents' endpoint, the gateway and those hosts.
 Each path in the file is absolute. A supervisor reaches the gateway over TLS
@@ -121,13 +121,15 @@ A sandbox gets its credentials at each start, and no image or template holds
 one. The gateway mints the launch credentials per sandbox and per start. The
 driver makes from them what each container runs (`src/plan.rs`) and holds it
 in memory for the time of the start. At each wakeup of the actor, the agent of
-each container asks the driver what to run (`POST /v1/agent`). atenet-egress
-puts a Substrate-minted actor JWT on the request, and the driver answers only
-for that actor. It seals the answer to a key that the agent made for the
-question, and then to the key of the container that the question names. In the
-actor, only the agent of that container has the second key, so another process
-of the actor gets an answer that it cannot open. Only the agent has the first
-one, so it takes an answer from the driver only. The agent writes the files
+each container asks the driver what to run (`POST /v1/agent`). The question
+is in a box from the key of its container and names the actor's uid.
+atenet-egress puts a Substrate-minted actor JWT on the request. The driver
+answers only a box of an agent, and only when the box and the token name the
+same actor. In the actor, only the agent of a container has its key, so
+another process of the actor gets no answer. The driver seals the answer to a
+key that the agent made for the question, and the answer names the actor and
+the container. Only the agent has that key, so it takes an answer from the
+driver only, and only one for its own container. The agent writes the files
 and starts `openshell-supervisor` or `openshell-sandbox`. It answers
 Substrate's wakeup probe with 200 only when the driver says that the container
 runs the launch that the driver holds. So `ResumeActor` returns when both
@@ -426,12 +428,17 @@ Each agent writes to the worker pod log as `agent[supervisor]` or
 `agent[sandbox]`: `generation <id>: process <pid>` when it started a child,
 `generation <id> stops` when it ends one, the text of a question that failed
 (`the lookup of <host>`, `the request to <host>`, `<host> answered 401`,
-`403`, `404` or `409` with the driver's reason), and `the child ended
-(<status>)`. The driver logs `part of a launch handed out` for each part,
-`agent request with a token that is refused` with the reason, `agent refused`
-when a container of the start has no child, and `a container has no child`
-with what an agent reported. In a start that fails after a report, `agent
-refused` comes about one time a second.
+`403`, `404` or `409` with the driver's reason, or a reply that is for
+another container), and `the child ended (<status>)`. The driver logs `part
+of a launch handed out` for each part, and `part of a launch handed out
+again` when a part goes out a second time in one start: the first reply did
+not come to the agent, or another holder of the key of the container asked.
+It logs `agent request with a token that is refused` with the reason,
+`request in no box of an agent` for a body that no key of a container opens,
+`request of an agent of another actor` for a box that names another actor
+than the token, `agent refused` when a container of the start has no child,
+and `a container has no child` with what an agent reported. In a start that
+fails after a report, `agent refused` comes about one time a second.
 
 An agent that has no child reports it to the driver, and the gateway shows
 the sandbox as Error with that text. Nothing restarts the child before the
