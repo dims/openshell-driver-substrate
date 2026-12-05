@@ -33,6 +33,7 @@ pub mod ateapi {
 
 pub mod bundle;
 mod conditions;
+pub mod config;
 pub mod configfile;
 mod driver;
 #[cfg(test)]
@@ -40,9 +41,11 @@ mod fake;
 pub mod fragment;
 mod jwt;
 pub mod launch;
+pub mod layout;
 mod lifecycle;
 pub mod limits;
 pub mod registry;
+pub mod shape;
 pub mod substrate;
 pub mod template;
 mod watch;

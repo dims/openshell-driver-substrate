@@ -1,0 +1,80 @@
+[
+    EgressRule {
+        http: Some(
+            HttpRule {
+                hostnames: [
+                    "openshell-driver.ate-openshell-microvm.svc.cluster.local",
+                ],
+                ports: Some(
+                    Ports {
+                        all: None,
+                        numbers: [
+                            17790,
+                        ],
+                    },
+                ),
+                effects: Some(
+                    HttpRuleEffects {
+                        replace_headers: [
+                            CredentialHeader {
+                                header: "Authorization",
+                                prefix: "Bearer ",
+                                credential_uri: "",
+                                actor_jwt: Some(
+                                    ActorJwtSource {
+                                        audiences: [
+                                            "openshell-driver-substrate",
+                                        ],
+                                        expiration_seconds: 600,
+                                    },
+                                ),
+                                token_exchange: None,
+                            },
+                        ],
+                    },
+                ),
+            },
+        ),
+        https: None,
+        tls_passthrough: None,
+    },
+    EgressRule {
+        http: None,
+        https: None,
+        tls_passthrough: Some(
+            TlsPassthroughRule {
+                hostnames: [
+                    "openshell-gateway.ate-openshell-microvm.svc.cluster.local",
+                ],
+                ports: Some(
+                    Ports {
+                        all: None,
+                        numbers: [
+                            17670,
+                        ],
+                    },
+                ),
+            },
+        ),
+    },
+    EgressRule {
+        http: Some(
+            HttpRule {
+                hostnames: [
+                    "ollama.ate-openshell-microvm.svc.cluster.local",
+                ],
+                ports: Some(
+                    Ports {
+                        all: None,
+                        numbers: [
+                            11434,
+                        ],
+                    },
+                ),
+                effects: None,
+            },
+        ),
+        https: None,
+        tls_passthrough: None,
+    },
+]

@@ -23,7 +23,9 @@ use tonic::{Request, Response, Status};
 
 use crate::conditions::actor_to_driver_sandbox;
 use crate::substrate::ActorWriter;
-use crate::{SubstrateComputeConfig, ateapi, bundle, launch, lifecycle, registry, template, watch};
+use crate::{
+    SubstrateComputeConfig, ateapi, bundle, launch, layout, lifecycle, registry, template, watch,
+};
 
 /// How many deletes a watch loop can fall behind between two polls.
 const DELETING_CHANNEL_BUFFER: usize = 1024;
@@ -366,11 +368,11 @@ fn validate_substrate_sandbox(
     ] {
         if selector
             .parse::<u32>()
-            .is_ok_and(|id| id != bundle::SANDBOX_UID)
+            .is_ok_and(|id| id != layout::SANDBOX_UID)
         {
             return Err(Status::failed_precondition(format!(
                 "the substrate driver runs the workload as {0}:{0}; the policy's {field} is {selector}",
-                bundle::SANDBOX_UID
+                layout::SANDBOX_UID
             )));
         }
     }

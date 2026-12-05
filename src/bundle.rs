@@ -7,7 +7,6 @@
 //! address.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 use openshell_core::jwt::SandboxLaunchAuthentication;
@@ -21,23 +20,10 @@ use openshell_sandbox_backend::boundary_protocol::{
 };
 
 use crate::launch::{Bundle, Gateway};
-
-/// Every Substrate actor has this address (`internal/ateworker/actornet`).
-/// The supervisor listens on it and the sandbox dials it: OpenShell refuses
-/// a boundary listener on loopback and a supervisor peer on the sandbox's
-/// own address, and the two containers share the guest's network namespace.
-pub const CONTROL_ADDRESS: SocketAddr =
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 17, 2)), 17777);
-
-/// Where the launcher puts the sandbox's half inside its container.
-pub const SANDBOX_DIR: &str = "/.openshell/channel/sandbox";
-
-/// The sandbox process's uid and gid; the sandbox image fixes them.
-pub const SANDBOX_UID: u32 = 65532;
+use crate::layout::{ACTOR_UID_FILE, CONTROL_ADDRESS, IDENTITY_DIR, SANDBOX_DIR, SANDBOX_UID};
 
 /// The actor UID as the systemInfo volume writes it in the sandbox container;
 /// the sandbox refuses a bundle whose claim does not match it.
-const ACTOR_UID_FILE: &str = "/run/ate/actor-uid";
 const ACTOR_UID_CLAIM: &str = "substrate.actor_uid";
 
 /// Build the bundle for one generation of a sandbox.
@@ -117,7 +103,7 @@ pub fn build(
         resource_claims: resource_claims.clone(),
         resource_claim_files: BTreeMap::from([(
             ACTOR_UID_CLAIM.to_string(),
-            PathBuf::from(ACTOR_UID_FILE),
+            PathBuf::from(IDENTITY_DIR).join(ACTOR_UID_FILE),
         )]),
         workload_identity: workload_identity.clone(),
         provisioning_evidence: evidence.clone(),
