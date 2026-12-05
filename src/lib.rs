@@ -465,7 +465,11 @@ fn actor_to_driver_status(actor: &ateapi::Actor, gateway_stopped: bool) -> Drive
         instance_id,
         agent_fd: String::new(),
         sandbox_fd: String::new(),
-        conditions: actor_state_conditions(state, gateway_stopped),
+        conditions: actor_state_conditions(
+            state,
+            gateway_stopped,
+            status.crash.as_ref().map_or("", |c| c.message.as_str()),
+        ),
         deleting: state == ateapi::ActorState::Deleting,
         resolved_identity: None,
         fence_evidence: None,
@@ -488,6 +492,7 @@ fn condition(r#type: &str, status: &str, reason: &str, message: &str) -> DriverC
 /// allowlist, so in-flight states carry a transient reason or no `Ready`
 /// condition at all. `Bootstrapping=True` lets a Stopped sandbox start
 /// again. A crashed actor is a deliberate Error: it needs `RevertActor`.
+/// Its message carries `crash`, Substrate's reason, when there is one.
 ///
 /// A stop retires the sandbox's credentials on the gateway. While
 /// `gateway_stopped` holds, from the stop to the next start, a running,
@@ -502,6 +507,7 @@ fn condition(r#type: &str, status: &str, reason: &str, message: &str) -> DriverC
 fn actor_state_conditions(
     state: ateapi::ActorState,
     gateway_stopped: bool,
+    crash: &str,
 ) -> Vec<DriverCondition> {
     use ateapi::ActorState::{
         Crashed, Deleting, Resuming, Reverting, Running, Suspended, Suspending, Unspecified,
@@ -569,7 +575,10 @@ fn actor_state_conditions(
             "Ready",
             "False",
             CONDITION_EXITED,
-            "actor crashed; it needs RevertActor before it can start",
+            &format!(
+                "actor crashed{}{crash}; it needs RevertActor before it can start",
+                if crash.is_empty() { "" } else { ": " }
+            ),
         )],
         Deleting => vec![condition(
             "Ready",
@@ -1345,7 +1354,7 @@ mod tests {
         );
 
         for (state, gateway_stopped) in states.iter().flat_map(|s| [(*s, true), (*s, false)]) {
-            let conds = actor_state_conditions(state, gateway_stopped);
+            let conds = actor_state_conditions(state, gateway_stopped, "");
             let has = |t: &str, s: &str| conds.iter().any(|c| c.r#type == t && c.status == s);
             let reason = |r: &str| conds.iter().any(|c| c.r#type == "Ready" && c.reason == r);
             for c in conds

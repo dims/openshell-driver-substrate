@@ -163,7 +163,7 @@ is written against the gateway's phase rules and pinned by a table test:
 | SUSPENDING, after the gateway's stop or suspend | `Suspended=False` (PodTerminating, the reason the gateway reads as a stop in flight) | Provisioning |
 | RUNNING, RESUMING, REVERTING, SUSPENDED, after the gateway's stop or suspend and before its next start | `Suspended=True`, `Ready=False` (ContainerStopped) | Stopped, or Suspended after the gateway's own suspend, which its lifecycle controller keeps. A resume Substrate did on its own is undone within a watch tick |
 | SUSPENDING, SUSPENDED, by Substrate alone | `Ready=False` (DependenciesNotReady) | Provisioning: the gateway keeps the credentials, and the supervisor's return after a Substrate resume makes it Ready again |
-| CRASHED | `Ready=False` (ContainerExited) | Error, on purpose: it needs `RevertActor` |
+| CRASHED | `Ready=False` (ContainerExited), the message with Substrate's crash reason | Error, on purpose: it needs `RevertActor` |
 | DELETING | `Ready=False` (ContainerStopped); the status `deleting` flag is set | Deleting |
 
 The stopped mark goes on before `SuspendActor` and off before `ResumeActor`,
