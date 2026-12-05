@@ -687,6 +687,20 @@ fn validate_substrate_sandbox(
             "the substrate driver does not run sandboxes in a user namespace",
         ));
     }
+    if !template.agent_socket_path.trim().is_empty() {
+        return Err(Status::failed_precondition(
+            "the substrate driver does not support template.agent_socket_path",
+        ));
+    }
+    if template
+        .platform_config
+        .as_ref()
+        .is_some_and(|config| !config.fields.is_empty())
+    {
+        return Err(Status::failed_precondition(
+            "the substrate driver does not support template.platform_config",
+        ));
+    }
     template::resources_for(sandbox, config)
         .map_err(|err| Status::invalid_argument(err.to_string()))?;
     Ok(())
@@ -1333,10 +1347,11 @@ mod tests {
             }
         };
         assert!(validate_substrate_sandbox(&sandbox("img@sha256:abc", |_| {}), &config).is_ok());
+        // Each refusal names what it refuses.
         for (what, sb) in [
-            ("tag", sandbox("img:latest", |_| {})),
+            ("pinned by digest", sandbox("img:latest", |_| {})),
             (
-                "gpu",
+                "GPUs",
                 sandbox("img@sha256:abc", |s| {
                     s.resource_requirements = Some(ResourceRequirements {
                         gpu: Some(GpuResourceRequirements::default()),
@@ -1349,8 +1364,23 @@ mod tests {
                     s.template.as_mut().unwrap().user_namespaces = Some(true)
                 }),
             ),
+            (
+                "template.agent_socket_path",
+                sandbox("img@sha256:abc", |s| {
+                    s.template.as_mut().unwrap().agent_socket_path = "/run/agent.sock".to_string()
+                }),
+            ),
+            (
+                "template.platform_config",
+                sandbox("img@sha256:abc", |s| {
+                    s.template.as_mut().unwrap().platform_config = Some(prost_types::Struct {
+                        fields: [("runtime_class_name".to_string(), Default::default())].into(),
+                    })
+                }),
+            ),
         ] {
-            assert!(validate_substrate_sandbox(&sb, &config).is_err(), "{what}");
+            let status = validate_substrate_sandbox(&sb, &config).unwrap_err();
+            assert!(status.message().contains(what), "{what}: {status}");
         }
     }
 
