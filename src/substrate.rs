@@ -14,7 +14,31 @@ use tonic::service::{Interceptor, interceptor::InterceptedService};
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status};
 
-use crate::{SubstrateDriverError, ateapi};
+use crate::ateapi;
+
+/// A fault of the driver's configuration that the client meets.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("invalid Substrate api_endpoint {endpoint:?}: {source}")]
+    InvalidEndpoint {
+        endpoint: String,
+        #[source]
+        source: tonic::transport::Error,
+    },
+    #[error("failed to read credential file {path}: {source}")]
+    CredentialFile {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+impl From<ClientError> for Status {
+    /// The driver's fault and not the caller's.
+    fn from(err: ClientError) -> Self {
+        Status::failed_precondition(err.to_string())
+    }
+}
 
 /// The `ateapi.Control` reads the driver makes. A call returns the part of
 /// the response the driver reads.
@@ -172,7 +196,7 @@ pub struct ApiControl {
 
 impl ApiControl {
     /// Reads the TLS files and dials nothing. Needs a tokio runtime.
-    pub fn new(config: ApiConfig) -> Result<Self, SubstrateDriverError> {
+    pub fn new(config: ApiConfig) -> Result<Self, ClientError> {
         // The rate of Substrate's own client (`internal/ateapiauth/client.go`).
         Self::with_pings(config, Duration::from_secs(60), Duration::from_secs(10))
     }
@@ -186,9 +210,9 @@ impl ApiControl {
         config: ApiConfig,
         interval: Duration,
         timeout: Duration,
-    ) -> Result<Self, SubstrateDriverError> {
+    ) -> Result<Self, ClientError> {
         let tls = load_tls_config(&config)?;
-        let invalid = |source| SubstrateDriverError::InvalidEndpoint {
+        let invalid = |source| ClientError::InvalidEndpoint {
             endpoint: config.endpoint.clone(),
             source,
         };
@@ -210,7 +234,7 @@ impl ApiControl {
     }
 
     /// A client for one call, with the bearer token as the file has it now.
-    async fn client(&self) -> Result<ControlClient, SubstrateDriverError> {
+    async fn client(&self) -> Result<ControlClient, ClientError> {
         let auth = load_auth_interceptor(self.bearer_token_path.as_deref()).await?;
         Ok(ateapi::control_client::ControlClient::with_interceptor(
             self.channel.clone(),
@@ -234,23 +258,22 @@ async fn within<T>(
     }
 }
 
-async fn load_auth_interceptor(
-    path: Option<&Path>,
-) -> Result<AuthInterceptor, SubstrateDriverError> {
+async fn load_auth_interceptor(path: Option<&Path>) -> Result<AuthInterceptor, ClientError> {
     let Some(path) = path else {
         return Ok(AuthInterceptor { bearer: None });
     };
-    let raw = tokio::fs::read_to_string(path).await.map_err(|source| {
-        SubstrateDriverError::CredentialFile {
-            path: path.display().to_string(),
-            source,
-        }
-    })?;
+    let raw =
+        tokio::fs::read_to_string(path)
+            .await
+            .map_err(|source| ClientError::CredentialFile {
+                path: path.display().to_string(),
+                source,
+            })?;
     // Kubernetes projected SA tokens carry a trailing newline that
     // bearer-token validators reject; strip it once here.
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(SubstrateDriverError::CredentialFile {
+        return Err(ClientError::CredentialFile {
             path: path.display().to_string(),
             source: std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -265,9 +288,9 @@ async fn load_auth_interceptor(
 
 fn load_tls_config(
     cfg: &ApiConfig,
-) -> Result<Option<tonic::transport::ClientTlsConfig>, SubstrateDriverError> {
+) -> Result<Option<tonic::transport::ClientTlsConfig>, ClientError> {
     let read = |path: &PathBuf| {
-        std::fs::read(path).map_err(|source| SubstrateDriverError::CredentialFile {
+        std::fs::read(path).map_err(|source| ClientError::CredentialFile {
             path: path.display().to_string(),
             source,
         })
@@ -277,7 +300,7 @@ fn load_tls_config(
             || cfg.client_key_path.is_some()
             || cfg.tls_server_name.is_some()
         {
-            return Err(SubstrateDriverError::CredentialFile {
+            return Err(ClientError::CredentialFile {
                 path: String::from("api_tls_ca_path"),
                 source: std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -298,7 +321,7 @@ fn load_tls_config(
             ));
         }
         (Some(_), None) | (None, Some(_)) => {
-            return Err(SubstrateDriverError::CredentialFile {
+            return Err(ClientError::CredentialFile {
                 path: String::from("api_client_cert_path + api_client_key_path"),
                 source: std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -587,7 +610,7 @@ mod tests {
         })
         .err()
         .unwrap();
-        assert!(matches!(err, SubstrateDriverError::InvalidEndpoint { .. }));
+        assert!(matches!(err, ClientError::InvalidEndpoint { .. }));
     }
 
     #[test]
@@ -619,7 +642,7 @@ mod tests {
         let token_path = dir.path().join("token");
         std::fs::write(&token_path, "   \n  \n").unwrap();
         let err = load_auth_interceptor(Some(&token_path)).await.unwrap_err();
-        assert!(matches!(err, SubstrateDriverError::CredentialFile { .. }));
+        assert!(matches!(err, ClientError::CredentialFile { .. }));
     }
 
     #[test]
@@ -649,7 +672,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap_err();
-        assert!(matches!(err, SubstrateDriverError::CredentialFile { .. }));
+        assert!(matches!(err, ClientError::CredentialFile { .. }));
     }
 
     #[test]
@@ -664,6 +687,6 @@ mod tests {
             ..Default::default()
         })
         .unwrap_err();
-        assert!(matches!(err, SubstrateDriverError::CredentialFile { .. }));
+        assert!(matches!(err, ClientError::CredentialFile { .. }));
     }
 }
