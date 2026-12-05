@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The agent's arguments. The driver writes them into the template of each
-//! actor, so the agent holds no path and no address of its own.
+//! actor, so the agent holds no path and no address of its own. The key of
+//! the container is not one of them: each process of a container can read
+//! the arguments of the first one.
 
 use std::collections::BTreeMap;
 use std::fmt::Display;

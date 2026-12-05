@@ -5,9 +5,10 @@
 //!
 //! The agent POSTs a [`Request`] to [`PATH`], and Substrate's egress puts the
 //! actor's token on it. The answer to [`Request::Ask`] is a [`Reply`] in a
-//! NaCl box, from the driver's key to the key in the request. A reader of the
-//! hop cannot read the answer, and the agent takes one from the driver only.
-//! Nothing proves whose key a request carries.
+//! NaCl box, from the driver's key to the key of the agent's container. That
+//! key is in the container's environment ([`KEY_ENV`]). Another holder of the
+//! actor's token and a reader of the hop cannot read the answer, and the
+//! agent takes one from the driver only.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -23,7 +24,11 @@ pub const PATH: &str = "/v1/agent";
 
 /// Each message carries it, and each side refuses another one. A change to
 /// the form of a message changes it.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+
+/// The variable in the environment of a container's first process that
+/// holds the key of its agent: the 64 hexadecimal digits of a [`SecretKey`].
+pub const KEY_ENV: &str = "OPENSHELL_SUBSTRATE_AGENT_KEY";
 
 /// The container an agent is the first process of. Its name is the
 /// container's name and the first argument of the agent.
@@ -57,12 +62,9 @@ impl FromStr for Role {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Request {
-    /// The agent runs generation `have`, or no child. The reply is sealed to `key`.
-    Ask {
-        role: Role,
-        have: Option<String>,
-        key: PublicKey,
-    },
+    /// The agent runs generation `have`, or no child. The reply is sealed
+    /// to the key of the container of `role`.
+    Ask { role: Role, have: Option<String> },
     /// The container has no child and gets none before the next start.
     /// `generation` is the one that ended or did not start. A container that
     /// can start no child names none.
@@ -180,6 +182,16 @@ impl SecretKey {
     pub fn public(&self) -> PublicKey {
         PublicKey(self.0.public_key())
     }
+
+    /// The digits that `FromStr` reads, for the one that hands the key to
+    /// its holder.
+    pub fn hex(&self) -> String {
+        hex(&self.0.to_bytes())
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn key_bytes(hex: &str) -> Result<[u8; crypto_box::KEY_SIZE], String> {
@@ -221,10 +233,7 @@ impl TryFrom<String> for PublicKey {
 
 impl fmt::Display for PublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0
-            .as_bytes()
-            .iter()
-            .try_for_each(|byte| write!(f, "{byte:02x}"))
+        f.write_str(&hex(self.0.as_bytes()))
     }
 }
 
@@ -284,6 +293,7 @@ mod tests {
     fn a_key_is_64_hexadecimal_digits() {
         let secret: SecretKey = SECRET.parse().unwrap();
         assert_eq!(secret.public().to_string(), PUBLIC);
+        assert_eq!(secret.hex(), SECRET);
         assert_eq!(PUBLIC.parse::<PublicKey>().unwrap(), secret.public());
         assert_eq!(
             PUBLIC.to_uppercase().parse::<PublicKey>().unwrap(),
@@ -306,11 +316,8 @@ mod tests {
         let ask = Request::Ask {
             role: Role::Supervisor,
             have: None,
-            key: PUBLIC.parse().unwrap(),
         };
-        let json = format!(
-            r#"{{"version":1,"body":{{"ask":{{"role":"supervisor","have":null,"key":"{PUBLIC}"}}}}}}"#
-        );
+        let json = r#"{"version":2,"body":{"ask":{"role":"supervisor","have":null}}}"#;
         assert_eq!(String::from_utf8(ask.to_json()).unwrap(), json);
         assert_eq!(Request::from_json(json.as_bytes()).unwrap(), ask);
 
@@ -319,22 +326,22 @@ mod tests {
             generation: Some("7".to_string()),
             text: "the child ended with status 1".to_string(),
         };
-        let json = r#"{"version":1,"body":{"failed":{"role":"sandbox","generation":"7","text":"the child ended with status 1"}}}"#;
+        let json = r#"{"version":2,"body":{"failed":{"role":"sandbox","generation":"7","text":"the child ended with status 1"}}}"#;
         assert_eq!(String::from_utf8(failed.to_json()).unwrap(), json);
         assert_eq!(Request::from_json(json.as_bytes()).unwrap(), failed);
 
         assert_eq!(
             String::from_utf8(encode(&Reply::Keep)).unwrap(),
-            r#"{"version":1,"body":"keep"}"#
+            r#"{"version":2,"body":"keep"}"#
         );
         assert_eq!(
             String::from_utf8(encode(&Reply::Wait)).unwrap(),
-            r#"{"version":1,"body":"wait"}"#
+            r#"{"version":2,"body":"wait"}"#
         );
         assert_eq!(
             String::from_utf8(encode(&Reply::Run(manifest()))).unwrap(),
             concat!(
-                r#"{"version":1,"body":{"run":{"generation":"7","#,
+                r#"{"version":2,"body":{"run":{"generation":"7","#,
                 r#""files":[{"path":"/tmp/openshell-supervisor/auth.json","mode":384,"data":"a token"}],"#,
                 r#""env":{"OPENSHELL_LOG_LEVEL":"info"},"argv":["/openshell-supervisor"],"#,
                 r#""wait_listen":"169.254.17.2:17777","stop_grace_secs":10}}}"#
@@ -344,17 +351,18 @@ mod tests {
 
     #[test]
     fn a_message_of_another_version_is_refused() {
+        // The question of version 1 named the key for its reply.
         let json = format!(
-            r#"{{"version":2,"body":{{"ask":{{"role":"supervisor","have":null,"key":"{PUBLIC}"}}}}}}"#
+            r#"{{"version":1,"body":{{"ask":{{"role":"supervisor","have":null,"key":"{PUBLIC}"}}}}}}"#
         );
         assert_eq!(
             Request::from_json(json.as_bytes()).unwrap_err(),
-            "the message has version 2 and this side has version 1"
+            "the message has version 1 and this side has version 2"
         );
         // The body of a later version can have another form.
         assert_eq!(
-            Request::from_json(br#"{"version":2,"body":[]}"#).unwrap_err(),
-            "the message has version 2 and this side has version 1"
+            Request::from_json(br#"{"version":3,"body":[]}"#).unwrap_err(),
+            "the message has version 3 and this side has version 2"
         );
         assert!(Request::from_json(br#"{"body":"keep"}"#).is_err());
     }

@@ -62,7 +62,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .trim()
         .parse()
         .map_err(|e| format!("{}: {e}", network.launch_key_file.display()))?;
-    let public_key = key.public();
     let verifier = jwt::ActorJwtVerifier::new(
         config.tokens.issuer.clone(),
         config.tokens.audience.clone(),
@@ -74,20 +73,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         verifier,
         registry: registry.clone(),
         tickets: tickets.clone(),
-        key,
+        key: key.clone(),
     });
     let endpoint_listener = tokio::net::TcpListener::bind(&network.launch_listen).await?;
     tracing::info!(listen = %network.launch_listen, "serving the endpoint of the agents");
 
     let control = ApiControl::new(&config.control)?;
-    let driver = SubstrateComputeDriver::new(
-        config,
-        gateway,
-        public_key,
-        Arc::new(control),
-        tickets,
-        registry,
-    );
+    let driver =
+        SubstrateComputeDriver::new(config, gateway, key, Arc::new(control), tickets, registry);
     match driver.reap_orphans().await {
         Ok(0) => {}
         Ok(n) => tracing::info!(

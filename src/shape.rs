@@ -10,17 +10,18 @@
 //!
 //! Nothing of one sandbox goes into a template. The sandbox id, the
 //! gateway's tokens and the request's environment come to the agents with
-//! the launch of each start (`plan`).
+//! the launch of each start (`plan`). The one secret of a template is the
+//! key of each container's agent (`keys`), which opens the launch.
 
 use openshell_core::proto::compute::v1::DriverSandbox;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use tonic::Status;
-use wire::{PublicKey, Role};
+use wire::{Role, SecretKey};
 
 use crate::config::{Config, Sizes};
 use crate::limits::{self, Size};
-use crate::{ateapi, layout};
+use crate::{ateapi, keys, layout};
 
 const NAME_PREFIX: &str = "oshl-";
 
@@ -170,13 +171,14 @@ pub fn is_ours(template_name: &str) -> bool {
 /// The template of a sandbox, with no metadata. The sandbox container runs
 /// `image` and the supervisor container runs OpenShell's supervisor image,
 /// both unchanged. The first process of each is the agent, from an image
-/// volume, and `key` is the key that the agent takes a reply from. The
+/// volume. `key` is the driver's key: an agent takes a reply from it only,
+/// and opens the reply with the key in its container's environment. The
 /// supervisor keeps its own container: the sandbox's resolver points at the
 /// sandbox's relay, and the supervisor's policy DNS needs the actor's
 /// resolver for upstream lookups.
 pub fn template(
     config: &Config,
-    key: &PublicKey,
+    key: &SecretKey,
     image: &str,
     size: Size,
 ) -> ateapi::ActorTemplate {
@@ -193,7 +195,7 @@ pub fn template(
             "--endpoint",
             &format!("{}:{}", network.launch_host, network.launch_port),
             "--driver-key",
-            &key.to_string(),
+            &key.public().to_string(),
             "--dns",
             &layout::ACTOR_DNS.to_string(),
             "--probe-port",
@@ -207,6 +209,12 @@ pub fn template(
             name: role.name().to_string(),
             image: image.to_string(),
             command,
+            // Not an argument: each process of a container can read the
+            // arguments of the first one.
+            env: vec![ateapi::EnvVar {
+                name: wire::KEY_ENV.to_string(),
+                value: keys::agent(key, role).hex(),
+            }],
             wakeup_probe: Some(ateapi::WakeupProbe {
                 http_get: Some(ateapi::HttpGetAction {
                     path: layout::PROBE_PATH.to_string(),
@@ -307,7 +315,7 @@ pub fn template(
             // process and not a fresh boot.
             preferred_fidelity: ateapi::SnapshotFidelity::Memory as i32,
             // Each actor boots its own containers. A golden snapshot would
-            // give every actor the memory of one agent, and its key.
+            // give every actor the memory of one agent.
             golden_snapshot_config: Some(ateapi::GoldenSnapshotConfig {
                 mode: ateapi::GoldenSnapshotMode::Disabled as i32,
             }),
@@ -401,9 +409,9 @@ pub(crate) mod tests {
 
     const IMAGE: &str = "registry.example/image@sha256:i";
 
-    /// The public key of RFC 7748, section 6.1.
-    pub(crate) fn key() -> PublicKey {
-        "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+    /// Alice's key of RFC 7748, section 6.1.
+    pub(crate) fn key() -> SecretKey {
+        "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
             .parse()
             .unwrap()
     }
@@ -454,7 +462,7 @@ pub(crate) mod tests {
     fn name_is_stable_and_dns_safe_and_covers_each_input() {
         let config = example();
         let base = name(&template(&config, &key(), IMAGE, config.size.default));
-        assert_eq!(base, "oshl-f20f59b991d4bb6a");
+        assert_eq!(base, "oshl-e78ce66b3327fe8e");
         assert!(is_ours(&base));
         assert!(
             base.chars()
@@ -473,7 +481,7 @@ pub(crate) mod tests {
             ..config.size.default
         };
         assert_ne!(base, name(&template(&config, &key(), IMAGE, other_size)));
-        let other_key = wire::SecretKey::generate().public();
+        let other_key = SecretKey::generate();
         assert_ne!(
             base,
             name(&template(&config, &other_key, IMAGE, config.size.default))

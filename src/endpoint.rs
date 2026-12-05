@@ -4,7 +4,7 @@
 //! The endpoint of the agents. An agent POSTs a `wire::Request`, and
 //! Substrate's egress puts the actor's token on it, so the token alone says
 //! which actor sends it. The answer to a question is in a box that only the
-//! key of the question opens.
+//! key of the agent's container opens.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,9 +15,10 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use wire::{PublicKey, Reply, Request, Role, SecretKey};
+use wire::{Reply, Request, Role, SecretKey};
 
 use crate::jwt::ActorJwtVerifier;
+use crate::keys;
 use crate::registry::Registry;
 use crate::tickets::{Answer, Tickets};
 
@@ -31,7 +32,8 @@ pub struct Endpoint {
     pub verifier: ActorJwtVerifier,
     pub registry: Arc<Registry>,
     pub tickets: Arc<Tickets>,
-    /// Each agent has the public half and takes a reply from it only.
+    /// Each agent has the public half and takes a reply from it only. The
+    /// key of each container's agent is made from it.
     pub key: SecretKey,
 }
 
@@ -88,9 +90,9 @@ impl Endpoint {
             .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "the request did not come"))?
             .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "the request is too long"))?;
         match Request::from_json(&body) {
-            Ok(Request::Ask { role, have, key }) => {
+            Ok(Request::Ask { role, have }) => {
                 let (actor, have) = ((name, uid.as_str()), have.as_deref());
-                let reply = reply(&self.registry, &self.tickets, actor, role, have, &key)?;
+                let reply = reply(&self.registry, &self.tickets, actor, role, have)?;
                 if let Reply::Run(manifest) = &reply {
                     tracing::info!(
                         actor = name,
@@ -99,7 +101,10 @@ impl Endpoint {
                         "part of a launch handed out"
                     );
                 }
-                Ok(wire::seal(&reply, &key, &self.key))
+                // The token says which actor asks, not which process of
+                // it. Only the agent of the container opens this.
+                let to = keys::agent(&self.key, role).public();
+                Ok(wire::seal(&reply, &to, &self.key))
             }
             Ok(Request::Failed {
                 role,
@@ -131,17 +136,16 @@ impl Endpoint {
 }
 
 /// The reply to the agent of `role` in the actor `(name, uid)`, which runs
-/// generation `have` and opens a reply with `key`.
+/// generation `have`.
 pub(crate) fn reply(
     registry: &Registry,
     tickets: &Tickets,
     (name, uid): (&str, &str),
     role: Role,
     have: Option<&str>,
-    key: &PublicKey,
 ) -> Result<Reply, Refusal> {
     let kept = registry.generation(name).ok_or(NO_SANDBOX)?;
-    match (tickets.ask(name, uid, role, have, key), have) {
+    match (tickets.ask(name, uid, role, have), have) {
         // Both agents run the launch of the start. The registry takes it
         // here: the call of the start can end before it returns.
         (Answer::Reply(Reply::Keep), Some(taken)) if role == Role::Sandbox && taken != kept => {
@@ -184,10 +188,24 @@ mod tests {
     use wire::Manifest;
 
     use super::*;
+    use crate::config::tests::example;
     use crate::jwt::tests::{Idp, claims, with};
-    use crate::layout;
     use crate::plan::Launch;
     use crate::tickets::tests::{launch, manifest};
+    use crate::{layout, shape};
+
+    /// The key in the environment of the container of `role`, in a template
+    /// of the driver with the key `driver`.
+    fn container_key(driver: &SecretKey, role: Role) -> SecretKey {
+        let config = example();
+        let template = shape::template(&config, driver, "image@sha256:i", config.size.default);
+        let container = template.containers.iter().find(|c| c.name == role.name());
+        let [variable] = container.unwrap().env.as_slice() else {
+            panic!("the environment has the key only");
+        };
+        assert_eq!(variable.name, wire::KEY_ENV);
+        variable.value.parse().unwrap()
+    }
 
     /// The endpoint of atespace `ws` with the sandbox `alice`. The token of
     /// `claims()` is the one of actor `ws/alice`, uid `u1`.
@@ -195,7 +213,8 @@ mod tests {
         app: Router,
         registry: Arc<Registry>,
         tickets: Arc<Tickets>,
-        driver: PublicKey,
+        /// The driver's key.
+        key: SecretKey,
         idp: Idp,
         _dir: tempfile::TempDir,
     }
@@ -208,7 +227,7 @@ mod tests {
         let tickets = Arc::new(Tickets::default());
         let key = SecretKey::generate();
         Fixture {
-            driver: key.public(),
+            key: key.clone(),
             app: router(Arc::new(Endpoint {
                 atespace: "ws".to_string(),
                 verifier: idp.verifier(),
@@ -246,22 +265,17 @@ mod tests {
             (status, body.to_vec())
         }
 
-        /// The question of the agent of `role` with the key `agent`, as
-        /// actor `ws/alice`, and the reply that the agent opens.
-        async fn ask(
-            &self,
-            role: Role,
-            have: Option<&str>,
-            agent: &SecretKey,
-        ) -> Result<Reply, (StatusCode, String)> {
+        /// The question of the agent of `role`, as actor `ws/alice`, and the
+        /// reply that the agent opens with the key of its container.
+        async fn ask(&self, role: Role, have: Option<&str>) -> Result<Reply, (StatusCode, String)> {
             let request = Request::Ask {
                 role,
                 have: have.map(str::to_string),
-                key: agent.public(),
             };
             let token = self.idp.token(&claims());
+            let (driver, agent) = (self.key.public(), container_key(&self.key, role));
             match self.post(Some(&token), request.to_json()).await {
-                (StatusCode::OK, body) => Ok(wire::open(&body, &self.driver, agent).unwrap()),
+                (StatusCode::OK, body) => Ok(wire::open(&body, &driver, &agent).unwrap()),
                 (status, body) => Err((status, String::from_utf8(body).unwrap())),
             }
         }
@@ -284,7 +298,6 @@ mod tests {
         let question = Request::Ask {
             role: Role::Supervisor,
             have: None,
-            key: SecretKey::generate().public(),
         };
         let report = Request::Failed {
             role: Role::Supervisor,
@@ -318,39 +331,52 @@ mod tests {
                 assert_eq!(answer, status, "{token:?} {request:?}");
             }
         }
-        // None of them took the part or made a report.
+        // None of them made a report.
         assert_eq!(fixture.tickets.failed("alice", "u1"), None);
-        let agent = SecretKey::generate();
         assert_eq!(
-            fixture.ask(Role::Supervisor, None, &agent).await,
+            fixture.ask(Role::Supervisor, None).await,
             Ok(Reply::Run(manifest("g1", "supervisor")))
         );
     }
 
     #[tokio::test]
-    async fn a_question_gets_its_answer_in_a_box_for_its_key() {
+    async fn a_question_gets_its_answer_in_a_box_for_the_key_of_its_container() {
         let fixture = fixture().await;
         let _start = fixture.tickets.put("alice", "u1", launch("g2"));
-        let (supervisor, sandbox) = (SecretKey::generate(), SecretKey::generate());
 
+        // Another process of the actor asks first. The egress puts the
+        // token of the actor on its request too.
+        let question = Request::Ask {
+            role: Role::Supervisor,
+            have: None,
+        };
+        let token = fixture.idp.token(&claims());
+        let (status, sealed) = fixture.post(Some(&token), question.to_json()).await;
+        assert_eq!(status, StatusCode::OK);
+        let driver = fixture.key.public();
+        for other in [
+            SecretKey::generate(),
+            container_key(&fixture.key, Role::Sandbox),
+        ] {
+            assert!(wire::open(&sealed, &driver, &other).is_err());
+        }
+
+        // The start goes on.
         assert_eq!(
-            fixture.ask(Role::Sandbox, Some("g1"), &sandbox).await,
+            fixture.ask(Role::Sandbox, Some("g1")).await,
             Ok(Reply::Wait)
         );
         assert_eq!(
-            fixture.ask(Role::Supervisor, Some("g1"), &supervisor).await,
+            fixture.ask(Role::Supervisor, Some("g1")).await,
             Ok(Reply::Run(manifest("g2", "supervisor")))
         );
         assert_eq!(
-            fixture.ask(Role::Supervisor, Some("g2"), &supervisor).await,
+            fixture.ask(Role::Supervisor, Some("g2")).await,
             Ok(Reply::Keep)
         );
         assert_eq!(
-            fixture.ask(Role::Supervisor, None, &sandbox).await,
-            Err((
-                StatusCode::CONFLICT,
-                "this part of the start went to another key".to_string()
-            ))
+            fixture.ask(Role::Sandbox, None).await,
+            Ok(Reply::Run(manifest("g2", "sandbox")))
         );
     }
 
@@ -358,20 +384,16 @@ mod tests {
     async fn a_wakeup_with_no_start_keeps_the_launch_of_the_last_start() {
         let fixture = fixture().await;
         fixture.registry.set_generation("alice", "g2").unwrap();
-        let agent = SecretKey::generate();
         assert_eq!(
-            fixture.ask(Role::Sandbox, Some("g2"), &agent).await,
+            fixture.ask(Role::Sandbox, Some("g2")).await,
             Ok(Reply::Keep)
         );
         let no_start = Err((
             StatusCode::NOT_FOUND,
             "no start of the actor is under way".to_string(),
         ));
-        assert_eq!(
-            fixture.ask(Role::Sandbox, Some("g1"), &agent).await,
-            no_start
-        );
-        assert_eq!(fixture.ask(Role::Sandbox, None, &agent).await, no_start);
+        assert_eq!(fixture.ask(Role::Sandbox, Some("g1")).await, no_start);
+        assert_eq!(fixture.ask(Role::Sandbox, None).await, no_start);
     }
 
     #[tokio::test]
@@ -379,14 +401,13 @@ mod tests {
         let fixture = fixture().await;
         fixture.registry.set_generation("alice", "g1").unwrap();
         let start = fixture.tickets.put("alice", "u1", launch("g2"));
-        let (supervisor, sandbox) = (SecretKey::generate(), SecretKey::generate());
         let kept = || fixture.registry.generation("alice").unwrap();
 
         for have in [Some("g1"), Some("g2")] {
-            let _ = fixture.ask(Role::Supervisor, have, &supervisor).await;
+            let _ = fixture.ask(Role::Supervisor, have).await;
         }
         assert_eq!(
-            fixture.ask(Role::Sandbox, Some("g1"), &sandbox).await,
+            fixture.ask(Role::Sandbox, Some("g1")).await,
             Ok(Reply::Run(manifest("g2", "sandbox")))
         );
         assert_eq!(kept(), "g1");
@@ -396,7 +417,7 @@ mod tests {
         let away = entries.with_extension("away");
         std::fs::rename(entries, &away).unwrap();
         assert_eq!(
-            fixture.ask(Role::Sandbox, Some("g2"), &sandbox).await,
+            fixture.ask(Role::Sandbox, Some("g2")).await,
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "the driver cannot write its registry".to_string()
@@ -404,15 +425,15 @@ mod tests {
         );
         std::fs::rename(&away, entries).unwrap();
         assert_eq!(
-            fixture.ask(Role::Sandbox, Some("g2"), &sandbox).await,
+            fixture.ask(Role::Sandbox, Some("g2")).await,
             Ok(Reply::Keep)
         );
         assert_eq!(kept(), "g2");
 
         // The call of the start ended, or the gateway dropped it.
         drop(start);
-        for (role, agent) in [(Role::Supervisor, &supervisor), (Role::Sandbox, &sandbox)] {
-            assert_eq!(fixture.ask(role, Some("g2"), agent).await, Ok(Reply::Keep));
+        for role in [Role::Supervisor, Role::Sandbox] {
+            assert_eq!(fixture.ask(role, Some("g2")).await, Ok(Reply::Keep));
         }
     }
 
@@ -429,14 +450,14 @@ mod tests {
 
         fixture.tickets.forget("alice");
         let token = fixture.idp.token(&claims());
-        let other_version = br#"{"version":2,"body":[]}"#.to_vec();
+        let other_version = br#"{"version":1,"body":[]}"#.to_vec();
         assert_eq!(
             fixture.post(Some(&token), other_version).await.0,
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
             failed().unwrap(),
-            "the agent's request: the message has version 2 and this side has version 1"
+            "the agent's request: the message has version 1 and this side has version 2"
         );
     }
 
@@ -525,7 +546,7 @@ mod tests {
     }
 
     impl Agent {
-        fn start(endpoint: u16, driver: &PublicKey) -> Self {
+        fn start(endpoint: u16, driver: &SecretKey) -> Self {
             let target = concat!(env!("CARGO_MANIFEST_DIR"), "/agent/target");
             let built = Command::new(env!("CARGO"))
                 .args(["build", "--quiet", "--manifest-path"])
@@ -542,9 +563,10 @@ mod tests {
             let process = Command::new(format!("{target}/debug/openshell-substrate-agent"))
                 .arg(Role::Supervisor.name())
                 .args(["--endpoint", &format!("127.0.0.1:{endpoint}")])
-                .args(["--driver-key", &driver.to_string()])
+                .args(["--driver-key", &driver.public().to_string()])
                 .args(["--dns", "127.0.0.1:53"])
                 .args(["--probe-port", &probe_port.to_string()])
+                .env(wire::KEY_ENV, container_key(driver, Role::Supervisor).hex())
                 .process_group(0)
                 .spawn()
                 .unwrap();
@@ -647,7 +669,7 @@ mod tests {
         };
 
         // No start is under way: the gate stays shut.
-        let agent = Agent::start(port, &fixture.driver);
+        let agent = Agent::start(port, &fixture.key);
         until("the agent listens", || agent.probe().is_some());
         assert_eq!(agent.probe(), Some(503));
 

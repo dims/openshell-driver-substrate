@@ -36,6 +36,7 @@ pub mod endpoint;
 #[cfg(test)]
 mod fake;
 pub mod jwt;
+pub mod keys;
 pub mod layout;
 mod lifecycle;
 pub mod limits;
