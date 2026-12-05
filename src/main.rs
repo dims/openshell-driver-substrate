@@ -169,11 +169,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .register_encoded_file_descriptor_set(openshell_core::FILE_DESCRIPTOR_SET)
             .with_service_name("openshell.compute.v1.ComputeDriver")
     };
+    // The kubelet's stop. The driver is PID 1 in its container, where a
+    // signal with no handler does nothing.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let watches = driver.clone();
+    let stopping = async move {
+        sigterm.recv().await;
+        tracing::info!("SIGTERM: ending the watch streams, then the calls in flight finish");
+        watches.close_watches();
+    };
     let grpc_server = tonic::transport::Server::builder()
         .add_service(ComputeDriverServer::new(driver))
         .add_service(reflection().build_v1()?)
         .add_service(reflection().build_v1alpha()?)
-        .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener));
+        .serve_with_incoming_shutdown(
+            tokio_stream::wrappers::UnixListenerStream::new(listener),
+            stopping,
+        );
     let launch_server = axum::serve(launch_listener, launch::router(service)).into_future();
     tokio::select! {
         result = grpc_server => result?,

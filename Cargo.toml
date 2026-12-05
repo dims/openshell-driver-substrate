@@ -27,7 +27,7 @@ openshell-sandbox-backend = { git = "https://github.com/ai-openshell/openshell",
 openshell-isolation-interface = { git = "https://github.com/ai-openshell/openshell", rev = "a043bc5bbc873bdb503d7481e38aedf5239546a7" }
 
 clap = { version = "4", features = ["derive", "env"] }
-tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "fs", "net", "time", "sync"] }
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "fs", "net", "time", "sync", "signal"] }
 # rustls with aws-lc for the TLS to ate-api-server. The CA always comes from
 # --api-tls-ca, so no root store is needed.
 tonic = { version = "0.14", features = ["transport", "tls-aws-lc"] }

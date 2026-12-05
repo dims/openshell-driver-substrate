@@ -124,7 +124,11 @@ variables), loads the configuration file (`--config`: the ActorTemplate
 fragment, the egress rules, the `[launch]` endpoint and the `[gateway]` the
 supervisors dial; `src/configfile.rs`, protojson YAML decoded in
 `src/fragment.rs`), binds the socket, serves `ComputeDriverServer` with
-reflection, and the launch endpoint.
+reflection, and the launch endpoint. On SIGTERM the driver takes no new
+connection on the socket, ends its watch streams, lets the calls in flight
+finish and exits. The deadlines of their `Control` calls bound that wait, and
+the kubelet ends it at the pod's grace period. The launch endpoint stops with
+the process; a launcher polls again.
 
 `src/lib.rs` implements the trait:
 
@@ -137,7 +141,7 @@ reflection, and the launch endpoint.
 | `stop_sandbox`, `suspend_sandbox` | `GetActor`, the stopped mark set, a `.stopped` file next to the bundle, then `SuspendActor` with synchronous durability: checkpoint, upload, free the worker, keep the snapshot. A `CRASHED` actor gets `RevertActor` instead, back to its last snapshot. Each write carries the uid that the read saw, and the revert the version too, so a revert cannot discard the state of an actor that runs again. After `Aborted` the driver reads and decides one more time. |
 | `delete_sandbox` | `DeleteActor`; Substrate deletes from any state. The bundle and the stopped mark are dropped. The template stays; other actors may share it. |
 | `get_sandbox`, `list_sandboxes` | `GetActor`; `ListActors` walked to the last page (1000 per page), keeping the actors of `oshl-` templates. The gateway's name for a sandbox comes from its bundle; the actor is named by the sandbox id. |
-| `watch_sandboxes` | Substrate has no watch RPC. The driver polls `ListActors` every 2 s, diffs against the last snapshot, and emits changed and deleted sandboxes. A running actor the gateway stopped, which Substrate resumed on its own, is suspended again from here. It stops when the gateway drops the stream. |
+| `watch_sandboxes` | Substrate has no watch RPC. The driver polls `ListActors` every 2 s, diffs against the last snapshot, and emits changed and deleted sandboxes. A running actor the gateway stopped, which Substrate resumed on its own, is suspended again from here. It stops when the gateway drops the stream or the driver gets SIGTERM. |
 | `ensure_workspace` | `GetAtespace`, then `CreateAtespace` when it is missing, for the one configured atespace. The trait carries workspace identity only on create, so one atespace serves every workspace. |
 | `delete_workspace` | No-op. |
 | `authenticate_sandbox` | Unimplemented. |

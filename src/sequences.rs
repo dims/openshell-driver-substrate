@@ -673,6 +673,23 @@ async fn watch_reports_a_delete_that_ends_before_its_first_poll() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn close_watches_ends_the_open_watch_and_a_later_one() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let mut events = f.watch().await;
+    next_sandbox(&mut events).await;
+
+    f.driver.close_watches();
+
+    for mut events in [events, f.watch().await] {
+        let ended = async { while events.next().await.is_some() {} };
+        tokio::time::timeout(Duration::from_secs(60), ended)
+            .await
+            .expect("the watch did not end");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn watch_suspends_again_an_actor_resumed_behind_the_gateways_stop() {
     let f = fixture();
     f.create("s1").await.unwrap();
