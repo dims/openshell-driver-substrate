@@ -14,6 +14,7 @@ use clap::Parser;
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
 use openshell_driver_substrate::{
     ApiConfig, ApiControl, SubstrateComputeConfig, SubstrateComputeDriver, configfile, launch,
+    registry,
 };
 
 #[derive(Parser)]
@@ -106,6 +107,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = Arc::new(launch::BundleStore::open(
         loaded.launch.state_dir.join("bundles"),
     )?);
+    let registry = Arc::new(registry::Registry::open(
+        loaded.launch.state_dir.join("sandboxes"),
+    )?);
     let verifier = launch::ActorJwtVerifier::new(
         loaded.launch.issuer,
         loaded.launch.audience,
@@ -141,15 +145,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         Arc::new(control),
         store,
+        registry,
     );
-    match driver.reap_orphan_bundles().await {
+    match driver.reap_orphans().await {
         Ok(0) => {}
         Ok(n) => tracing::info!(
             count = n,
-            "removed the bundles of actors that no longer exist"
+            "removed the state of actors that no longer exist"
         ),
         Err(status) => {
-            tracing::warn!(%status, "could not check the bundles against Substrate; keeping them");
+            tracing::warn!(%status, "could not check the state directory against Substrate; keeping it");
         }
     }
 

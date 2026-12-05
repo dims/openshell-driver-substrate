@@ -18,9 +18,9 @@ const REASON_STARTING: &str = "ContainerStarting";
 
 /// Project a Substrate `Actor` into the gateway-facing `DriverSandbox`
 /// shape. The actor is named by the sandbox id; the gateway's own name for
-/// it comes from the bundle when there is one, and the gateway takes the
-/// name from every snapshot, so an actor without a bundle shows under its
-/// id. `spec` is `None`: the gateway already has the spec it gave us at
+/// it is in `names` when the driver recorded one, and the gateway takes the
+/// name from every snapshot, so an actor with no recorded name shows under
+/// its id. `spec` is `None`: the gateway already has the spec it gave us at
 /// create time.
 pub(crate) fn actor_to_driver_sandbox(
     actor: &ateapi::Actor,

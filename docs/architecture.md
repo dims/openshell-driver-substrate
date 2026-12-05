@@ -136,12 +136,12 @@ the process; a launcher polls again.
 |---|---|
 | `get_capabilities` | Checks the gateway's extension metadata, names itself `substrate` and advertises no capability beside the compute contract, so the gateway refuses `openshell sandbox suspend` and `resume`; `gateway_manages_lifecycle`, `supports_sandbox_authentication` and `driver_reports_runtime_readiness` are false; CPU and memory limits are supported, GPUs are not. |
 | `validate_sandbox_create` | Requires `spec.template.image` with an `@sha256:` digest (ate-api-server rejects an unpinned image; the check saves a round trip) and resource limits that parse as Kubernetes quantities; rejects GPU requests, `user_namespaces`, `agent_socket_path`, `platform_config`, resource requests and a policy whose `run_as_user` or `run_as_group` is a number other than 65532, each by name. |
-| `create_sandbox` | Names the template, `ensure_ready` (below), `CreateActor` (an `AlreadyExists` for an actor of the same template is a retried create and is fine), one `GetActor` for the actor's template and uid, `CreateActorEgressPolicy` with the configured rules (before the first resume: the egress caches a missing policy; on a retried create, `GetActorEgressPolicy` and `UpdateActorEgressPolicy` put the configured rules into the policy that exists), the bundle from `spec.launch_authentication`, bound to the actor's uid, into the store, `ResumeActor` with that uid as its guard. Refused without launch authentication. |
+| `create_sandbox` | Names the template, `ensure_ready` (below), `CreateActor` (an `AlreadyExists` for an actor of the same template is a retried create and is fine), one `GetActor` for the actor's template and uid, `CreateActorEgressPolicy` with the configured rules (before the first resume: the egress caches a missing policy; on a retried create, `GetActorEgressPolicy` and `UpdateActorEgressPolicy` put the configured rules into the policy that exists), the sandbox's name into the registry, the bundle from `spec.launch_authentication`, bound to the actor's uid, into the store, `ResumeActor` with that uid as its guard. Refused without launch authentication. |
 | `start_sandbox` | `GetActor` for the uid, the bundle of the new generation into the store, the stopped mark cleared, `ResumeActor` with that uid as its guard, which is a no-op on an actor Substrate already resumed. `Aborted` when the name has a later actor. |
-| `stop_sandbox` | `GetActor`, the stopped mark set, a `.stopped` file next to the bundle, then `SuspendActor` with synchronous durability: checkpoint, upload, free the worker, keep the snapshot. A `CRASHED` actor gets `RevertActor` instead, back to its last snapshot, and so does a `REVERTING` one, whose revert an earlier call left under way. Each write carries the uid that the read saw, and the revert the version too, so a revert cannot discard the state of an actor that runs again. After `Aborted` the driver reads and decides one more time. |
+| `stop_sandbox` | `GetActor`, the stopped mark set in the registry, then `SuspendActor` with synchronous durability: checkpoint, upload, free the worker, keep the snapshot. A `CRASHED` actor gets `RevertActor` instead, back to its last snapshot, and so does a `REVERTING` one, whose revert an earlier call left under way. Each write carries the uid that the read saw, and the revert the version too, so a revert cannot discard the state of an actor that runs again. After `Aborted` the driver reads and decides one more time. |
 | `suspend_sandbox` | Unimplemented. |
-| `delete_sandbox` | `DeleteActor`; Substrate deletes from any state. The bundle and the stopped mark are dropped. The template stays; other actors may share it. |
-| `get_sandbox`, `list_sandboxes` | `GetActor`; `ListActors` walked to the last page (1000 per page), keeping the actors of `oshl-` templates. The gateway's name for a sandbox comes from its bundle; the actor is named by the sandbox id. |
+| `delete_sandbox` | `DeleteActor`; Substrate deletes from any state. The bundle and the registry entry are dropped. The template stays; other actors may share it. |
+| `get_sandbox`, `list_sandboxes` | `GetActor`; `ListActors` walked to the last page (1000 per page), keeping the actors of `oshl-` templates. The gateway's name for a sandbox comes from the registry; the actor is named by the sandbox id. |
 | `watch_sandboxes` | Substrate has no watch RPC. The driver polls `ListActors` every 2 s, diffs against the last snapshot, and emits changed and deleted sandboxes. A running actor the gateway stopped, which Substrate resumed on its own, is suspended again from here. It stops when the gateway drops the stream or the driver gets SIGTERM. |
 | `ensure_workspace` | `GetAtespace`, then `CreateAtespace` when it is missing, for the one configured atespace. The trait carries workspace identity only on create, so one atespace serves every workspace. |
 | `delete_workspace` | No-op. |
@@ -174,9 +174,10 @@ is written against the gateway's phase rules and pinned by a table test:
 | CRASHED | `Ready=False` (ContainerExited), the message with Substrate's crash reason | Error, on purpose: it needs `RevertActor` |
 | DELETING | `Ready=False` (ContainerStopped); the status `deleting` flag is set | Deleting |
 
-The stopped mark goes on before `SuspendActor` and off before `ResumeActor`,
-and lives as a `.stopped` file next to the bundle, so a stop cut short and a
-driver restart keep it.
+The stopped mark goes on before `SuspendActor` and off before `ResumeActor`.
+It lives with the sandbox's name in the registry (`src/registry.rs`): one file
+for each actor under `state_dir/sandboxes`, synced to the disk before the call
+goes on, so a stop cut short, a driver restart and a host crash keep it.
 
 ### Template synthesis, `src/template.rs`
 

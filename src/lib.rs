@@ -75,6 +75,7 @@ pub mod fragment;
 mod jwt;
 pub mod launch;
 pub mod limits;
+pub mod registry;
 #[cfg(test)]
 mod sequences;
 pub mod template;
@@ -186,12 +187,9 @@ pub struct SubstrateComputeDriver {
     control: Arc<dyn Control>,
     /// Where the launch endpoint reads from.
     bundles: Arc<launch::BundleStore>,
-    /// The actors the gateway stopped, marked before the
-    /// checkpoint, cleared before the next resume and by the delete. Any other
-    /// suspension is Substrate's own and is reported as a wait, so the
-    /// gateway keeps the sandbox's credentials for the supervisor's return.
-    /// A cache of the store's `.stopped` markers, so a restart keeps the set.
-    stopped: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// The gateway's name for each sandbox and its stop mark. The mark goes
+    /// on before the checkpoint and off before the next resume.
+    registry: Arc<registry::Registry>,
     /// One lock per actor around a stop, a start and the suspend of an actor
     /// resumed behind the gateway's stop, so they do not interleave.
     locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
@@ -217,12 +215,13 @@ impl SubstrateComputeDriver {
         config: SubstrateComputeConfig,
         control: Arc<dyn Control>,
         bundles: Arc<launch::BundleStore>,
+        registry: Arc<registry::Registry>,
     ) -> Self {
         Self {
             config: Arc::new(config),
             control,
-            stopped: Arc::new(std::sync::Mutex::new(bundles.stopped().clone())),
             bundles,
+            registry,
             locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             deleting: broadcast::channel(DELETING_CHANNEL_BUFFER).0,
             closing: watch::channel(false).0,
@@ -245,33 +244,13 @@ impl SubstrateComputeDriver {
     }
 
     fn mark_stopped(&self, name: &str, stopped: bool) -> Result<(), Status> {
-        self.bundles
+        self.registry
             .set_stopped(name, stopped)
-            .map_err(|e| Status::internal(format!("stopped marker of {name}: {e}")))?;
-        let mut set = self
-            .stopped
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if stopped {
-            set.insert(name.to_string());
-        } else {
-            set.remove(name);
-        }
-        Ok(())
+            .map_err(|e| registry_error(name, &e))
     }
 
-    fn stopped_set(&self) -> HashSet<String> {
-        self.stopped
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    async fn names(&self) -> HashMap<String, String> {
-        self.bundles.names().await
-    }
-
-    /// Store the bundle the launcher inside the actor fetches.
+    /// Keep the sandbox's name, and store the bundle the launcher inside the
+    /// actor fetches.
     async fn store_bundle(
         &self,
         name: &str,
@@ -286,6 +265,9 @@ impl SubstrateComputeDriver {
             actor_uid,
         )
         .map_err(Status::failed_precondition)?;
+        self.registry
+            .put(name, &sandbox.name)
+            .map_err(|e| registry_error(name, &e))?;
         self.bundles
             .put(name, bundle)
             .await
@@ -361,7 +343,7 @@ impl SubstrateComputeDriver {
     async fn suspend_again(self, name: String) {
         let lock = self.actor_lock(&name);
         let _held = lock.lock().await;
-        if !self.stopped_set().contains(&name) {
+        if !self.registry.stopped().contains(&name) {
             return;
         }
         let actor = ateapi::ObjectRef {
@@ -397,38 +379,33 @@ impl SubstrateComputeDriver {
         }
     }
 
-    /// Drop the bundles and marks of actors that no longer exist: a delete the
-    /// driver did not see through, or a cluster rebuilt under the same store.
-    pub async fn reap_orphan_bundles(&self) -> Result<usize, Status> {
+    /// Drop the bundles and the registry entries of actors that no longer
+    /// exist: a delete the driver did not see through, or a cluster rebuilt
+    /// under the same state directory. The number of actors dropped.
+    pub async fn reap_orphans(&self) -> Result<usize, Status> {
         let live: HashSet<String> = list_driver_actors(&*self.control, &self.config.atespace)
             .await?
             .into_iter()
             .filter_map(|a| a.metadata.map(|m| m.name))
             .collect();
-        let orphans = reap_orphans(&self.bundles, &live)
+        let mut orphans: HashSet<String> = self
+            .bundles
+            .sweep(&live)
             .await
-            .map_err(|e| Status::internal(format!("reaping bundles: {e}")))?;
-        for name in &orphans {
-            self.mark_stopped(name, false)?;
-        }
+            .map_err(|e| Status::internal(format!("reaping bundles: {e}")))?
+            .into_iter()
+            .collect();
+        orphans.extend(
+            self.registry
+                .sweep(&live)
+                .map_err(|e| Status::internal(format!("reaping registry entries: {e}")))?,
+        );
         Ok(orphans.len())
     }
 }
 
-/// Remove every bundle whose actor is not in `live`; the names removed.
-async fn reap_orphans(
-    store: &launch::BundleStore,
-    live: &HashSet<String>,
-) -> std::io::Result<Vec<String>> {
-    let mut removed = Vec::new();
-    for name in store.names().await.into_keys() {
-        if !live.contains(&name) {
-            store.remove(&name).await?;
-            store.set_stopped(&name, false)?;
-            removed.push(name);
-        }
-    }
-    Ok(removed)
+fn registry_error(actor: &str, e: &std::io::Error) -> Status {
+    Status::internal(format!("registry entry of {actor}: {e}"))
 }
 
 type WatchStream = Pin<Box<dyn Stream<Item = Result<WatchSandboxesEvent, Status>> + Send>>;
@@ -768,8 +745,8 @@ impl ComputeDriver for SubstrateComputeDriver {
         Ok(Response::new(GetSandboxResponse {
             sandbox: Some(actor_to_driver_sandbox(
                 &actor,
-                &self.names().await,
-                &self.stopped_set(),
+                &self.registry.names(),
+                &self.registry.stopped(),
             )),
         }))
     }
@@ -779,8 +756,8 @@ impl ComputeDriver for SubstrateComputeDriver {
         _request: Request<ListSandboxesRequest>,
     ) -> Result<Response<ListSandboxesResponse>, Status> {
         let actors = list_driver_actors(&*self.control, &self.config.atespace).await?;
-        let names = self.names().await;
-        let stopped = self.stopped_set();
+        let names = self.registry.names();
+        let stopped = self.registry.stopped();
         let sandboxes = actors
             .iter()
             .map(|a| actor_to_driver_sandbox(a, &names, &stopped))
@@ -994,7 +971,9 @@ impl ComputeDriver for SubstrateComputeDriver {
             .remove(&actor_name)
             .await
             .map_err(|e| Status::internal(format!("bundle of {actor_name}: {e}")))?;
-        self.mark_stopped(&actor_name, false)?;
+        self.registry
+            .remove(&actor_name)
+            .map_err(|e| registry_error(&actor_name, &e))?;
         Ok(Response::new(DeleteSandboxResponse { deleted }))
     }
 
@@ -1026,8 +1005,8 @@ impl ComputeDriver for SubstrateComputeDriver {
                         continue;
                     }
                 };
-                let names = driver.names().await;
-                let stopped = driver.stopped_set();
+                let names = driver.registry.names();
+                let stopped = driver.registry.stopped();
                 for a in &actors {
                     let name = a
                         .metadata
@@ -1135,15 +1114,16 @@ impl ComputeDriver for SubstrateComputeDriver {
 mod tests {
     use super::*;
 
-    /// A driver on an empty bundle store and a fake Substrate; the directory
-    /// lives as long as it.
+    /// A driver on an empty state directory and a fake Substrate; the
+    /// directory lives as long as it.
     fn driver(config: SubstrateComputeConfig) -> (tempfile::TempDir, SubstrateComputeDriver) {
         let dir = tempfile::tempdir().unwrap();
-        let store = launch::BundleStore::open(dir.path().to_path_buf()).unwrap();
+        let store = launch::BundleStore::open(dir.path().join("bundles")).unwrap();
+        let registry = registry::Registry::open(dir.path().join("sandboxes")).unwrap();
         let control = Arc::new(fake::FakeControl::default());
         (
             dir,
-            SubstrateComputeDriver::new(config, control, Arc::new(store)),
+            SubstrateComputeDriver::new(config, control, Arc::new(store), Arc::new(registry)),
         )
     }
 
@@ -1385,22 +1365,5 @@ mod tests {
             &events[1].payload,
             Some(watch_sandboxes_event::Payload::Sandbox(s)) if s.sandbox.as_ref() == Some(&listed)
         ));
-    }
-
-    #[tokio::test]
-    async fn reap_orphans_removes_bundles_and_marks_of_missing_actors() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = launch::BundleStore::open(dir.path().to_path_buf()).unwrap();
-        for name in ["kept", "gone"] {
-            store.put(name, launch::test_bundle()).await.unwrap();
-            store.set_stopped(name, true).unwrap();
-        }
-        let removed = reap_orphans(&store, &HashSet::from(["kept".to_string()]))
-            .await
-            .unwrap();
-        assert_eq!(removed, ["gone"]);
-        assert!(store.get("kept").await.is_some() && store.get("gone").await.is_none());
-        let reopened = launch::BundleStore::open(dir.path().to_path_buf()).unwrap();
-        assert_eq!(reopened.stopped(), &HashSet::from(["kept".to_string()]));
     }
 }

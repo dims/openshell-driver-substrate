@@ -58,12 +58,10 @@ pub struct Gateway {
 }
 
 /// Bundles by actor name, kept on disk under `dir` so a driver restart
-/// loses none. An empty `<name>.stopped` next to a bundle marks an actor
-/// the gateway stopped.
+/// loses none.
 pub struct BundleStore {
     dir: PathBuf,
     bundles: Mutex<HashMap<String, Bundle>>,
-    stopped: HashSet<String>,
     changed: watch::Sender<u64>,
 }
 
@@ -71,17 +69,13 @@ impl BundleStore {
     pub fn open(dir: PathBuf) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
         let mut bundles = HashMap::new();
-        let mut stopped = HashSet::new();
         for entry in std::fs::read_dir(&dir)? {
             let path = entry?.path();
-            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if let Some(name) = file_name.strip_suffix(".stopped") {
-                stopped.insert(name.to_string());
-                continue;
-            }
-            let Some(name) = file_name.strip_suffix(".json") else {
+            let Some(name) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".json"))
+            else {
                 continue;
             };
             let bundle: Bundle = serde_json::from_slice(&std::fs::read(&path)?).map_err(|e| {
@@ -95,25 +89,8 @@ impl BundleStore {
         Ok(Self {
             dir,
             bundles: Mutex::new(bundles),
-            stopped,
             changed: watch::Sender::new(0),
         })
-    }
-
-    /// The actors with a `.stopped` marker when the store was opened.
-    #[must_use]
-    pub fn stopped(&self) -> &HashSet<String> {
-        &self.stopped
-    }
-
-    /// Create or remove the actor's `.stopped` marker.
-    pub fn set_stopped(&self, name: &str, stopped: bool) -> std::io::Result<()> {
-        let path = self.dir.join(format!("{name}.stopped"));
-        if stopped {
-            std::fs::write(path, b"")
-        } else {
-            remove_if_present(&path)
-        }
     }
 
     pub async fn put(&self, name: &str, bundle: Bundle) -> std::io::Result<()> {
@@ -138,19 +115,24 @@ impl BundleStore {
         self.bundles.lock().await.get(name).cloned()
     }
 
-    /// The gateway's sandbox name for each actor that has a bundle.
-    pub async fn names(&self) -> HashMap<String, String> {
-        self.bundles
-            .lock()
-            .await
-            .iter()
-            .map(|(actor, bundle)| (actor.clone(), bundle.sandbox_name.clone()))
-            .collect()
-    }
-
     pub async fn remove(&self, name: &str) -> std::io::Result<()> {
         self.bundles.lock().await.remove(name);
         remove_if_present(&self.dir.join(format!("{name}.json")))
+    }
+
+    /// Remove every bundle whose actor is not in `live`; the actors removed.
+    pub async fn sweep(&self, live: &HashSet<String>) -> std::io::Result<Vec<String>> {
+        let mut bundles = self.bundles.lock().await;
+        let gone: Vec<String> = bundles
+            .keys()
+            .filter(|actor| !live.contains(*actor))
+            .cloned()
+            .collect();
+        for actor in &gone {
+            remove_if_present(&self.dir.join(format!("{actor}.json")))?;
+            bundles.remove(actor);
+        }
+        Ok(gone)
     }
 }
 
@@ -297,12 +279,6 @@ async fn launch(
             () = tokio::time::sleep_until(deadline) => return StatusCode::NO_CONTENT.into_response(),
         }
     }
-}
-
-/// A bundle for tests.
-#[cfg(test)]
-pub(crate) fn test_bundle() -> Bundle {
-    tests::bundle("g1")
 }
 
 #[cfg(test)]
@@ -537,7 +513,7 @@ mod tests {
         assert!(started.elapsed() < LONG_POLL * 2);
     }
 
-    pub(super) fn bundle(generation: &str) -> Bundle {
+    fn bundle(generation: &str) -> Bundle {
         Bundle {
             generation: generation.to_string(),
             epoch: 1,
@@ -571,18 +547,16 @@ mod tests {
         assert_eq!(store.get("alice").await, None);
     }
 
-    #[test]
-    fn store_keeps_stopped_marks_across_reopen() {
+    #[tokio::test]
+    async fn store_sweep_removes_the_bundles_of_missing_actors() {
         let dir = tempfile::tempdir().unwrap();
         let store = BundleStore::open(dir.path().to_path_buf()).unwrap();
-        store.set_stopped("alice", true).unwrap();
-        drop(store);
+        for actor in ["kept", "gone"] {
+            store.put(actor, bundle("g1")).await.unwrap();
+        }
+        let live = HashSet::from(["kept".to_string()]);
+        assert_eq!(store.sweep(&live).await.unwrap(), ["gone"]);
         let store = BundleStore::open(dir.path().to_path_buf()).unwrap();
-        assert_eq!(store.stopped(), &HashSet::from(["alice".to_string()]));
-        store.set_stopped("alice", false).unwrap();
-        store.set_stopped("alice", false).unwrap();
-        drop(store);
-        let store = BundleStore::open(dir.path().to_path_buf()).unwrap();
-        assert!(store.stopped().is_empty());
+        assert!(store.get("kept").await.is_some() && store.get("gone").await.is_none());
     }
 }

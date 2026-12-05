@@ -24,7 +24,7 @@ use crate::ateapi::{self, ActorState};
 use crate::fake::{CRASH_MESSAGE, FakeControl, Golden};
 use crate::{
     SubstrateComputeConfig, SubstrateComputeDriver, WATCH_POLL_INTERVAL, WatchStream, launch,
-    template,
+    registry, template,
 };
 
 struct Fixture {
@@ -43,9 +43,10 @@ fn config() -> SubstrateComputeConfig {
 
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(launch::BundleStore::open(dir.path().to_path_buf()).unwrap());
+    let store = Arc::new(launch::BundleStore::open(dir.path().join("bundles")).unwrap());
+    let registry = Arc::new(registry::Registry::open(dir.path().join("sandboxes")).unwrap());
     let fake = Arc::new(FakeControl::default());
-    let driver = SubstrateComputeDriver::new(config(), fake.clone(), store.clone());
+    let driver = SubstrateComputeDriver::new(config(), fake.clone(), store.clone(), registry);
     Fixture {
         _dir: dir,
         fake,
@@ -166,7 +167,7 @@ impl Fixture {
     }
 
     fn stopped(&self, id: &str) -> bool {
-        self.driver.stopped_set().contains(id)
+        self.driver.registry.stopped().contains(id)
     }
 
     fn state(&self, id: &str) -> Option<ActorState> {
@@ -233,7 +234,12 @@ async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_acto
         egress_rules: rules.clone(),
         ..config()
     };
-    let driver = SubstrateComputeDriver::new(config, f.fake.clone(), f.store.clone());
+    let driver = SubstrateComputeDriver::new(
+        config,
+        f.fake.clone(),
+        f.store.clone(),
+        f.driver.registry.clone(),
+    );
     let request = CreateSandboxRequest {
         sandbox: Some(sandbox("s1")),
     };
