@@ -106,10 +106,12 @@ needs a change upstream and what to fix first here.
    driver suspends a `RUNNING` actor before it resumes it
    (`src/lifecycle.rs`). That is the case after a create or a start whose
    answer the gateway lost, for a `start` after the workload's main
-   process ended (item 5), and for a second `openshell sandbox start` while
-   the gateway shows Starting: the gateway sends the two one after the
-   other, and the second boots the sandbox again. The suspend frees the
-   worker. When another actor
+   process ended (item 5), and for a second `openshell sandbox start` that
+   the gateway takes while it shows Starting. The gateway sends the two one
+   after the other, and in the run on a box the second booted the sandbox
+   again. Known from the gateway's code only: a second start that finds
+   Ready does nothing, and one that finds Provisioning is refused. The
+   suspend frees the worker. When another actor
    takes it in a full pool, the resume fails with `ResourceExhausted`, and
    the driver reports the sandbox that ran as Stopped.
 4. **A Substrate-side resume of a stopped sandbox gets no launch, and holds a
@@ -152,10 +154,13 @@ needs a change upstream and what to fix first here.
    actor and tries one more time after `Aborted`. The
    driver retries nothing else and does not queue. A `create` fails and the
    gateway compensates with `delete_sandbox`; a `start` fails with that
-   error. After `ResourceExhausted` the sandbox stays Stopped. Item 11 has
-   the case of `Aborted`. An actor has one start at a time: a second
-   `start_sandbox` fails with `Aborted` (`another start of actor <name> is
-   under way`) until the first returns (`src/driver.rs`). The gateway sends
+   error. After `ResourceExhausted` a sandbox whose actor has a snapshot
+   stays Stopped. Known from the code only: one whose actor has none (it
+   crashed before the first `stop`, and a `stop` reverted it) shows
+   Starting, and the gateway then takes a `start` and refuses a `stop`.
+   Item 11 has the case of `Aborted`. An actor has one start at a time: a
+   second `start_sandbox` fails with `Aborted` (`another start of actor
+   <name> is under way`) until the first returns (`src/driver.rs`). The gateway sends
    the starts of one sandbox one after the other, so two `openshell sandbox
    start` at the same time do not get that answer (item 3).
 8. **`stop` blocks on the upload.** `SuspendActor` runs with
