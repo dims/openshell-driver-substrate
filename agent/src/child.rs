@@ -3,18 +3,14 @@
 
 //! The one child of the agent, and the processes that the child leaves. The
 //! agent is process 1 of its container, so it is the parent of each process
-//! that lost its own. One thread starts, signals and collects: a process
-//! that it signals is one that it has not collected.
+//! that lost its own.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus};
-use std::time::{Duration, Instant};
 
 pub type Pid = libc::pid_t;
-
-const POLL: Duration = Duration::from_millis(20);
 
 /// Start `argv` with `env` added to the environment of this process. The
 /// key of the container stays with the agent.
@@ -56,21 +52,6 @@ fn signal(pid: Pid, signal: libc::c_int) {
     unsafe { libc::kill(pid, signal) };
 }
 
-/// End `child`: SIGTERM, and SIGKILL after `grace`.
-pub fn stop(child: Pid, grace: Duration) {
-    signal(child, libc::SIGTERM);
-    let limit = Instant::now() + grace;
-    let mut killed = false;
-    // SAFETY: waitpid with no status. 0 says that the child runs.
-    while unsafe { libc::waitpid(child, std::ptr::null_mut(), libc::WNOHANG) } == 0 {
-        if !killed && Instant::now() >= limit {
-            signal(child, libc::SIGKILL);
-            killed = true;
-        }
-        std::thread::sleep(POLL);
-    }
-}
-
 /// Process 1 ends each other process of its container, so nothing of a
 /// child that is gone stays.
 pub fn sweep() {
@@ -84,7 +65,11 @@ pub fn sweep() {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
+
+    const POLL: Duration = Duration::from_millis(20);
 
     fn shell(script: &str) -> Pid {
         let argv = ["/bin/sh", "-c", script].map(str::to_string);
@@ -102,7 +87,7 @@ mod tests {
 
     // One test: `collect` takes each child of the test process.
     #[test]
-    fn a_child_starts_ends_and_stops() {
+    fn a_child_starts_and_ends() {
         assert_eq!(collect(None), None);
         start(&[], &BTreeMap::new()).unwrap_err();
         start(&["/no/such/program".to_string()], &BTreeMap::new()).unwrap_err();
@@ -122,25 +107,8 @@ mod tests {
         // SAFETY: kill with signal 0 only asks if the process is there.
         assert_eq!(unsafe { libc::kill(other, 0) }, -1, "collected");
 
-        let begin = Instant::now();
-        stop(child, Duration::from_secs(600));
-        assert!(begin.elapsed() < Duration::from_secs(60), "SIGTERM ends it");
-        assert_eq!(unsafe { libc::kill(child, 0) }, -1);
-
-        // A child that does not end on SIGTERM gets SIGKILL after the grace.
-        let dir = tempfile::tempdir().unwrap();
-        let ready = dir.path().join("ready");
-        let child = shell(&format!(
-            "trap '' TERM; touch {}; while :; do sleep 1; done",
-            ready.display()
-        ));
-        while !ready.exists() {
-            std::thread::sleep(POLL);
-        }
-        let begin = Instant::now();
-        stop(child, Duration::from_millis(300));
-        assert!(begin.elapsed() >= Duration::from_millis(300));
-        assert_eq!(unsafe { libc::kill(child, 0) }, -1);
+        signal(child, libc::SIGKILL);
+        assert_eq!(wait(child).signal(), Some(libc::SIGKILL));
         assert_eq!(collect(None), None);
     }
 }

@@ -25,8 +25,8 @@ use sha2::{Digest, Sha256};
 use wire::{File, Manifest};
 
 use crate::layout::{
-    ACTOR_UID_FILE, CONTROL_ADDRESS, IDENTITY_DIR, SANDBOX_BINARY, SANDBOX_DIR, STOP_GRACE_SECS,
-    SUPERVISOR_BINARY, SUPERVISOR_DIR, WORKDIR, WORKLOAD_GID, WORKLOAD_UID,
+    ACTOR_UID_FILE, CONTROL_ADDRESS, IDENTITY_DIR, SANDBOX_BINARY, SANDBOX_DIR, SUPERVISOR_BINARY,
+    SUPERVISOR_DIR, WORKDIR, WORKLOAD_GID, WORKLOAD_UID,
 };
 
 /// The gateway as a supervisor reaches it.
@@ -37,14 +37,14 @@ pub struct Gateway {
     pub tls_server_name: Option<String>,
 }
 
-/// What the two agents of an actor run for one generation. Each generation
-/// restarts the supervisor and the sandbox: the sandbox keeps its first
-/// identity in memory and takes no later one.
+/// What the two agents of an actor run for one generation: a part for each
+/// container. A start of the sandbox is a boot of the actor, and each agent
+/// of the boot takes its part.
 #[derive(Clone, Debug)]
 pub struct Launch {
     /// The gateway's generation and a mark of the key material. Two
-    /// launches of one gateway generation have other keys, so an agent that
-    /// runs the first does not run the second.
+    /// launches of one gateway generation have other keys, so a part of the
+    /// first is no part of the second.
     pub generation: String,
     pub supervisor: Manifest,
     pub sandbox: Manifest,
@@ -254,9 +254,7 @@ fn launch_with(
                 "--workdir",
                 WORKDIR,
             ]),
-            // The sandbox dials this address when it starts.
-            wait_listen: Some(CONTROL_ADDRESS),
-            stop_grace_secs: STOP_GRACE_SECS,
+            wait_listen: None,
         },
         sandbox: Manifest {
             generation: generation.clone(),
@@ -273,8 +271,8 @@ fn launch_with(
                 "--log-level",
                 "info",
             ]),
-            wait_listen: None,
-            stop_grace_secs: STOP_GRACE_SECS,
+            // The sandbox dials the supervisor here when it starts.
+            wait_listen: Some(CONTROL_ADDRESS),
         },
         generation,
     })
@@ -425,7 +423,6 @@ pub(crate) mod tests {
             writeln!(text, "env: {name}={value}").unwrap();
         }
         writeln!(text, "wait_listen: {:?}", manifest.wait_listen).unwrap();
-        writeln!(text, "stop_grace_secs: {}", manifest.stop_grace_secs).unwrap();
         for file in &manifest.files {
             writeln!(text, "file: {} {:o}", file.path, file.mode).unwrap();
             let data = match serde_json::from_str::<Value>(&file.data) {

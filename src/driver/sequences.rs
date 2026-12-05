@@ -30,7 +30,7 @@ struct Fixture {
     fake: Arc<FakeControl>,
     tickets: Arc<Tickets>,
     driver: SubstrateComputeDriver,
-    /// The generation that the agents of an actor took at a wakeup, as
+    /// The generation that the agents of an actor took at a boot, as
     /// `<actor> <generation>`, oldest first.
     took: Arc<Mutex<Vec<String>>>,
 }
@@ -46,9 +46,9 @@ fn fixture() -> Fixture {
     let fake = Arc::new(FakeControl::default());
     let took = Arc::new(Mutex::new(Vec::new()));
     fake.at_wakeup({
-        let (registry, tickets, took) = (registry.clone(), tickets.clone(), took.clone());
+        let (tickets, took) = (tickets.clone(), took.clone());
         move |name, uid| {
-            if let Some(generation) = agents(&registry, &tickets, name, uid) {
+            if let Some(generation) = agents(&tickets, name, uid) {
                 took.lock().unwrap().push(format!("{name} {generation}"));
             }
         }
@@ -70,21 +70,13 @@ fn fixture() -> Fixture {
     }
 }
 
-/// What the two agents of an actor do at a wakeup, while a start is under
-/// way for it: each takes its part of the launch and says that it runs it.
-/// The generation of the launch.
-fn agents(registry: &Registry, tickets: &Tickets, name: &str, uid: &str) -> Option<String> {
-    let ask =
-        |role, have: Option<&str>| endpoint::reply(registry, tickets, (name, uid), role, have);
+/// What the two agents of an actor do at a boot, while a start is under
+/// way for it: each takes its part of the launch. The generation of the
+/// launch.
+fn agents(tickets: &Tickets, name: &str, uid: &str) -> Option<String> {
     let mut generation = None;
     for role in [wire::Role::Supervisor, wire::Role::Sandbox] {
-        let Ok(wire::Reply::Run(manifest)) = ask(role, None) else {
-            return None;
-        };
-        assert_eq!(
-            ask(role, Some(manifest.generation.as_str())),
-            Ok(wire::Reply::Keep(manifest.generation.clone()))
-        );
+        let manifest = endpoint::part(tickets, (name, uid), role).ok()?;
         generation = Some(manifest.generation);
     }
     generation
@@ -187,6 +179,17 @@ impl Fixture {
         std::mem::take(&mut self.took.lock().unwrap())
     }
 
+    /// The agents took one launch since the last call, for the generation
+    /// `of` of the gateway. The generation of the launch.
+    fn took_one(&self, of: &str) -> String {
+        let took = self.take_took();
+        let [one] = took.as_slice() else {
+            panic!("not one launch: {took:?}");
+        };
+        assert!(one.starts_with(&format!("s1 {of}-")), "{one}");
+        one["s1 ".len()..].to_string()
+    }
+
     fn state(&self, id: &str) -> Option<ActorState> {
         self.fake.actor_state(id)
     }
@@ -195,8 +198,8 @@ impl Fixture {
 /// The generation of the part that the supervisor's agent of the first
 /// actor of `id` gets now.
 fn generation_of(tickets: &Tickets, id: &str) -> Option<String> {
-    match tickets.ask(id, "uid-1", wire::Role::Supervisor, None) {
-        Answer::Reply(wire::Reply::Run(manifest)) => Some(manifest.generation),
+    match tickets.ask(id, "uid-1", wire::Role::Supervisor) {
+        Answer::Part(manifest) => Some(manifest.generation),
         Answer::NoTicket => None,
         other => panic!("{other:?}"),
     }
@@ -237,11 +240,8 @@ async fn create_makes_the_template_the_actor_and_the_policy_and_resumes_with_a_t
         ]
     );
     assert_eq!(f.state("s1"), Some(ActorState::Running));
-    // The agents get the launch during the resume only, and the registry
-    // keeps its generation.
-    let generation = f.driver.registry.generation("s1").unwrap();
-    assert!(generation.starts_with("generation-1-"), "{generation}");
-    assert_eq!(f.take_took(), [format!("s1 {generation}")]);
+    // The agents get the launch during the resume only.
+    f.took_one("generation-1");
     assert_eq!(generation_of(&f.tickets, "s1"), None);
 }
 
@@ -563,9 +563,7 @@ async fn start_plans_a_new_launch_and_resumes() {
     f.start("s1", "generation-2").await.unwrap();
     assert_eq!(f.fake.take_calls(), ["GetActor s1", "ResumeActor s1"]);
     assert_eq!(f.state("s1"), Some(ActorState::Running));
-    let generation = f.driver.registry.generation("s1").unwrap();
-    assert!(generation.starts_with("generation-2-"), "{generation}");
-    assert_eq!(f.take_took(), [format!("s1 {generation}")]);
+    f.took_one("generation-2");
     assert_eq!(generation_of(&f.tickets, "s1"), None);
 }
 
@@ -585,7 +583,7 @@ async fn start_records_the_name_of_a_sandbox_that_the_registry_does_not_hold() {
 #[tokio::test]
 async fn start_suspends_an_actor_that_runs_and_reverts_a_crashed_one_before_the_resume() {
     for (state, first) in [
-        // The agents take a launch at a wakeup only.
+        // The agents take a launch at a boot only.
         (ActorState::Running, "SuspendActor s1"),
         (ActorState::Suspending, "SuspendActor s1"),
         // A resume that the driver did not start: no agent got a launch.
@@ -604,9 +602,8 @@ async fn start_suspends_an_actor_that_runs_and_reverts_a_crashed_one_before_the_
             f.fake.take_calls(),
             ["GetActor s1", first, "ResumeActor s1"]
         );
-        assert_eq!(f.state("s1"), Some(ActorState::Running));
-        let generation = f.driver.registry.generation("s1").unwrap();
-        assert_eq!(f.take_took(), [format!("s1 {generation}")], "{state:?}");
+        assert_eq!(f.state("s1"), Some(ActorState::Running), "{state:?}");
+        f.took_one("generation-2");
     }
 }
 
@@ -615,8 +612,7 @@ async fn a_start_whose_launch_the_agents_did_not_take_fails() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
-    let before = f.driver.registry.generation("s1");
-    // An operator's resume right before the driver's: no wakeup comes.
+    // The actor runs when the resume of the driver comes: no boot.
     f.fake.before("ResumeActor", |fake| {
         fake.set_actor_state("s1", ActorState::Running);
     });
@@ -626,8 +622,6 @@ async fn a_start_whose_launch_the_agents_did_not_take_fails() {
         err.message(),
         "actor s1 runs, and its agents did not take the launch of this start"
     );
-    // The agents keep the launch that they run at a later wakeup.
-    assert_eq!(f.driver.registry.generation("s1"), before);
 
     f.start("s1", "generation-3").await.unwrap();
 }
@@ -637,7 +631,6 @@ async fn a_failed_start_says_what_an_agent_reported() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
-    let before = f.driver.registry.generation("s1");
     f.fake.fail_next(
         "ResumeActor",
         Status::resource_exhausted("no worker has room"),
@@ -647,7 +640,6 @@ async fn a_failed_start_says_what_an_agent_reported() {
     assert_eq!(err.message(), "no worker has room");
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
     assert_eq!(generation_of(&f.tickets, "s1"), None);
-    assert_eq!(f.driver.registry.generation("s1"), before);
 
     // The agent of the sandbox container has no child, and Substrate's
     // probe then ends the resume.
@@ -673,7 +665,6 @@ async fn a_start_that_the_gateway_cancels_ends_its_ticket() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
-    let before = f.driver.registry.generation("s1");
     // What an agent gets while the resume runs.
     let (tickets, got) = (f.tickets.clone(), Arc::new(Mutex::new(None)));
     f.fake.before("ResumeActor", {
@@ -687,27 +678,13 @@ async fn a_start_that_the_gateway_cancels_ends_its_ticket() {
         .unwrap_err();
     assert!(got.lock().unwrap().is_some());
     assert_eq!(generation_of(&f.tickets, "s1"), None);
-    assert_eq!(f.driver.registry.generation("s1"), before);
-
-    // The agents took the launch before the gateway dropped the call: they
-    // keep it at a later wakeup.
-    let (registry, tickets) = (f.driver.registry.clone(), f.tickets.clone());
-    f.fake.before("ResumeActor", move |_| {
-        agents(&registry, &tickets, "s1", "uid-1").unwrap();
-    });
-    f.fake.hang_next_resume();
-    tokio::time::timeout(Duration::from_secs(5), f.start("s1", "generation-3"))
-        .await
-        .unwrap_err();
-    let generation = f.driver.registry.generation("s1").unwrap();
-    assert!(generation.starts_with("generation-3-"), "{generation}");
 }
 
 #[tokio::test]
 async fn a_running_sandbox_whose_agent_reports_no_child_is_not_ready_until_its_next_start() {
     let f = fixture();
     f.create("s1").await.unwrap();
-    let generation = f.driver.registry.generation("s1").unwrap();
+    let generation = f.took_one("generation-1");
     let report = {
         let tickets = f.tickets.clone();
         move || {
@@ -733,7 +710,7 @@ async fn a_running_sandbox_whose_agent_reports_no_child_is_not_ready_until_its_n
     );
 
     f.stop("s1").await.unwrap();
-    // The agent of the snapshot has no child yet, and says so again.
+    // The agent of the boot before the stop says it again, late.
     f.fake.before("ResumeActor", move |_| report());
     f.start("s1", "generation-2").await.unwrap();
     assert!(has(&get().await, "Ready", "True"));
@@ -786,7 +763,7 @@ async fn delete_removes_the_actor_and_the_report() {
     assert_eq!(deleting.try_recv().unwrap(), "s1");
     assert_eq!(f.state("s1"), None);
     assert_eq!(f.tickets.failed("s1", "uid-1"), None);
-    assert_eq!(f.driver.registry.generation("s1"), None);
+    assert!(!f.driver.registry.holds("s1"));
 
     assert!(!f.delete("s1").await.unwrap(), "the actor is gone");
 }
@@ -801,7 +778,7 @@ async fn a_failed_delete_names_the_sandbox_to_the_watch_loops_and_keeps_its_entr
     let err = f.delete("s1").await.unwrap_err();
     assert_eq!(err.code(), Code::Unavailable);
     assert_eq!(deleting.try_recv().unwrap(), "s1");
-    assert!(f.driver.registry.generation("s1").is_some());
+    assert!(f.driver.registry.holds("s1"));
 }
 
 #[tokio::test]
@@ -826,10 +803,7 @@ async fn reap_orphans_drops_the_entry_of_an_actor_that_is_gone() {
     f.fake
         .fail_next("ListActors", Status::unavailable("no connection"));
     f.driver.reap_orphans().await.unwrap_err();
-    assert!(
-        f.driver.registry.generation("s2").is_some(),
-        "a failed list drops nothing"
-    );
+    assert!(f.driver.registry.holds("s2"), "a failed list drops nothing");
 
     assert_eq!(f.driver.reap_orphans().await.unwrap(), 1);
     let names = f.driver.registry.names();
