@@ -20,19 +20,20 @@ use std::time::Duration;
 use openshell_core::proto::compute::v1::{
     AuthenticateSandboxRequest, AuthenticateSandboxResponse, CpuResourceCapabilities,
     CreateSandboxRequest, CreateSandboxResponse, DeleteSandboxRequest, DeleteSandboxResponse,
-    DeleteWorkspaceRequest, DeleteWorkspaceResponse, DriverCondition, DriverSandbox,
-    DriverSandboxStatus, EnsureWorkspaceRequest, EnsureWorkspaceResponse, GetCapabilitiesRequest,
-    GetCapabilitiesResponse, GetSandboxRequest, GetSandboxResponse, ListSandboxesRequest,
-    ListSandboxesResponse, MemoryResourceCapabilities, ResourceCapabilities, StartSandboxRequest,
-    StartSandboxResponse, StopSandboxRequest, StopSandboxResponse, SuspendSandboxRequest,
-    SuspendSandboxResponse, ValidateSandboxCreateRequest, ValidateSandboxCreateResponse,
-    WatchSandboxesDeletedEvent, WatchSandboxesEvent, WatchSandboxesRequest,
-    WatchSandboxesSandboxEvent, compute_driver_server::ComputeDriver, watch_sandboxes_event,
+    DeleteWorkspaceRequest, DeleteWorkspaceResponse, DriverSandbox, EnsureWorkspaceRequest,
+    EnsureWorkspaceResponse, GetCapabilitiesRequest, GetCapabilitiesResponse, GetSandboxRequest,
+    GetSandboxResponse, ListSandboxesRequest, ListSandboxesResponse, MemoryResourceCapabilities,
+    ResourceCapabilities, StartSandboxRequest, StartSandboxResponse, StopSandboxRequest,
+    StopSandboxResponse, SuspendSandboxRequest, SuspendSandboxResponse,
+    ValidateSandboxCreateRequest, ValidateSandboxCreateResponse, WatchSandboxesDeletedEvent,
+    WatchSandboxesEvent, WatchSandboxesRequest, WatchSandboxesSandboxEvent,
+    compute_driver_server::ComputeDriver, watch_sandboxes_event,
 };
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status};
 
+use conditions::actor_to_driver_sandbox;
 pub use control::{ApiConfig, ApiControl, Control};
 
 /// Poll interval for the synthetic `watch_sandboxes` stream. `ateapi.Control`
@@ -50,12 +51,6 @@ const DELETING_CHANNEL_BUFFER: usize = 1024;
 /// as that cap, so this is the largest page it serves.
 const LIST_PAGE_SIZE: i32 = 1000;
 
-/// `Ready` reasons the gateway treats as transient. Any reason not on its
-/// allowlist (`is_terminal_failure_reason` in openshell-server) turns a
-/// `Ready=False` condition into a sticky `Error`.
-const REASON_RUNNING: &str = "ContainerRunning";
-const REASON_STARTING: &str = "ContainerStarting";
-
 /// Generated tonic client for Substrate's `ateapi.Control` service.
 /// `build.rs` compiles it from the proto at the commit in `substrate.rev`.
 #[allow(
@@ -71,6 +66,7 @@ pub mod ateapi {
 }
 
 pub mod bundle;
+mod conditions;
 pub mod configfile;
 pub mod control;
 #[cfg(test)]
@@ -435,168 +431,6 @@ async fn reap_orphans(
 }
 
 type WatchStream = Pin<Box<dyn Stream<Item = Result<WatchSandboxesEvent, Status>> + Send>>;
-
-/// Project a Substrate `Actor` into the gateway-facing `DriverSandbox`
-/// shape. The actor is named by the sandbox id; the gateway's own name for
-/// it comes from the bundle when there is one, and the gateway takes the
-/// name from every snapshot, so an actor without a bundle shows under its
-/// id. `spec` is `None`: the gateway already has the spec it gave us at
-/// create time.
-fn actor_to_driver_sandbox(
-    actor: &ateapi::Actor,
-    names: &HashMap<String, String>,
-    stopped: &HashSet<String>,
-) -> DriverSandbox {
-    let meta = actor.metadata.clone().unwrap_or_default();
-    DriverSandbox {
-        id: meta.name.clone(),
-        name: names
-            .get(&meta.name)
-            .cloned()
-            .unwrap_or_else(|| meta.name.clone()),
-        namespace: meta.atespace.clone(),
-        spec: None,
-        status: Some(actor_to_driver_status(actor, stopped.contains(&meta.name))),
-        workspace: meta.atespace,
-    }
-}
-
-fn actor_to_driver_status(actor: &ateapi::Actor, gateway_stopped: bool) -> DriverSandboxStatus {
-    let name = actor
-        .metadata
-        .as_ref()
-        .map(|m| m.name.clone())
-        .unwrap_or_default();
-    let status = actor.status.clone().unwrap_or_default();
-    let state = status.state();
-    let instance_id = status
-        .worker_assignment
-        .as_ref()
-        .map(|w| w.worker_pod.clone())
-        .unwrap_or_default();
-    DriverSandboxStatus {
-        name,
-        instance_id,
-        agent_fd: String::new(),
-        sandbox_fd: String::new(),
-        conditions: actor_state_conditions(
-            state,
-            gateway_stopped,
-            status.crash.as_ref().map_or("", |c| c.message.as_str()),
-        ),
-        deleting: state == ateapi::ActorState::Deleting,
-        resolved_identity: None,
-        fence_evidence: None,
-    }
-}
-
-fn condition(r#type: &str, status: &str, reason: &str, message: &str) -> DriverCondition {
-    DriverCondition {
-        r#type: r#type.to_string(),
-        status: status.to_string(),
-        reason: reason.to_string(),
-        message: message.to_string(),
-        transition_time: None,
-    }
-}
-
-/// Conditions the gateway derives `SandboxPhase` from. `Ready=True` is
-/// Ready. `Suspended=True` without `Ready=True` is Stopped. `Ready=False`
-/// is a sticky Error unless its reason is on the gateway's transient
-/// allowlist, so in-flight states carry a transient reason or no `Ready`
-/// condition at all. A crashed actor is a deliberate Error: it needs
-/// `RevertActor`.
-/// Its message carries `crash`, Substrate's reason, when there is one.
-///
-/// A stop retires the sandbox's credentials on the gateway. While
-/// `gateway_stopped` holds, from the stop to the next start, a running,
-/// resuming, reverting or suspended actor is therefore Stopped whatever
-/// Substrate did with it, and a suspending one shows the `PodTerminating`
-/// row the gateway's recovery reads as a stop in flight. A suspension the
-/// gateway did not ask for (`gateway_stopped` false: an operator or a policy
-/// on the Substrate side) is reported as Provisioning instead: the
-/// supervisor inside the snapshot still holds valid credentials, and the
-/// gateway is Ready again when Substrate resumes the actor and the
-/// supervisor reconnects.
-fn actor_state_conditions(
-    state: ateapi::ActorState,
-    gateway_stopped: bool,
-    crash: &str,
-) -> Vec<DriverCondition> {
-    use ateapi::ActorState::{
-        Crashed, Deleting, Resuming, Reverting, Running, Suspended, Suspending, Unspecified,
-    };
-    use openshell_core::driver_utils::{CONDITION_EXITED, CONDITION_STOPPED};
-    match state {
-        // A gateway stop holds whatever Substrate does with the actor.
-        Running | Resuming | Reverting | Suspended if gateway_stopped => vec![
-            condition(
-                "Suspended",
-                "True",
-                "Suspended",
-                "actor is stopped by the gateway; start it to resume",
-            ),
-            condition(
-                "Ready",
-                "False",
-                CONDITION_STOPPED,
-                "actor is stopped by the gateway",
-            ),
-        ],
-        Running => vec![condition(
-            "Ready",
-            "True",
-            REASON_RUNNING,
-            "actor is running",
-        )],
-        // The reason the gateway's lifecycle recovery reads as a stop in flight.
-        Suspending if gateway_stopped => vec![condition(
-            "Suspended",
-            "False",
-            "PodTerminating",
-            "actor is being checkpointed",
-        )],
-        Suspending | Suspended => vec![condition(
-            "Ready",
-            "False",
-            "DependenciesNotReady",
-            "actor is checkpointed by Substrate; it is back when Substrate resumes it",
-        )],
-        Resuming => vec![condition(
-            "Ready",
-            "False",
-            REASON_STARTING,
-            "actor is being restored",
-        )],
-        Reverting => vec![condition(
-            "Ready",
-            "False",
-            REASON_STARTING,
-            "actor is reverting to its snapshot",
-        )],
-        Crashed => vec![condition(
-            "Ready",
-            "False",
-            CONDITION_EXITED,
-            &format!(
-                "actor crashed{}{crash}; it needs RevertActor before it can start",
-                if crash.is_empty() { "" } else { ": " }
-            ),
-        )],
-        Deleting => vec![condition(
-            "Ready",
-            "False",
-            CONDITION_STOPPED,
-            "actor is being deleted",
-        )],
-        Unspecified => vec![condition(
-            "Ready",
-            "Unknown",
-            "Unspecified",
-            "actor state not reported",
-        )],
-    }
-}
 
 /// The uid of the actor as Substrate has it now.
 async fn actor_uid(control: &dyn Control, atespace: &str, name: &str) -> Result<String, Status> {
@@ -1513,92 +1347,6 @@ mod tests {
             let status = validate_substrate_sandbox(&sb, &config).unwrap_err();
             assert_eq!(status.code(), code, "{what}: {status}");
             assert!(status.message().contains(what), "{what}: {status}");
-        }
-    }
-
-    // The gateway derives SandboxPhase from these (openshell-server
-    // compute/mod.rs: derive_phase, is_terminal_failure_reason).
-    #[test]
-    fn actor_state_conditions_follow_the_gateway_phase_rules() {
-        use ateapi::ActorState::{
-            Crashed, Deleting, Resuming, Reverting, Running, Suspended, Suspending, Unspecified,
-        };
-        use openshell_core::driver_utils::{CONDITION_EXITED, CONDITION_STOPPED};
-        // is_terminal_failure_reason's allowlist, lower-cased as it compares.
-        const TRANSIENT: [&str; 8] = [
-            "reconcilererror",
-            "dependenciesnotready",
-            "supervisornotconnected",
-            "starting",
-            "containerstarting",
-            "containercreated",
-            "healthcheckstarting",
-            "inspectfailed",
-        ];
-
-        let states: Vec<ateapi::ActorState> = (0..)
-            .map_while(|i| ateapi::ActorState::try_from(i).ok())
-            .collect();
-        assert_eq!(
-            states.len(),
-            8,
-            "a new ActorState needs a row in the match below"
-        );
-
-        for (state, gateway_stopped) in states.iter().flat_map(|s| [(*s, true), (*s, false)]) {
-            let conds = actor_state_conditions(state, gateway_stopped, "");
-            let has = |t: &str, s: &str| conds.iter().any(|c| c.r#type == t && c.status == s);
-            let reason = |r: &str| conds.iter().any(|c| c.r#type == "Ready" && c.reason == r);
-            for c in conds
-                .iter()
-                .filter(|c| c.r#type == "Ready" && c.status == "False")
-            {
-                let transient = TRANSIENT.contains(&c.reason.to_ascii_lowercase().as_str());
-                let meant_as_error = c.reason == CONDITION_EXITED || c.reason == CONDITION_STOPPED;
-                assert!(
-                    transient || meant_as_error,
-                    "{state:?}: Ready=False/{} would be a sticky Error",
-                    c.reason
-                );
-            }
-            match state {
-                // A gateway stop holds whatever Substrate does with the actor.
-                Running | Resuming | Reverting | Suspended if gateway_stopped => {
-                    assert!(
-                        has("Suspended", "True") && !has("Ready", "True"),
-                        "{state:?}"
-                    );
-                }
-                // The stop in flight the gateway's recovery looks for.
-                Suspending if gateway_stopped => {
-                    assert!(
-                        conds.iter().any(|c| c.r#type == "Suspended"
-                            && c.status == "False"
-                            && c.reason == "PodTerminating"),
-                        "{state:?}"
-                    );
-                }
-                Running => assert!(has("Ready", "True")),
-                // Substrate's own suspension keeps the gateway waiting, with
-                // the credentials valid; the gateway's is a stop.
-                Suspending | Suspended => {
-                    assert!(
-                        reason("DependenciesNotReady") && !has("Suspended", "True"),
-                        "{state:?}"
-                    );
-                }
-                // Nothing here may move a record the gateway holds Stopped.
-                Resuming | Reverting => {
-                    assert!(reason(REASON_STARTING) && conds.len() == 1, "{state:?}");
-                }
-                Crashed => assert!(reason(CONDITION_EXITED)),
-                Deleting | Unspecified => {
-                    assert!(
-                        !has("Ready", "True") && !has("Suspended", "True"),
-                        "{state:?}"
-                    );
-                }
-            }
         }
     }
 
