@@ -143,7 +143,10 @@ reflection, and the launch endpoint.
 | `authenticate_sandbox` | Unimplemented. |
 
 One `Control` channel connects at the first call and again after a lost
-connection; the TLS files are read once, at startup. An interceptor adds
+connection; the TLS files are read once, at startup. A connect has 10 s.
+Each call has a deadline, 30 s when it reads or writes ate-api-server's
+store and 6 minutes for a resume, a suspend, a revert and a delete, and ends
+with `DeadlineExceeded` when it passes (`src/control.rs`). An interceptor adds
 `Authorization: Bearer` from a token file read for every call, so a
 rotated projected token needs no restart. TLS is on when a CA bundle is
 configured; a client certificate is optional and must come as a pair. A stop,

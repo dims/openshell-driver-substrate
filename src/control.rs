@@ -4,13 +4,15 @@
 //! The `ateapi.Control` calls the driver makes, and the client that makes
 //! them against ate-api-server.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tonic::metadata::MetadataValue;
 use tonic::service::{Interceptor, interceptor::InterceptedService};
 use tonic::transport::{Channel, Endpoint};
-use tonic::{Request, Status};
+use tonic::{Request, Response, Status};
 
 use crate::{SubstrateDriverError, ateapi};
 
@@ -99,6 +101,18 @@ impl Interceptor for AuthInterceptor {
     }
 }
 
+/// How long a TCP connect and a TLS handshake may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The deadline of a call that reads or writes ate-api-server's store.
+const STORE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The deadline of a call that works on a worker: resume, suspend, revert
+/// and delete. atelet lets a checkpoint that is under way run for 5 minutes
+/// (`defaultCheckpointTimeout` in Substrate's `cmd/atelet/main.go`), and a
+/// stop must not fail while its checkpoint can still complete.
+const WORKER_DEADLINE: Duration = Duration::from_secs(360);
+
 type ControlClient =
     ateapi::control_client::ControlClient<InterceptedService<Channel, AuthInterceptor>>;
 
@@ -107,6 +121,8 @@ type ControlClient =
 pub struct ApiControl {
     channel: Channel,
     bearer_token_path: Option<PathBuf>,
+    store_deadline: Duration,
+    worker_deadline: Duration,
 }
 
 impl ApiControl {
@@ -118,14 +134,17 @@ impl ApiControl {
             source,
         };
         let scheme = if tls.is_some() { "https" } else { "http" };
-        let mut endpoint =
-            Endpoint::from_shared(format!("{scheme}://{}", config.endpoint)).map_err(invalid)?;
+        let mut endpoint = Endpoint::from_shared(format!("{scheme}://{}", config.endpoint))
+            .map_err(invalid)?
+            .connect_timeout(CONNECT_TIMEOUT);
         if let Some(tls) = tls {
             endpoint = endpoint.tls_config(tls).map_err(invalid)?;
         }
         Ok(Self {
             channel: endpoint.connect_lazy(),
             bearer_token_path: config.bearer_token_path,
+            store_deadline: STORE_DEADLINE,
+            worker_deadline: WORKER_DEADLINE,
         })
     }
 
@@ -136,6 +155,21 @@ impl ApiControl {
             self.channel.clone(),
             auth,
         ))
+    }
+}
+
+/// The answer of one RPC, or `DeadlineExceeded` when `limit` passes first.
+/// The call is dropped then, and tonic resets its stream.
+async fn within<T>(
+    limit: Duration,
+    rpc: &str,
+    call: impl Future<Output = Result<Response<T>, Status>>,
+) -> Result<T, Status> {
+    match tokio::time::timeout(limit, call).await {
+        Ok(result) => result.map(Response::into_inner),
+        Err(_) => Err(Status::deadline_exceeded(format!(
+            "{rpc}: no answer from ate-api-server in {limit:?}"
+        ))),
     }
 }
 
@@ -222,12 +256,19 @@ fn load_tls_config(
 #[tonic::async_trait]
 impl Control for ApiControl {
     async fn get_atespace(&self, req: ateapi::GetAtespaceRequest) -> Result<(), Status> {
-        self.client().await?.get_atespace(req).await?;
+        let mut client = self.client().await?;
+        within(self.store_deadline, "GetAtespace", client.get_atespace(req)).await?;
         Ok(())
     }
 
     async fn create_atespace(&self, req: ateapi::CreateAtespaceRequest) -> Result<(), Status> {
-        self.client().await?.create_atespace(req).await?;
+        let mut client = self.client().await?;
+        within(
+            self.store_deadline,
+            "CreateAtespace",
+            client.create_atespace(req),
+        )
+        .await?;
         Ok(())
     }
 
@@ -235,7 +276,13 @@ impl Control for ApiControl {
         &self,
         req: ateapi::CreateActorTemplateRequest,
     ) -> Result<(), Status> {
-        self.client().await?.create_actor_template(req).await?;
+        let mut client = self.client().await?;
+        within(
+            self.store_deadline,
+            "CreateActorTemplate",
+            client.create_actor_template(req),
+        )
+        .await?;
         Ok(())
     }
 
@@ -243,20 +290,32 @@ impl Control for ApiControl {
         &self,
         req: ateapi::GetActorTemplateRequest,
     ) -> Result<ateapi::ActorTemplate, Status> {
-        let resp = self.client().await?.get_actor_template(req).await?;
-        Ok(resp.into_inner())
+        let mut client = self.client().await?;
+        within(
+            self.store_deadline,
+            "GetActorTemplate",
+            client.get_actor_template(req),
+        )
+        .await
     }
 
     async fn delete_actor_template(
         &self,
         req: ateapi::DeleteActorTemplateRequest,
     ) -> Result<(), Status> {
-        self.client().await?.delete_actor_template(req).await?;
+        let mut client = self.client().await?;
+        within(
+            self.store_deadline,
+            "DeleteActorTemplate",
+            client.delete_actor_template(req),
+        )
+        .await?;
         Ok(())
     }
 
     async fn create_actor(&self, req: ateapi::CreateActorRequest) -> Result<(), Status> {
-        self.client().await?.create_actor(req).await?;
+        let mut client = self.client().await?;
+        within(self.store_deadline, "CreateActor", client.create_actor(req)).await?;
         Ok(())
     }
 
@@ -264,38 +323,70 @@ impl Control for ApiControl {
         &self,
         req: ateapi::CreateActorEgressPolicyRequest,
     ) -> Result<(), Status> {
-        self.client().await?.create_actor_egress_policy(req).await?;
+        let mut client = self.client().await?;
+        within(
+            self.store_deadline,
+            "CreateActorEgressPolicy",
+            client.create_actor_egress_policy(req),
+        )
+        .await?;
         Ok(())
     }
 
     async fn get_actor(&self, req: ateapi::GetActorRequest) -> Result<ateapi::Actor, Status> {
-        Ok(self.client().await?.get_actor(req).await?.into_inner())
+        let mut client = self.client().await?;
+        within(self.store_deadline, "GetActor", client.get_actor(req)).await
     }
 
     async fn list_actors(
         &self,
         req: ateapi::ListActorsRequest,
     ) -> Result<ateapi::ListActorsResponse, Status> {
-        Ok(self.client().await?.list_actors(req).await?.into_inner())
+        let mut client = self.client().await?;
+        within(self.store_deadline, "ListActors", client.list_actors(req)).await
     }
 
     async fn resume_actor(&self, req: ateapi::ResumeActorRequest) -> Result<(), Status> {
-        self.client().await?.resume_actor(req).await?;
+        let mut client = self.client().await?;
+        within(
+            self.worker_deadline,
+            "ResumeActor",
+            client.resume_actor(req),
+        )
+        .await?;
         Ok(())
     }
 
     async fn suspend_actor(&self, req: ateapi::SuspendActorRequest) -> Result<(), Status> {
-        self.client().await?.suspend_actor(req).await?;
+        let mut client = self.client().await?;
+        within(
+            self.worker_deadline,
+            "SuspendActor",
+            client.suspend_actor(req),
+        )
+        .await?;
         Ok(())
     }
 
     async fn revert_actor(&self, req: ateapi::RevertActorRequest) -> Result<(), Status> {
-        self.client().await?.revert_actor(req).await?;
+        let mut client = self.client().await?;
+        within(
+            self.worker_deadline,
+            "RevertActor",
+            client.revert_actor(req),
+        )
+        .await?;
         Ok(())
     }
 
     async fn delete_actor(&self, req: ateapi::DeleteActorRequest) -> Result<(), Status> {
-        self.client().await?.delete_actor(req).await?;
+        let mut client = self.client().await?;
+        within(
+            self.worker_deadline,
+            "DeleteActor",
+            client.delete_actor(req),
+        )
+        .await?;
         Ok(())
     }
 }
@@ -317,6 +408,48 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+    }
+
+    #[tokio::test]
+    async fn a_call_ends_at_its_deadline_when_the_server_does_not_answer() {
+        // Accepts the connection and says nothing.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = silent.local_addr().unwrap();
+        let held = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                held.push(silent.accept().await.unwrap());
+            }
+        });
+        let mut api = ApiControl::new(ApiConfig {
+            endpoint: address.to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        api.store_deadline = Duration::from_millis(100);
+        api.worker_deadline = Duration::from_secs(1);
+
+        let started = std::time::Instant::now();
+        let status = api
+            .get_actor(ateapi::GetActorRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status}");
+        assert!(status.message().starts_with("GetActor:"), "{status}");
+        let read = started.elapsed();
+        assert!(
+            read >= api.store_deadline && read < api.worker_deadline,
+            "{read:?}"
+        );
+
+        let started = std::time::Instant::now();
+        let status = api
+            .resume_actor(ateapi::ResumeActorRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status}");
+        assert!(started.elapsed() >= api.worker_deadline);
+        held.abort();
     }
 
     #[tokio::test]

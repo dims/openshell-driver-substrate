@@ -124,7 +124,8 @@ upstream and what to fix first here.
 8. **`suspend` and `stop` block on the upload.** `SuspendActor` runs with
    synchronous durability (`src/lib.rs`, `checkpoint`), so the RPC lasts as
    long as the checkpoint of the whole guest memory takes to reach the object
-   store. The watch loop's suspend of a resumed actor pays the same.
+   store, up to the 6 minutes of the driver's deadline for that call. The
+   watch loop's suspend of a resumed actor pays the same.
 9. **The first `create` of a new image shape blocks on the golden snapshot.**
    `ensure_ready` in `src/template.rs` waits for the boot, the wakeup probes
    and the checkpoint, up to `template_ready_timeout_secs`, inside the
@@ -172,17 +173,12 @@ upstream and what to fix first here.
    atespace every 2 s and diffs; cost grows with the atespace, a change
    reaches the gateway up to 2 s plus one list later, and a `ListActors` that
    keeps failing is a warning in the log and silence to the gateway.
-5. **No deadlines on Control RPCs.** `ApiControl` (`src/control.rs`) sets no
-   connect or request timeout; `ensure_ready`'s polls are unbounded inside
-   its loop. A hung
-   `ate-api-server` pins every driver RPC, the watch task and every gateway
-   lifecycle call.
-6. **Long polls fan out.** One open connection per running sandbox, renewed
+5. **Long polls fan out.** One open connection per running sandbox, renewed
    every 20 s; every bundle write wakes every poller; the golden actor of
    every template polls too. A launcher restored in the middle of a poll can
    wait up to 25 s on the dead connection before it asks again (`fetch` in
    `launcher.py`); the lifecycle runs measured 2 to 4 s.
-7. **Bundle store housekeeping.** One corrupt file under `state_dir` stops the
+6. **Bundle store housekeeping.** One corrupt file under `state_dir` stops the
    driver from starting, `.json.tmp` leftovers are never removed, writes are
    not fsynced, and a bundle left by a crash between `DeleteActor` and
    `remove` keeps its live secrets until the next driver start reaps it
