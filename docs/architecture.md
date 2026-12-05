@@ -165,7 +165,7 @@ and the box around each of them. `agent/` is a workspace of its own and depends 
 | `suspend_sandbox` | Unimplemented. |
 | `delete_sandbox` | `DeleteActor`; Substrate deletes from any state. What `tickets` holds for the actor and the registry entry are dropped. The template stays; other actors may share it. |
 | `get_sandbox`, `list_sandboxes` | `GetActor`; `ListActors` walked to the last page (1000 per page), keeping the actors of `oshl-` templates. The gateway's name for a sandbox comes from the registry; the actor is named by the sandbox id. |
-| `watch_sandboxes` | Substrate has no watch RPC. The driver polls `ListActors` every 2 s, diffs against the last snapshot, and emits changed and deleted sandboxes. It changes no actor. It stops when the gateway drops the stream or the driver gets SIGTERM. |
+| `watch_sandboxes` | Substrate has no watch RPC. The driver polls `ListActors` every 2 s, diffs against the last snapshot, and emits changed and deleted sandboxes. A sandbox whose actor has a new version is a changed one: after a start and a stop between two polls the conditions are the same, and the gateway, which saw the supervisor come and go, shows Provisioning until an event comes. It changes no actor. It stops when the gateway drops the stream or the driver gets SIGTERM. |
 | `ensure_workspace` | `GetAtespace`, then `CreateAtespace` when it is missing, for the one configured atespace. The trait carries workspace identity only on create, so one atespace serves every workspace. |
 | `delete_workspace` | No-op. |
 | `authenticate_sandbox` | Unimplemented. |

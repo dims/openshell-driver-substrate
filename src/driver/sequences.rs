@@ -951,6 +951,22 @@ async fn watch_reports_a_new_a_changed_and_a_deleted_sandbox_of_the_driver() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn watch_reports_a_sandbox_that_started_and_stopped_between_two_polls() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    let mut events = f.watch().await;
+    let stopped = next_sandbox(&mut events).await;
+    assert!(has(&stopped, "Suspended", "True"));
+
+    // Both between two polls. The gateway saw the supervisor come and go,
+    // and shows Provisioning until the driver says what the sandbox is.
+    f.start("s1", "generation-2").await.unwrap();
+    f.stop("s1").await.unwrap();
+    assert_eq!(next_sandbox(&mut events).await, stopped);
+}
+
+#[tokio::test(start_paused = true)]
 async fn watch_reports_the_delete_of_a_sandbox_that_no_poll_saw() {
     let f = fixture();
     let mut events = f.watch().await;

@@ -80,7 +80,7 @@ Substrate's actor lifecycle:
 | `stop_sandbox` | `SuspendActor` with synchronous durability; `RevertActor` for a `CRASHED` or `REVERTING` actor |
 | `delete_sandbox` | name the sandbox to the watch loop, `DeleteActor`, drop what the driver holds for the actor |
 | `get_sandbox` / `list_sandboxes` | `GetActor` / `ListActors`, the actors of `oshl-` templates |
-| `watch_sandboxes` | polls `ListActors` every 2 s (Substrate has no watch RPC); reports a sandbox `delete_sandbox` named as deleted when no list holds it, also one that no poll saw |
+| `watch_sandboxes` | polls `ListActors` every 2 s (Substrate has no watch RPC); reports a sandbox `delete_sandbox` named as deleted when no list holds it, also one that no poll saw; reports a sandbox whose actor changed between two polls, also when its conditions are the same |
 | `ensure_workspace` | `GetAtespace`, then `CreateAtespace` when it is missing |
 | `delete_workspace` | no-op: one atespace serves every workspace |
 
