@@ -290,6 +290,9 @@ impl SubstrateComputeDriver {
     /// puts it back at its last snapshot instead, which is the gateway's
     /// Error, Stop, Start recovery. The mark goes on before the RPC, so a
     /// stop cut in flight reads as Stopped.
+    ///
+    /// `ABORTED` means the actor is not the one the driver read, or another
+    /// operation holds it. The driver reads and decides one more time.
     async fn checkpoint(&self, actor_name: String) -> Result<(), Status> {
         let lock = self.actor_lock(&actor_name);
         let _held = lock.lock().await;
@@ -297,35 +300,48 @@ impl SubstrateComputeDriver {
             atespace: self.config.atespace.clone(),
             name: actor_name,
         };
-        let state = self
+        match self.checkpoint_as_read(&actor).await {
+            Err(status) if status.code() == tonic::Code::Aborted => {
+                self.checkpoint_as_read(&actor).await
+            }
+            result => result,
+        }
+    }
+
+    /// One read and one write. The write names the uid the read saw. A
+    /// revert names the version too: RevertActor on an actor that runs again
+    /// discards its state.
+    async fn checkpoint_as_read(&self, actor: &ateapi::ObjectRef) -> Result<(), Status> {
+        let read = self
             .control
             .get_actor(ateapi::GetActorRequest {
                 actor: Some(actor.clone()),
             })
-            .await?
-            .status
-            .unwrap_or_default()
-            .state();
+            .await?;
+        let metadata = read.metadata.unwrap_or_default();
         self.mark_stopped(&actor.name, true)?;
-        if state == ateapi::ActorState::Crashed {
+        if read.status.unwrap_or_default().state() == ateapi::ActorState::Crashed {
             self.control
                 .revert_actor(ateapi::RevertActorRequest {
                     actor: Some(actor.clone()),
-                    ..Default::default()
+                    options: Some(ateapi::revert_actor_request::Options {
+                        version: metadata.version,
+                        uid: metadata.uid,
+                    }),
                 })
-                .await?;
+                .await
         } else {
             self.control
                 .suspend_actor(ateapi::SuspendActorRequest {
                     actor: Some(actor.clone()),
                     options: Some(ateapi::SuspendOptions {
                         mode: ateapi::DurabilityMode::Synchronous as i32,
+                        uid: metadata.uid,
                         ..Default::default()
                     }),
                 })
-                .await?;
+                .await
         }
-        Ok(())
     }
 
     /// Substrate resumed an actor the gateway had stopped: an operator, or a
@@ -341,15 +357,16 @@ impl SubstrateComputeDriver {
             atespace: self.config.atespace.clone(),
             name: name.clone(),
         };
-        let running = self
+        let Ok(read) = self
             .control
             .get_actor(ateapi::GetActorRequest {
                 actor: Some(actor.clone()),
             })
             .await
-            .map(|a| a.status.unwrap_or_default().state() == ateapi::ActorState::Running)
-            .unwrap_or(false);
-        if !running {
+        else {
+            return;
+        };
+        if read.status.unwrap_or_default().state() != ateapi::ActorState::Running {
             return;
         }
         tracing::info!(%name, "actor resumed behind the gateway's stop; suspending it again");
@@ -359,6 +376,7 @@ impl SubstrateComputeDriver {
                 actor: Some(actor),
                 options: Some(ateapi::SuspendOptions {
                     mode: ateapi::DurabilityMode::Synchronous as i32,
+                    uid: read.metadata.unwrap_or_default().uid,
                     ..Default::default()
                 }),
             })
@@ -581,6 +599,15 @@ async fn actor_uid(control: &dyn Control, atespace: &str, name: &str) -> Result<
         .metadata
         .map(|m| m.uid)
         .unwrap_or_default())
+}
+
+/// The resume guard: the actor the bundle is bound to, not a later one of
+/// the same name.
+fn resume_guard(uid: String) -> ateapi::resume_actor_request::Options {
+    ateapi::resume_actor_request::Options {
+        uid,
+        ..Default::default()
+    }
 }
 
 /// Reject empty identifiers up front so every RPC method shares one "must
@@ -954,7 +981,7 @@ impl ComputeDriver for SubstrateComputeDriver {
         control
             .resume_actor(ateapi::ResumeActorRequest {
                 actor: Some(actor_ref),
-                ..Default::default()
+                options: Some(resume_guard(actor_uid)),
             })
             .await?;
 
@@ -977,8 +1004,8 @@ impl ComputeDriver for SubstrateComputeDriver {
         require_launch_authentication(launch_authentication)?;
         let lock = self.actor_lock(&actor_name);
         let _held = lock.lock().await;
+        let uid = actor_uid(&*self.control, &self.config.atespace, &actor_name).await?;
         if let Some(sandbox) = &req.sandbox {
-            let uid = actor_uid(&*self.control, &self.config.atespace, &actor_name).await?;
             self.store_bundle(&actor_name, sandbox, launch_authentication, &uid)
                 .await?;
         }
@@ -990,7 +1017,7 @@ impl ComputeDriver for SubstrateComputeDriver {
                     atespace: self.config.atespace.clone(),
                     name: actor_name.clone(),
                 }),
-                ..Default::default()
+                options: Some(resume_guard(uid)),
             })
             .await;
         if let Err(status) = resumed {

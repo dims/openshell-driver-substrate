@@ -38,10 +38,15 @@ struct State {
     policies: BTreeSet<String>,
     uids: u64,
     golden: Golden,
-    failures: HashMap<&'static str, Status>,
+    /// RPC to the answers a test set for its next calls, oldest first.
+    failures: HashMap<&'static str, VecDeque<Status>>,
+    /// RPC to what a test does right before its next call.
+    hooks: HashMap<&'static str, Hook>,
     pages: VecDeque<ateapi::ListActorsResponse>,
     calls: Vec<String>,
 }
+
+type Hook = Box<dyn FnOnce(&FakeControl) + Send>;
 
 #[derive(Default)]
 pub struct FakeControl(Mutex<State>);
@@ -53,8 +58,28 @@ fn state_of(actor: &ateapi::Actor) -> ActorState {
         .map_or(ActorState::Unspecified, |s| s.state())
 }
 
+/// Each write of an actor adds 1 to its version (`../store/atepg/atepg.go:448`).
 fn set_state(actor: &mut ateapi::Actor, state: ActorState) {
     actor.status.get_or_insert_default().state = state as i32;
+    actor.metadata.get_or_insert_default().version += 1;
+}
+
+/// `ABORTED` for a guard the actor does not match. An empty uid and a zero
+/// version check nothing. `preconditions.go:43-52`, `../store/store.go:442-450`.
+fn check_guards(actor: &ateapi::Actor, uid: &str, version: i64) -> Result<(), Status> {
+    let metadata = actor.metadata.clone().unwrap_or_default();
+    let name = &metadata.name;
+    if !uid.is_empty() && uid != metadata.uid {
+        return Err(Status::aborted(format!(
+            "Actor {name} does not have uid {uid}"
+        )));
+    }
+    if version != 0 && version != metadata.version {
+        return Err(Status::aborted(format!(
+            "Actor {name} is not at version {version}, please retry"
+        )));
+    }
+    Ok(())
 }
 
 fn name_of(object: Option<&ateapi::ObjectRef>) -> String {
@@ -72,9 +97,14 @@ impl FakeControl {
 
     /// Record the call. The failure a test set for this RPC is its answer.
     fn call(&self, rpc: &'static str, subject: &str) -> Result<MutexGuard<'_, State>, Status> {
+        // The hook takes the lock itself.
+        let hook = self.state().hooks.remove(rpc);
+        if let Some(hook) = hook {
+            hook(self);
+        }
         let mut state = self.state();
         state.calls.push(format!("{rpc} {subject}"));
-        match state.failures.remove(rpc) {
+        match state.failures.get_mut(rpc).and_then(VecDeque::pop_front) {
             Some(status) => Err(status),
             None => Ok(state),
         }
@@ -85,9 +115,20 @@ impl FakeControl {
         std::mem::take(&mut self.state().calls)
     }
 
-    /// The next call of `rpc` fails with `status` and changes nothing.
+    /// The next call of `rpc` fails with `status` and changes nothing. A
+    /// second `fail_next` is for the call after that one.
     pub fn fail_next(&self, rpc: &'static str, status: Status) {
-        self.state().failures.insert(rpc, status);
+        self.state()
+            .failures
+            .entry(rpc)
+            .or_default()
+            .push_back(status);
+    }
+
+    /// `change` runs right before the next call of `rpc`: what another writer
+    /// does between a read and a write of the driver.
+    pub fn before(&self, rpc: &'static str, change: impl FnOnce(&Self) + Send + 'static) {
+        self.state().hooks.insert(rpc, Box::new(change));
     }
 
     pub fn set_golden(&self, golden: Golden) {
@@ -98,11 +139,15 @@ impl FakeControl {
         self.state().templates.contains_key(name)
     }
 
-    /// An actor that something other than the driver made.
+    /// An actor that something other than the driver made. It replaces an
+    /// actor of the same name, as a delete and a create do.
     pub fn add_actor(&self, name: &str, template: &str, state: ActorState) {
+        let mut fake = self.state();
+        fake.uids += 1;
         let mut actor = ateapi::Actor {
             metadata: Some(ateapi::ResourceMetadata {
                 name: name.to_string(),
+                uid: format!("uid-{}", fake.uids),
                 ..Default::default()
             }),
             actor_template: Some(ateapi::ObjectRef {
@@ -112,7 +157,7 @@ impl FakeControl {
             ..Default::default()
         };
         set_state(&mut actor, state);
-        self.state().actors.insert(name.to_string(), actor);
+        fake.actors.insert(name.to_string(), actor);
     }
 
     pub fn actor_state(&self, name: &str) -> Option<ActorState> {
@@ -297,8 +342,11 @@ impl Control for FakeControl {
 
     async fn resume_actor(&self, req: ateapi::ResumeActorRequest) -> Result<(), Status> {
         let name = name_of(req.actor.as_ref());
+        let options = req.options.unwrap_or_default();
         let mut state = self.call("ResumeActor", &name)?;
         let actor = state.actors.get_mut(&name).ok_or_else(|| no_actor(&name))?;
+        // workflow_resume.go:87
+        check_guards(actor, &options.uid, options.version)?;
         match state_of(actor) {
             // workflow_resume.go:91-93
             ActorState::Running => Ok(()),
@@ -315,8 +363,11 @@ impl Control for FakeControl {
 
     async fn suspend_actor(&self, req: ateapi::SuspendActorRequest) -> Result<(), Status> {
         let name = name_of(req.actor.as_ref());
+        let options = req.options.unwrap_or_default();
         let mut state = self.call("SuspendActor", &name)?;
         let actor = state.actors.get_mut(&name).ok_or_else(|| no_actor(&name))?;
+        // workflow_suspend.go:152
+        check_guards(actor, &options.uid, options.version)?;
         match state_of(actor) {
             // workflow_suspend.go:114-116
             ActorState::Suspended => Ok(()),
@@ -333,8 +384,11 @@ impl Control for FakeControl {
 
     async fn revert_actor(&self, req: ateapi::RevertActorRequest) -> Result<(), Status> {
         let name = name_of(req.actor.as_ref());
+        let options = req.options.unwrap_or_default();
         let mut state = self.call("RevertActor", &name)?;
         let actor = state.actors.get_mut(&name).ok_or_else(|| no_actor(&name))?;
+        // workflow_revert.go:129
+        check_guards(actor, &options.uid, options.version)?;
         match state_of(actor) {
             // workflow_revert.go:39-42
             ActorState::Running | ActorState::Crashed => {

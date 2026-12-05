@@ -115,12 +115,14 @@ upstream and what to fix first here.
    probes run only on an activation, so the next resume fails after 30 s
    instead; until then nothing but the worker pod log names the cause. The
    fix is `delete`.
-7. **No capacity handling, no retries.** `ResumeActor` returns
+7. **No capacity handling, one retry.** `ResumeActor` returns
    `ResourceExhausted` when no worker has room; `Aborted` comes back for a
-   concurrent operation or a version conflict. The driver retries neither and
-   does not queue. A `create` fails and the gateway compensates with
-   `delete_sandbox`; a `start` fails with that error. The silent 180 s wait on
-   a missing or full pool applies to the first create of a template only.
+   concurrent operation or a guard that does not match. A `stop` or a
+   `suspend` reads the actor and tries one more time after `Aborted`. The
+   driver retries nothing else and does not queue. A `create` fails and the
+   gateway compensates with `delete_sandbox`; a `start` fails with that
+   error. The silent 180 s wait on a missing or full pool applies to the
+   first create of a template only.
 8. **`suspend` and `stop` block on the upload.** `SuspendActor` runs with
    synchronous durability (`src/lib.rs`, `checkpoint`), so the RPC lasts as
    long as the checkpoint of the whole guest memory takes to reach the object
@@ -299,9 +301,9 @@ upstream and what to fix first here.
 
 ## Tests
 
-1. **CI runs no cluster.** `cargo test --lib` (45 tests; `src/sequences.rs`
-   runs the driver's sequences against an in-memory Substrate,
-   `src/fake.rs`), fmt, clippy, shellcheck and `py_compile`
+1. **CI runs no cluster.** `cargo test --lib` (`src/sequences.rs` runs the
+   driver's sequences against an in-memory Substrate, `src/fake.rs`), fmt,
+   clippy, shellcheck and `py_compile`
    (`.github/workflows/ci.yml`).
 2. **Untested in the unit tests:** the launch handler (401, 403, 204, 200,
    the generation and uid checks), `ActorJwtVerifier`, the per-actor lock,
