@@ -29,7 +29,7 @@ use openshell_core::proto::compute::v1::{
     WatchSandboxesDeletedEvent, WatchSandboxesEvent, WatchSandboxesRequest,
     WatchSandboxesSandboxEvent, compute_driver_server::ComputeDriver, watch_sandboxes_event,
 };
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status};
 
@@ -201,6 +201,8 @@ pub struct SubstrateComputeDriver {
     /// loops: one created and deleted between two polls is in no snapshot,
     /// and the gateway waits for its deleted event.
     deleting: broadcast::Sender<String>,
+    /// True from `close_watches` on.
+    closing: watch::Sender<bool>,
 }
 
 impl std::fmt::Debug for SubstrateComputeDriver {
@@ -225,7 +227,14 @@ impl SubstrateComputeDriver {
             bundles,
             locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             deleting: broadcast::channel(DELETING_CHANNEL_BUFFER).0,
+            closing: watch::channel(false).0,
         }
+    }
+
+    /// Ends every watch stream, for a server that drains its calls: a watch
+    /// stream ends only with its client, and the drain waits for it.
+    pub fn close_watches(&self) {
+        self.closing.send_replace(true);
     }
 
     fn actor_lock(&self, name: &str) -> Arc<Mutex<()>> {
@@ -1115,7 +1124,8 @@ impl ComputeDriver for SubstrateComputeDriver {
         let driver = self.clone();
         // Here and not in the task: a delete can end before the task runs.
         let mut deleting = self.deleting.subscribe();
-        tokio::spawn(async move {
+        let mut closing = self.closing.subscribe();
+        let poll = async move {
             let atespace = driver.config.atespace.clone();
             let mut prior: HashMap<String, DriverSandbox> = HashMap::new();
             loop {
@@ -1177,6 +1187,12 @@ impl ComputeDriver for SubstrateComputeDriver {
                 if sleep_or_closed(&tx).await {
                     return;
                 }
+            }
+        };
+        tokio::spawn(async move {
+            tokio::select! {
+                () = poll => {}
+                _ = closing.wait_for(|closing| *closing) => {}
             }
         });
 
