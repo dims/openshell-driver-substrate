@@ -8,12 +8,13 @@
 //! agent's container to the driver's key. That key is in the container's
 //! environment ([`KEY_ENV`]), so the driver takes a request from a holder of
 //! it only, and the key says which container sends the request. Each reader
-//! of a template has that key. The answer to [`Request::Ask`] is a [`Reply`]
-//! in a box from the driver's key to a key that the agent makes for the
-//! question: only the one that asked reads it, and the agent takes an answer
-//! from the driver only. The token says which actor asks, and the box names
-//! that actor and the container: an agent takes an answer for its own
-//! container only.
+//! of a template has that key, and it is the same in each actor: the box
+//! names the actor of the agent, and the driver takes it with the token of
+//! that actor only. The answer to [`Request::Ask`] is a [`Reply`] in a box
+//! from the driver's key to a key that the agent makes for the question:
+//! only the one that asked reads it, and the agent takes an answer from the
+//! driver only. That box names the actor of the token and the container: an
+//! agent takes an answer for its own container only.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -29,7 +30,7 @@ pub const PATH: &str = "/v1/agent";
 
 /// Each message carries it, and each side refuses another one. A change to
 /// the form of a message changes it.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// The variable in the environment of a container's first process that
 /// holds the key of its agent: the 64 hexadecimal digits of a [`SecretKey`].
@@ -82,22 +83,40 @@ pub enum Request {
     },
 }
 
+/// What the box of a request holds.
+#[derive(Serialize)]
+struct RequestOut<'a> {
+    actor: &'a str,
+    request: &'a Request,
+}
+
+#[derive(Deserialize)]
+struct RequestIn {
+    actor: String,
+    request: Request,
+}
+
 impl Request {
     /// The request in a box from the key of the agent's container to the
-    /// driver's key.
-    pub fn seal(&self, driver: &PublicKey, container: &SecretKey) -> Vec<u8> {
-        boxed(&encode(self), driver, container)
+    /// driver's key. The box names the uid of the agent's actor.
+    pub fn seal(&self, actor: &str, driver: &PublicKey, container: &SecretKey) -> Vec<u8> {
+        let out = RequestOut {
+            actor,
+            request: self,
+        };
+        boxed(&encode(&out), driver, container)
     }
 
-    /// The request in `sealed`, when a holder of the key `container` made
-    /// the box for the driver's key. Nothing for other bytes, and an error
-    /// for a message of another version.
+    /// The uid of the actor and the request in `sealed`, when a holder of
+    /// the key `container` made the box for the driver's key. Nothing for
+    /// other bytes, and an error for a message of another version.
     pub fn open(
         sealed: &[u8],
         container: &PublicKey,
         driver: &SecretKey,
-    ) -> Option<Result<Self, String>> {
-        unboxed(sealed, container, driver).map(|json| decode(&json))
+    ) -> Option<Result<(String, Self), String>> {
+        let json = unboxed(sealed, container, driver)?;
+        Some(decode(&json).map(|of: RequestIn| (of.actor, of.request)))
     }
 }
 
@@ -115,14 +134,14 @@ pub enum Reply {
 
 /// What the box of a reply holds.
 #[derive(Serialize)]
-struct To<'a> {
+struct ReplyOut<'a> {
     actor: &'a str,
     role: Role,
     reply: &'a Reply,
 }
 
 #[derive(Deserialize)]
-struct For {
+struct ReplyIn {
     actor: String,
     role: Role,
     reply: Reply,
@@ -139,12 +158,12 @@ impl Reply {
         question: &PublicKey,
         driver: &SecretKey,
     ) -> Vec<u8> {
-        let to = To {
+        let out = ReplyOut {
             actor,
             role,
             reply: self,
         };
-        boxed(&encode(&to), question, driver)
+        boxed(&encode(&out), question, driver)
     }
 
     /// The reply in `sealed`, when the driver made the box for the key of
@@ -158,7 +177,7 @@ impl Reply {
     ) -> Result<Self, String> {
         let json = unboxed(sealed, driver, question)
             .ok_or("the reply is not a box from the driver's key to the key of this question")?;
-        let of: For = decode(&json)?;
+        let of: ReplyIn = decode(&json)?;
         if (of.actor.as_str(), of.role) != (actor, role) {
             return Err(format!(
                 "the reply is for the {} container of actor {}",
@@ -439,7 +458,7 @@ mod tests {
         }
         // The key of a question too.
         let json = format!(
-            r#"{{"version":4,"body":{{"ask":{{"have":null,"key":"{}"}}}}}}"#,
+            r#"{{"version":5,"body":{{"ask":{{"have":null,"key":"{}"}}}}}}"#,
             LOW_ORDER[2]
         );
         let refused = decode::<Request>(json.as_bytes()).unwrap_err();
@@ -451,38 +470,48 @@ mod tests {
 
     #[test]
     fn the_form_of_each_message_is_fixed() {
-        let json = format!(r#"{{"version":4,"body":{{"ask":{{"have":null,"key":"{PUBLIC}"}}}}}}"#);
+        let json = format!(r#"{{"version":5,"body":{{"ask":{{"have":null,"key":"{PUBLIC}"}}}}}}"#);
         assert_eq!(String::from_utf8(encode(&ask())).unwrap(), json);
         assert_eq!(decode::<Request>(json.as_bytes()).unwrap(), ask());
+        let out = RequestOut {
+            actor: "u1",
+            request: &ask(),
+        };
+        assert_eq!(
+            String::from_utf8(encode(&out)).unwrap(),
+            format!(
+                r#"{{"version":5,"body":{{"actor":"u1","request":{{"ask":{{"have":null,"key":"{PUBLIC}"}}}}}}}}"#
+            )
+        );
 
         let failed = Request::Failed {
             generation: Some("7".to_string()),
             text: "the child ended with status 1".to_string(),
         };
-        let json = r#"{"version":4,"body":{"failed":{"generation":"7","text":"the child ended with status 1"}}}"#;
+        let json = r#"{"version":5,"body":{"failed":{"generation":"7","text":"the child ended with status 1"}}}"#;
         assert_eq!(String::from_utf8(encode(&failed)).unwrap(), json);
         assert_eq!(decode::<Request>(json.as_bytes()).unwrap(), failed);
 
         let boxed = |reply: &Reply| {
-            let to = To {
+            let out = ReplyOut {
                 actor: "u1",
                 role: Role::Sandbox,
                 reply,
             };
-            String::from_utf8(encode(&to)).unwrap()
+            String::from_utf8(encode(&out)).unwrap()
         };
         assert_eq!(
             boxed(&keep()),
-            r#"{"version":4,"body":{"actor":"u1","role":"sandbox","reply":{"keep":"7"}}}"#
+            r#"{"version":5,"body":{"actor":"u1","role":"sandbox","reply":{"keep":"7"}}}"#
         );
         assert_eq!(
             boxed(&Reply::Wait),
-            r#"{"version":4,"body":{"actor":"u1","role":"sandbox","reply":"wait"}}"#
+            r#"{"version":5,"body":{"actor":"u1","role":"sandbox","reply":"wait"}}"#
         );
         assert_eq!(
             boxed(&Reply::Run(manifest())),
             concat!(
-                r#"{"version":4,"body":{"actor":"u1","role":"sandbox","reply":{"run":{"generation":"7","#,
+                r#"{"version":5,"body":{"actor":"u1","role":"sandbox","reply":{"run":{"generation":"7","#,
                 r#""files":[{"path":"/tmp/openshell-supervisor/auth.json","mode":384,"data":"a token"}],"#,
                 r#""env":{"OPENSHELL_LOG_LEVEL":"info"},"argv":["/openshell-supervisor"],"#,
                 r#""wait_listen":"169.254.17.2:17777","stop_grace_secs":10}}}}"#
@@ -492,16 +521,16 @@ mod tests {
 
     #[test]
     fn a_message_of_another_version_is_refused() {
-        // A request of version 3 has the form of this version.
-        let json = format!(r#"{{"version":3,"body":{{"ask":{{"have":null,"key":"{PUBLIC}"}}}}}}"#);
+        // A request of version 4 has the form of this version.
+        let json = format!(r#"{{"version":4,"body":{{"ask":{{"have":null,"key":"{PUBLIC}"}}}}}}"#);
         assert_eq!(
             decode::<Request>(json.as_bytes()).unwrap_err(),
-            "the message has version 3 and this side has version 4"
+            "the message has version 4 and this side has version 5"
         );
         // The body of a later version can have another form.
         assert_eq!(
-            decode::<Request>(br#"{"version":5,"body":[]}"#).unwrap_err(),
-            "the message has version 5 and this side has version 4"
+            decode::<Request>(br#"{"version":6,"body":[]}"#).unwrap_err(),
+            "the message has version 6 and this side has version 5"
         );
         assert!(decode::<Request>(br#"{"body":"keep"}"#).is_err());
     }
@@ -522,10 +551,10 @@ mod tests {
             text: "no child".to_string(),
         };
         for request in [ask(), failed] {
-            let sealed = request.seal(&driver.public(), &container);
+            let sealed = request.seal("u1", &driver.public(), &container);
             assert_eq!(
                 Request::open(&sealed, &container.public(), &driver),
-                Some(Ok(request.clone()))
+                Some(Ok(("u1".to_string(), request.clone())))
             );
             // The key of another container, and another driver.
             assert_eq!(Request::open(&sealed, &other.public(), &driver), None);
@@ -537,11 +566,11 @@ mod tests {
             );
         }
         // An agent of another version has the key of its container.
-        let sealed = boxed(br#"{"version":3,"body":[]}"#, &driver.public(), &container);
+        let sealed = boxed(br#"{"version":4,"body":[]}"#, &driver.public(), &container);
         assert_eq!(
             Request::open(&sealed, &container.public(), &driver),
             Some(Err(
-                "the message has version 3 and this side has version 4".to_string()
+                "the message has version 4 and this side has version 5".to_string()
             ))
         );
     }
@@ -600,7 +629,7 @@ mod tests {
     fn a_changed_or_cut_box_does_not_open() {
         let (driver, question, container) = keys();
         let reply = keep().seal("u1", SANDBOX, &question.public(), &driver);
-        let request = ask().seal(&driver.public(), &container);
+        let request = ask().seal("u1", &driver.public(), &container);
         let opens = |sealed: &[u8], reply: bool| {
             if reply {
                 Reply::open(sealed, &driver.public(), &question, "u1", SANDBOX).is_ok()
