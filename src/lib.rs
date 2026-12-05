@@ -701,6 +701,20 @@ fn validate_substrate_sandbox(
             "the substrate driver does not support template.platform_config",
         ));
     }
+    // The limits are the size of the micro-VM. An actor template has no
+    // field for a request.
+    if let Some(resources) = template.resources.as_ref() {
+        if !resources.cpu_request.trim().is_empty() {
+            return Err(Status::failed_precondition(
+                "the substrate driver does not support resources.requests.cpu",
+            ));
+        }
+        if !resources.memory_request.trim().is_empty() {
+            return Err(Status::failed_precondition(
+                "the substrate driver does not support resources.requests.memory",
+            ));
+        }
+    }
     template::resources_for(sandbox, config)
         .map_err(|err| Status::invalid_argument(err.to_string()))?;
     Ok(())
@@ -839,7 +853,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             gateway_manages_lifecycle: false,
             supports_sandbox_authentication: false,
             driver_reports_runtime_readiness: false,
-            // Limits go into the ActorTemplate; requests are ignored.
+            // Limits go into the ActorTemplate; validate refuses a request.
             resource_capabilities: Some(ResourceCapabilities {
                 cpu: Some(CpuResourceCapabilities {
                     limit_supported: true,
@@ -1329,7 +1343,8 @@ mod tests {
     #[test]
     fn validate_rejects_what_substrate_cannot_run() {
         use openshell_core::proto::compute::v1::{
-            DriverSandboxSpec, DriverSandboxTemplate, GpuResourceRequirements, ResourceRequirements,
+            DriverResourceRequirements, DriverSandboxSpec, DriverSandboxTemplate,
+            GpuResourceRequirements, ResourceRequirements,
         };
         let config = SubstrateComputeConfig::default();
         let sandbox = |image: &str, edit: fn(&mut DriverSandboxSpec)| {
@@ -1375,6 +1390,25 @@ mod tests {
                 sandbox("img@sha256:abc", |s| {
                     s.template.as_mut().unwrap().platform_config = Some(prost_types::Struct {
                         fields: [("runtime_class_name".to_string(), Default::default())].into(),
+                    })
+                }),
+            ),
+            (
+                "resources.requests.cpu",
+                sandbox("img@sha256:abc", |s| {
+                    s.template.as_mut().unwrap().resources = Some(DriverResourceRequirements {
+                        cpu_request: "500m".to_string(),
+                        cpu_limit: "1".to_string(),
+                        ..Default::default()
+                    })
+                }),
+            ),
+            (
+                "resources.requests.memory",
+                sandbox("img@sha256:abc", |s| {
+                    s.template.as_mut().unwrap().resources = Some(DriverResourceRequirements {
+                        memory_request: "256Mi".to_string(),
+                        ..Default::default()
                     })
                 }),
             ),
