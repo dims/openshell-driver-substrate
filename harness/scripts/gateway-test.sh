@@ -176,11 +176,13 @@ step "a Substrate-side resume behind a stop: no agent gets a launch, the gateway
 os sandbox stop alice || fail stop; wait_phase alice Stopped 60 || fail "stop phase"
 # Substrate ends the resume when its wakeup probe gives up, after 2 minutes.
 kubectl-ate resume actor -a "$ATESPACE" "${ID[alice]}" > "$TMP/resume.out" 2>&1 & RESUME=$!
-while kill -0 "$RESUME" 2>/dev/null; do
+for ((i = 0; i < 90; i++)); do
+  kill -0 "$RESUME" 2>/dev/null || break
   ph=$(getj alice | jq -r '.phase // empty')
   [ "$ph" = Stopped ] || fail "the gateway shows '$ph' during a resume it did not ask for"
   sleep 2
 done
+kill "$RESUME" 2>/dev/null && fail "the resume did not end in 90 reads of the phase"
 wait "$RESUME" && fail "a resume that the gateway did not ask for started the sandbox"
 grep -q 'wakeup probe' "$TMP/resume.out" || fail "the resume failed for another reason: $(cat "$TMP/resume.out")"
 wait_actor alice ACTOR_STATE_CRASHED 30 || fail "the actor is not crashed after the resume"
