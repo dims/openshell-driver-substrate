@@ -198,6 +198,19 @@ fn command(driver: &Driver, role: &str, probe_port: u16) -> Command {
         .args(["--dns", "127.0.0.1:53"])
         .args(["--probe-port", &probe_port.to_string()])
         .env(wire::KEY_ENV, driver.agent.hex());
+    // macOS makes a new socket close-on-exec in a second step. One that
+    // another test makes during the fork would stay open in the agent, and a
+    // listener of `free_port` there takes the probe requests of that test.
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: fcntl is async-signal-safe and takes integers.
+    unsafe {
+        command.pre_exec(|| {
+            for fd in 3..libc::getdtablesize() {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
     command
 }
 
