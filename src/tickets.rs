@@ -1,0 +1,311 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the driver holds for the agents of each actor: the launch of a
+//! start that is under way, and why a container has no child. All of it is
+//! in memory. A start has an end, so a ticket needs no clock: the driver
+//! puts it before `ResumeActor` and ends it when the call returns.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use wire::{PublicKey, Reply, Role};
+
+use crate::plan::Launch;
+
+#[derive(Default)]
+pub struct Tickets {
+    /// By actor name.
+    actors: Mutex<HashMap<String, Actor>>,
+}
+
+struct Actor {
+    /// A token of an earlier actor of the name gets nothing.
+    uid: String,
+    ticket: Option<Ticket>,
+    /// The first report since the last start.
+    failed: Option<String>,
+}
+
+struct Ticket {
+    launch: Launch,
+    /// The key that took each part. A part goes to one key, so a second
+    /// holder of the actor's token gets none, and the start fails.
+    supervisor: Option<PublicKey>,
+    sandbox: Option<PublicKey>,
+    /// The supervisor of the launch listens. The sandbox dials it at its start.
+    supervisor_has: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Answer {
+    Reply(Reply),
+    /// No start of the actor is under way.
+    NoTicket,
+    /// The token is of another actor of the name.
+    OtherActor,
+    Refused(&'static str),
+}
+
+impl Tickets {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Actor>> {
+        self.actors.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A start of the actor is under way with `launch`.
+    pub fn put(&self, name: &str, uid: &str, launch: Launch) {
+        let actor = Actor {
+            uid: uid.to_string(),
+            ticket: Some(Ticket {
+                launch,
+                supervisor: None,
+                sandbox: None,
+                supervisor_has: false,
+            }),
+            failed: None,
+        };
+        self.lock().insert(name.to_string(), actor);
+    }
+
+    /// The start with `generation` is over.
+    pub fn end(&self, name: &str, generation: &str) {
+        if let Some(actor) = self.lock().get_mut(name) {
+            actor
+                .ticket
+                .take_if(|ticket| ticket.launch.generation == generation);
+        }
+    }
+
+    /// The actor is deleted.
+    pub fn forget(&self, name: &str) {
+        self.lock().remove(name);
+    }
+
+    /// The answer to the agent of `role`, which runs generation `have` and
+    /// opens a reply with `key`.
+    pub fn ask(
+        &self,
+        name: &str,
+        uid: &str,
+        role: Role,
+        have: Option<&str>,
+        key: &PublicKey,
+    ) -> Answer {
+        let mut actors = self.lock();
+        let Some(actor) = actors.get_mut(name) else {
+            return Answer::NoTicket;
+        };
+        if actor.uid != uid {
+            return Answer::OtherActor;
+        }
+        let Some(ticket) = &mut actor.ticket else {
+            return Answer::NoTicket;
+        };
+        // One start is one try: its tokens are in a process that ended.
+        if actor.failed.is_some() {
+            return Answer::Refused("a container of this start has no child");
+        }
+        let (holder, manifest) = match role {
+            Role::Supervisor => (&mut ticket.supervisor, &ticket.launch.supervisor),
+            Role::Sandbox if !ticket.supervisor_has => return Answer::Reply(Reply::Wait),
+            Role::Sandbox => (&mut ticket.sandbox, &ticket.launch.sandbox),
+        };
+        if holder.as_ref().is_some_and(|first| first != key) {
+            return Answer::Refused("this part of the start went to another key");
+        }
+        if holder.is_some() && have == Some(ticket.launch.generation.as_str()) {
+            if role == Role::Supervisor {
+                ticket.supervisor_has = true;
+            }
+            return Answer::Reply(Reply::Keep);
+        }
+        // Again to the same key: its first reply can be lost.
+        *holder = Some(key.clone());
+        Answer::Reply(Reply::Run(manifest.clone()))
+    }
+
+    /// A container of the actor has no child. False for a token of another
+    /// actor of the name.
+    pub fn report(&self, name: &str, uid: &str, text: String) -> bool {
+        let mut actors = self.lock();
+        let actor = actors.entry(name.to_string()).or_insert_with(|| Actor {
+            uid: uid.to_string(),
+            ticket: None,
+            failed: None,
+        });
+        if actor.uid != uid {
+            return false;
+        }
+        actor.failed.get_or_insert(text);
+        true
+    }
+
+    /// Why a container of the actor has no child, when an agent said so
+    /// after the last start began.
+    #[must_use]
+    pub fn failed(&self, name: &str, uid: &str) -> Option<String> {
+        let actors = self.lock();
+        let actor = actors.get(name).filter(|actor| actor.uid == uid)?;
+        actor.failed.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use wire::{Manifest, SecretKey};
+
+    use super::*;
+
+    fn manifest(generation: &str, program: &str) -> Manifest {
+        Manifest {
+            generation: generation.to_string(),
+            files: Vec::new(),
+            env: BTreeMap::new(),
+            argv: vec![program.to_string()],
+            wait_listen: None,
+            stop_grace_secs: 10,
+        }
+    }
+
+    fn launch(generation: &str) -> Launch {
+        Launch {
+            generation: generation.to_string(),
+            supervisor: manifest(generation, "supervisor"),
+            sandbox: manifest(generation, "sandbox"),
+        }
+    }
+
+    fn key() -> PublicKey {
+        SecretKey::generate().public()
+    }
+
+    fn run(generation: &str, program: &str) -> Answer {
+        Answer::Reply(Reply::Run(manifest(generation, program)))
+    }
+
+    const KEEP: Answer = Answer::Reply(Reply::Keep);
+    const WAIT: Answer = Answer::Reply(Reply::Wait);
+
+    #[test]
+    fn the_sandbox_gets_its_part_after_the_supervisor_runs_its_own() {
+        let (tickets, supervisor, sandbox) = (Tickets::default(), key(), key());
+        tickets.put("a", "u1", launch("g2"));
+        let ask = |role, have, key| tickets.ask("a", "u1", role, have, key);
+
+        assert_eq!(ask(Role::Sandbox, Some("g1"), &sandbox), WAIT);
+        assert_eq!(
+            ask(Role::Supervisor, Some("g1"), &supervisor),
+            run("g2", "supervisor")
+        );
+        // The supervisor has its part and does not listen yet.
+        assert_eq!(ask(Role::Sandbox, None, &sandbox), WAIT);
+        assert_eq!(ask(Role::Supervisor, Some("g2"), &supervisor), KEEP);
+        assert_eq!(ask(Role::Sandbox, None, &sandbox), run("g2", "sandbox"));
+        assert_eq!(ask(Role::Sandbox, Some("g2"), &sandbox), KEEP);
+        assert_eq!(ask(Role::Supervisor, Some("g2"), &supervisor), KEEP);
+    }
+
+    #[test]
+    fn a_part_goes_to_its_first_key_only() {
+        let (tickets, first, second) = (Tickets::default(), key(), key());
+        tickets.put("a", "u1", launch("g1"));
+        let ask = |role, have, key| tickets.ask("a", "u1", role, have, key);
+        let refused = Answer::Refused("this part of the start went to another key");
+
+        assert_eq!(ask(Role::Supervisor, None, &first), run("g1", "supervisor"));
+        // The first reply was lost.
+        assert_eq!(ask(Role::Supervisor, None, &first), run("g1", "supervisor"));
+        assert_eq!(ask(Role::Supervisor, None, &second), refused);
+        assert_eq!(ask(Role::Supervisor, Some("g1"), &second), refused);
+        // The refused key did not make the supervisor run.
+        assert_eq!(ask(Role::Sandbox, None, &second), WAIT);
+
+        assert_eq!(ask(Role::Supervisor, Some("g1"), &first), KEEP);
+        assert_eq!(ask(Role::Sandbox, None, &second), run("g1", "sandbox"));
+        assert_eq!(ask(Role::Sandbox, None, &first), refused);
+    }
+
+    #[test]
+    fn a_key_that_took_no_part_keeps_nothing() {
+        let (tickets, key) = (Tickets::default(), key());
+        tickets.put("a", "u1", launch("g1"));
+        assert_eq!(
+            tickets.ask("a", "u1", Role::Supervisor, Some("g1"), &key),
+            run("g1", "supervisor")
+        );
+        assert_eq!(tickets.ask("a", "u1", Role::Sandbox, None, &key), WAIT);
+    }
+
+    #[test]
+    fn a_start_with_a_failed_container_gives_no_part() {
+        let (tickets, key) = (Tickets::default(), key());
+        tickets.put("a", "u1", launch("g1"));
+        assert_eq!(tickets.failed("a", "u1"), None);
+        assert!(tickets.report("a", "u1", "the child ended".to_string()));
+        assert!(tickets.report("a", "u1", "a later text".to_string()));
+        assert_eq!(tickets.failed("a", "u1").unwrap(), "the child ended");
+        assert_eq!(
+            tickets.ask("a", "u1", Role::Supervisor, None, &key),
+            Answer::Refused("a container of this start has no child")
+        );
+
+        tickets.put("a", "u1", launch("g2"));
+        assert_eq!(tickets.failed("a", "u1"), None);
+        assert_eq!(
+            tickets.ask("a", "u1", Role::Supervisor, None, &key),
+            run("g2", "supervisor")
+        );
+    }
+
+    #[test]
+    fn a_token_of_another_actor_of_the_name_gets_nothing() {
+        let (tickets, key) = (Tickets::default(), key());
+        tickets.put("a", "u2", launch("g1"));
+        assert_eq!(
+            tickets.ask("a", "u1", Role::Supervisor, None, &key),
+            Answer::OtherActor
+        );
+        assert!(!tickets.report("a", "u1", "the child ended".to_string()));
+        assert_eq!(tickets.failed("a", "u2"), None);
+        assert_eq!(tickets.failed("a", "u1"), None);
+        assert!(tickets.report("a", "u2", "no child".to_string()));
+        assert_eq!(tickets.failed("a", "u1"), None);
+        tickets.put("a", "u2", launch("g1"));
+        // The other token took no part.
+        assert_eq!(
+            tickets.ask("a", "u2", Role::Supervisor, None, &key),
+            run("g1", "supervisor")
+        );
+    }
+
+    #[test]
+    fn a_ticket_is_there_from_the_put_to_the_end_of_its_start() {
+        let (tickets, key) = (Tickets::default(), key());
+        let ask = || tickets.ask("a", "u1", Role::Supervisor, None, &key);
+        assert_eq!(ask(), Answer::NoTicket);
+
+        tickets.put("a", "u1", launch("g2"));
+        // The end of an earlier start of the actor.
+        tickets.end("a", "g1");
+        assert_eq!(ask(), run("g2", "supervisor"));
+        tickets.end("a", "g2");
+        assert_eq!(ask(), Answer::NoTicket);
+    }
+
+    #[test]
+    fn a_report_stays_after_the_start_and_goes_with_the_actor() {
+        let tickets = Tickets::default();
+        tickets.put("a", "u1", launch("g1"));
+        tickets.end("a", "g1");
+        assert!(tickets.report("a", "u1", "the child ended".to_string()));
+        assert_eq!(tickets.failed("a", "u1").unwrap(), "the child ended");
+        // The driver started again and holds nothing for the actor.
+        assert!(tickets.report("b", "u7", "no child".to_string()));
+        assert_eq!(tickets.failed("b", "u7").unwrap(), "no child");
+
+        tickets.forget("a");
+        assert_eq!(tickets.failed("a", "u1"), None);
+    }
+}
