@@ -1088,10 +1088,11 @@ impl ComputeDriver for SubstrateComputeDriver {
         // polling ListActors and diffing snapshots.
         let (tx, rx) = mpsc::channel(WATCH_CHANNEL_BUFFER);
         let driver = self.clone();
+        // Here and not in the task: a delete can end before the task runs.
+        let mut deleting = self.deleting.subscribe();
         tokio::spawn(async move {
             let atespace = driver.config.atespace.clone();
             let mut prior: HashMap<String, DriverSandbox> = HashMap::new();
-            let mut deleting = driver.deleting.subscribe();
             loop {
                 if tx.is_closed() {
                     return;

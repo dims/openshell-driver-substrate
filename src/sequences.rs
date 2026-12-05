@@ -625,6 +625,18 @@ async fn watch_reports_the_delete_of_a_sandbox_that_no_poll_saw() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn watch_reports_a_delete_that_ends_before_its_first_poll() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let mut events = f.watch().await;
+    f.delete("s1").await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        Payload::Deleted(deleted) if deleted.sandbox_id == "s1"
+    ));
+}
+
+#[tokio::test(start_paused = true)]
 async fn watch_suspends_again_an_actor_resumed_behind_the_gateways_stop() {
     let f = fixture();
     f.create("s1").await.unwrap();
