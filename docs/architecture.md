@@ -142,7 +142,8 @@ reflection, and the launch endpoint.
 | `delete_workspace` | No-op. |
 | `authenticate_sandbox` | Unimplemented. |
 
-One `Control` channel is dialed lazily and reused. An interceptor adds
+One `Control` channel connects at the first call and again after a lost
+connection; the TLS files are read once, at startup. An interceptor adds
 `Authorization: Bearer` from a token file read for every call, so a
 rotated projected token needs no restart. TLS is on when a CA bundle is
 configured; a client certificate is optional and must come as a pair. A stop,

@@ -123,7 +123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         client_key_path: args.api_tls_key,
         tls_server_name: args.api_tls_server_name,
         bearer_token_path: args.api_bearer_token_path,
-    });
+    })?;
     let driver = SubstrateComputeDriver::new(
         SubstrateComputeConfig {
             atespace: args.atespace,

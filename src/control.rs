@@ -4,10 +4,9 @@
 //! The `ateapi.Control` calls the driver makes, and the client that makes
 //! them against ate-api-server.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::sync::Mutex;
 use tonic::metadata::MetadataValue;
 use tonic::service::{Interceptor, interceptor::InterceptedService};
 use tonic::transport::{Channel, Endpoint};
@@ -103,153 +102,121 @@ impl Interceptor for AuthInterceptor {
 type ControlClient =
     ateapi::control_client::ControlClient<InterceptedService<Channel, AuthInterceptor>>;
 
-/// `Control` on a channel to `ate-api-server`. The channel is dialed at the
-/// first call and reused: tonic's `Channel` is cheap to clone and multiplexes
-/// RPCs.
+/// `Control` on a channel to `ate-api-server`. The channel connects at the
+/// first call, and again after it loses the connection.
 pub struct ApiControl {
-    config: ApiConfig,
-    channel: Mutex<Option<Channel>>,
+    channel: Channel,
+    bearer_token_path: Option<PathBuf>,
 }
 
 impl ApiControl {
-    #[must_use]
-    pub fn new(config: ApiConfig) -> Self {
-        Self {
-            config,
-            channel: Mutex::new(None),
+    /// Reads the TLS files and dials nothing. Needs a tokio runtime.
+    pub fn new(config: ApiConfig) -> Result<Self, SubstrateDriverError> {
+        let tls = load_tls_config(&config)?;
+        let invalid = |source| SubstrateDriverError::InvalidEndpoint {
+            endpoint: config.endpoint.clone(),
+            source,
+        };
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        let mut endpoint =
+            Endpoint::from_shared(format!("{scheme}://{}", config.endpoint)).map_err(invalid)?;
+        if let Some(tls) = tls {
+            endpoint = endpoint.tls_config(tls).map_err(invalid)?;
         }
+        Ok(Self {
+            channel: endpoint.connect_lazy(),
+            bearer_token_path: config.bearer_token_path,
+        })
     }
 
     /// A client for one call, with the bearer token as the file has it now.
     async fn client(&self) -> Result<ControlClient, SubstrateDriverError> {
-        let auth = self.load_auth_interceptor().await?;
-
-        let mut guard = self.channel.lock().await;
-        if let Some(ch) = guard.as_ref() {
-            return Ok(ateapi::control_client::ControlClient::with_interceptor(
-                ch.clone(),
-                auth,
-            ));
-        }
-
-        let endpoint_str = self.config.endpoint.clone();
-        let tls = self.load_tls_config().await?;
-        let scheme = if tls.is_some() { "https" } else { "http" };
-        let endpoint = format!("{scheme}://{endpoint_str}");
-        let mut ep = Endpoint::from_shared(endpoint).map_err(|source| {
-            SubstrateDriverError::InvalidEndpoint {
-                endpoint: endpoint_str.clone(),
-                source,
-            }
-        })?;
-        if let Some(tls_cfg) = tls {
-            ep = ep
-                .tls_config(tls_cfg)
-                .map_err(|source| SubstrateDriverError::Connect {
-                    endpoint: endpoint_str.clone(),
-                    source,
-                })?;
-        }
-        let channel = ep
-            .connect()
-            .await
-            .map_err(|source| SubstrateDriverError::Connect {
-                endpoint: endpoint_str,
-                source,
-            })?;
-
-        let client = ateapi::control_client::ControlClient::with_interceptor(channel.clone(), auth);
-        *guard = Some(channel);
-        Ok(client)
+        let auth = load_auth_interceptor(self.bearer_token_path.as_deref()).await?;
+        Ok(ateapi::control_client::ControlClient::with_interceptor(
+            self.channel.clone(),
+            auth,
+        ))
     }
+}
 
-    async fn load_auth_interceptor(&self) -> Result<AuthInterceptor, SubstrateDriverError> {
-        let Some(path) = self.config.bearer_token_path.as_ref() else {
-            return Ok(AuthInterceptor { bearer: None });
-        };
-        let raw = tokio::fs::read_to_string(path).await.map_err(|source| {
-            SubstrateDriverError::CredentialFile {
-                path: path.display().to_string(),
-                source,
-            }
-        })?;
-        // Kubernetes projected SA tokens carry a trailing newline that
-        // bearer-token validators reject; strip it once here.
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+async fn load_auth_interceptor(
+    path: Option<&Path>,
+) -> Result<AuthInterceptor, SubstrateDriverError> {
+    let Some(path) = path else {
+        return Ok(AuthInterceptor { bearer: None });
+    };
+    let raw = tokio::fs::read_to_string(path).await.map_err(|source| {
+        SubstrateDriverError::CredentialFile {
+            path: path.display().to_string(),
+            source,
+        }
+    })?;
+    // Kubernetes projected SA tokens carry a trailing newline that
+    // bearer-token validators reject; strip it once here.
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SubstrateDriverError::CredentialFile {
+            path: path.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bearer token file is empty",
+            ),
+        });
+    }
+    Ok(AuthInterceptor {
+        bearer: Some(Arc::new(trimmed.to_string())),
+    })
+}
+
+fn load_tls_config(
+    cfg: &ApiConfig,
+) -> Result<Option<tonic::transport::ClientTlsConfig>, SubstrateDriverError> {
+    let read = |path: &PathBuf| {
+        std::fs::read(path).map_err(|source| SubstrateDriverError::CredentialFile {
+            path: path.display().to_string(),
+            source,
+        })
+    };
+    let Some(ca_path) = cfg.tls_ca_path.as_ref() else {
+        if cfg.client_cert_path.is_some()
+            || cfg.client_key_path.is_some()
+            || cfg.tls_server_name.is_some()
+        {
             return Err(SubstrateDriverError::CredentialFile {
-                path: path.display().to_string(),
+                path: String::from("api_tls_ca_path"),
                 source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "bearer token file is empty",
+                    std::io::ErrorKind::InvalidInput,
+                    "a client certificate or a TLS server name needs api_tls_ca_path; without it the driver dials plaintext",
                 ),
             });
         }
-        Ok(AuthInterceptor {
-            bearer: Some(Arc::new(trimmed.to_string())),
-        })
-    }
+        return Ok(None);
+    };
+    let mut tls = tonic::transport::ClientTlsConfig::new()
+        .ca_certificate(tonic::transport::Certificate::from_pem(read(ca_path)?));
 
-    async fn load_tls_config(
-        &self,
-    ) -> Result<Option<tonic::transport::ClientTlsConfig>, SubstrateDriverError> {
-        let cfg = &self.config;
-        let Some(ca_path) = cfg.tls_ca_path.as_ref() else {
-            if cfg.client_cert_path.is_some()
-                || cfg.client_key_path.is_some()
-                || cfg.tls_server_name.is_some()
-            {
-                return Err(SubstrateDriverError::CredentialFile {
-                    path: String::from("api_tls_ca_path"),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "a client certificate or a TLS server name needs api_tls_ca_path; without it the driver dials plaintext",
-                    ),
-                });
-            }
-            return Ok(None);
-        };
-        let ca_pem = tokio::fs::read(ca_path).await.map_err(|source| {
-            SubstrateDriverError::CredentialFile {
-                path: ca_path.display().to_string(),
-                source,
-            }
-        })?;
-        let mut tls = tonic::transport::ClientTlsConfig::new()
-            .ca_certificate(tonic::transport::Certificate::from_pem(ca_pem));
-
-        match (cfg.client_cert_path.as_ref(), cfg.client_key_path.as_ref()) {
-            (Some(cert), Some(key)) => {
-                let cert_pem = tokio::fs::read(cert).await.map_err(|source| {
-                    SubstrateDriverError::CredentialFile {
-                        path: cert.display().to_string(),
-                        source,
-                    }
-                })?;
-                let key_pem = tokio::fs::read(key).await.map_err(|source| {
-                    SubstrateDriverError::CredentialFile {
-                        path: key.display().to_string(),
-                        source,
-                    }
-                })?;
-                tls = tls.identity(tonic::transport::Identity::from_pem(cert_pem, key_pem));
-            }
-            (Some(_), None) | (None, Some(_)) => {
-                return Err(SubstrateDriverError::CredentialFile {
-                    path: String::from("api_client_cert_path + api_client_key_path"),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "both mTLS client cert and key must be set together",
-                    ),
-                });
-            }
-            (None, None) => {}
+    match (cfg.client_cert_path.as_ref(), cfg.client_key_path.as_ref()) {
+        (Some(cert), Some(key)) => {
+            tls = tls.identity(tonic::transport::Identity::from_pem(
+                read(cert)?,
+                read(key)?,
+            ));
         }
-        if let Some(name) = cfg.tls_server_name.as_deref() {
-            tls = tls.domain_name(name);
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(SubstrateDriverError::CredentialFile {
+                path: String::from("api_client_cert_path + api_client_key_path"),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "both mTLS client cert and key must be set together",
+                ),
+            });
         }
-        Ok(Some(tls))
+        (None, None) => {}
     }
+    if let Some(name) = cfg.tls_server_name.as_deref() {
+        tls = tls.domain_name(name);
+    }
+    Ok(Some(tls))
 }
 
 #[tonic::async_trait]
@@ -338,15 +305,39 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn load_tls_config_none_when_unconfigured() {
-        let api = ApiControl::new(ApiConfig::default());
-        assert!(api.load_tls_config().await.unwrap().is_none());
+    async fn new_dials_nothing_and_a_call_reports_the_refused_connection() {
+        // Port 1 on loopback refuses the connection.
+        let api = ApiControl::new(ApiConfig {
+            endpoint: "127.0.0.1:1".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let status = api
+            .get_actor(ateapi::GetActorRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+    }
+
+    #[tokio::test]
+    async fn new_rejects_an_endpoint_that_is_no_authority() {
+        let err = ApiControl::new(ApiConfig {
+            endpoint: "not an endpoint".to_string(),
+            ..Default::default()
+        })
+        .err()
+        .unwrap();
+        assert!(matches!(err, SubstrateDriverError::InvalidEndpoint { .. }));
+    }
+
+    #[test]
+    fn load_tls_config_none_when_unconfigured() {
+        assert!(load_tls_config(&ApiConfig::default()).unwrap().is_none());
     }
 
     #[tokio::test]
     async fn auth_interceptor_none_when_no_token_path() {
-        let api = ApiControl::new(ApiConfig::default());
-        let interceptor = api.load_auth_interceptor().await.unwrap();
+        let interceptor = load_auth_interceptor(None).await.unwrap();
         assert!(interceptor.bearer.is_none());
     }
 
@@ -357,11 +348,7 @@ mod tests {
         let token_path = dir.path().join("token");
         let mut f = std::fs::File::create(&token_path).unwrap();
         writeln!(f, "eyJhbGciOiJSUzI1NiJ9.payload.sig").unwrap();
-        let api = ApiControl::new(ApiConfig {
-            bearer_token_path: Some(token_path),
-            ..Default::default()
-        });
-        let interceptor = api.load_auth_interceptor().await.unwrap();
+        let interceptor = load_auth_interceptor(Some(&token_path)).await.unwrap();
         let token = interceptor.bearer.as_deref().unwrap();
         assert_eq!(token, "eyJhbGciOiJSUzI1NiJ9.payload.sig");
     }
@@ -371,11 +358,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let token_path = dir.path().join("token");
         std::fs::write(&token_path, "   \n  \n").unwrap();
-        let api = ApiControl::new(ApiConfig {
-            bearer_token_path: Some(token_path),
-            ..Default::default()
-        });
-        let err = api.load_auth_interceptor().await.unwrap_err();
+        let err = load_auth_interceptor(Some(&token_path)).await.unwrap_err();
         assert!(matches!(err, SubstrateDriverError::CredentialFile { .. }));
     }
 
@@ -399,25 +382,28 @@ mod tests {
         assert!(req.metadata().get("authorization").is_none());
     }
 
-    #[tokio::test]
-    async fn load_tls_config_rejects_tls_settings_without_a_ca() {
-        let api = ApiControl::new(ApiConfig {
+    #[test]
+    fn load_tls_config_rejects_tls_settings_without_a_ca() {
+        let err = load_tls_config(&ApiConfig {
             tls_server_name: Some("api.ate-system.svc".to_string()),
             ..Default::default()
-        });
-        let err = api.load_tls_config().await.unwrap_err();
+        })
+        .unwrap_err();
         assert!(matches!(err, SubstrateDriverError::CredentialFile { .. }));
     }
 
-    #[tokio::test]
-    async fn load_tls_config_rejects_half_mtls_pair() {
-        let api = ApiControl::new(ApiConfig {
-            tls_ca_path: Some("/nonexistent/ca.pem".into()),
+    #[test]
+    fn load_tls_config_rejects_half_mtls_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, "").unwrap();
+        let err = load_tls_config(&ApiConfig {
+            tls_ca_path: Some(ca),
             client_cert_path: Some("/nonexistent/cert.pem".into()),
             client_key_path: None,
             ..Default::default()
-        });
-        let err = api.load_tls_config().await.unwrap_err();
+        })
+        .unwrap_err();
         assert!(matches!(err, SubstrateDriverError::CredentialFile { .. }));
     }
 }
