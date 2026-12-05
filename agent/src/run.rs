@@ -5,8 +5,8 @@
 //! the part of its container in the launch of the start that woke the actor,
 //! and it starts that part. The wakeup probe gets 200 while the child of the
 //! part runs. An agent takes one part in its life: the next start of the
-//! sandbox is a boot, with a new agent. After the start the agent collects
-//! ended processes, and it reports a child that ended.
+//! sandbox is a boot, with a new agent. When the child ends, the agent says
+//! so to the driver until the actor stops.
 
 use std::convert::Infallible;
 use std::ffi::OsString;
@@ -17,7 +17,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use wire::{Manifest, Request, SecretKey};
 
@@ -26,35 +26,11 @@ use crate::child::{self, Pid};
 use crate::rootphase::Failure;
 use crate::{dns, http, listen, probe};
 
-/// Between two looks for an ended process.
-const TICK: Duration = Duration::from_millis(200);
 /// Before the next question, after a question failed.
 const RETRY: Duration = Duration::from_secs(1);
 /// Between two reports of the same failure.
 const REPORT: Duration = Duration::from_secs(30);
 const LISTEN_POLL: Duration = Duration::from_millis(50);
-
-/// What the container runs.
-enum Child {
-    Nothing,
-    Running(Running),
-    /// Nothing, and the driver hears why.
-    Failed(Failed),
-}
-
-struct Running {
-    generation: String,
-    pid: Pid,
-    files: Vec<String>,
-}
-
-struct Failed {
-    /// The generation that ended or did not start.
-    generation: Option<String>,
-    text: String,
-    /// When the driver hears it next.
-    report: Instant,
-}
 
 struct Agent {
     args: Args,
@@ -67,7 +43,6 @@ struct Agent {
     /// The child of the part runs. The wakeup probe gets 200 while it is
     /// true.
     runs: Arc<AtomicBool>,
-    child: Child,
 }
 
 /// Run the agent. It returns only when it cannot start.
@@ -98,22 +73,26 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
             (if runs { 200 } else { 503 }, String::new())
         }
     });
-    let mut agent = Agent {
+    let agent = Agent {
         args,
         key,
         actor,
         runs,
-        child: Child::Nothing,
     };
-    match not_root {
-        None => agent.launch(),
-        // The process was never root and can start no child. The driver
-        // gets the reason.
-        Some(text) => agent.fail(None, text),
-    }
+    let (generation, text) = match not_root {
+        None => agent.part(),
+        // The process was never root and can start no child.
+        Some(text) => (None, text),
+    };
+    agent.log(&text);
+    let report = Request::Failed { generation, text };
     loop {
-        agent.step();
-        std::thread::sleep(TICK);
+        if let Err(e) = agent.post(&report) {
+            agent.log(format_args!("the report: {e}"));
+        }
+        std::thread::sleep(REPORT);
+        // Process 1 collects what ended in the meantime.
+        child::collect(None);
     }
 }
 
@@ -122,16 +101,11 @@ impl Agent {
         eprintln!("agent[{}] {text}", self.args.role.name());
     }
 
-    fn running(&self) -> Option<&Running> {
-        match &self.child {
-            Child::Running(running) => Some(running),
-            Child::Nothing | Child::Failed(_) => None,
-        }
-    }
-
-    /// Ask until the driver hands out the part of this container, then
-    /// start it. A question fails while no start of the actor is under way.
-    fn launch(&mut self) {
+    /// The one part of this boot, from the question to the end of its
+    /// child. The result is what the driver hears then: the generation of
+    /// the part, and why the container has no child.
+    fn part(&self) -> (Option<String>, String) {
+        // A question fails while no start of the actor is under way.
         let manifest = loop {
             match self.ask() {
                 Ok(manifest) => break manifest,
@@ -141,22 +115,25 @@ impl Agent {
                 }
             }
         };
-        let generation = manifest.generation.clone();
-        if let Err(e) = self.start(manifest) {
-            self.fail(Some(generation), e);
+        let text = match self.start(&manifest) {
+            Ok(child) => {
+                self.runs.store(true, Ordering::SeqCst);
+                let status = child::wait(child);
+                self.runs.store(false, Ordering::SeqCst);
+                // The processes that the child left go too.
+                child::sweep();
+                format!("the child ended ({status})")
+            }
+            Err(e) => e,
+        };
+        for file in &manifest.files {
+            match fs::remove_file(&file.path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => self.log(format_args!("{} stays: {e}", file.path)),
+            }
         }
-    }
-
-    /// Collect the processes that ended. When the child is one of them, the
-    /// driver hears it.
-    fn step(&mut self) {
-        let pid = self.running().map(|running| running.pid);
-        if let Some(status) = child::collect(pid) {
-            let generation = self.running().map(|running| running.generation.clone());
-            self.clean_up();
-            self.fail(generation, format!("the child ended ({status})"));
-        }
-        self.report();
+        (Some(manifest.generation), text)
     }
 
     fn post(&self, request: &Request) -> Result<http::Response, String> {
@@ -198,7 +175,7 @@ impl Agent {
 
     /// Write the files and start the child, when the address of the
     /// manifest listens.
-    fn start(&mut self, manifest: Manifest) -> Result<(), String> {
+    fn start(&self, manifest: &Manifest) -> Result<Pid, String> {
         if let Some(address) = manifest.wait_listen {
             self.log(format_args!(
                 "generation {}: the wait for {address}",
@@ -213,71 +190,16 @@ impl Agent {
                 std::thread::sleep(LISTEN_POLL);
             }
         }
-        let files: Vec<String> = manifest.files.iter().map(|f| f.path.clone()).collect();
-        let started = manifest
-            .files
-            .iter()
-            .try_for_each(|file| write_file(file).map_err(|e| format!("{}: {e}", file.path)))
-            .and_then(|()| {
-                child::start(&manifest.argv, &manifest.env)
-                    .map_err(|e| format!("the start of {:?}: {e}", manifest.argv))
-            });
-        let pid = match started {
-            Ok(pid) => pid,
-            Err(e) => {
-                remove_files(&files);
-                return Err(e);
-            }
-        };
+        for file in &manifest.files {
+            write_file(file).map_err(|e| format!("{}: {e}", file.path))?;
+        }
+        let child = child::start(&manifest.argv, &manifest.env)
+            .map_err(|e| format!("the start of {:?}: {e}", manifest.argv))?;
         self.log(format_args!(
-            "generation {}: process {pid}",
+            "generation {}: process {child}",
             manifest.generation
         ));
-        self.child = Child::Running(Running {
-            generation: manifest.generation,
-            pid,
-            files,
-        });
-        self.runs.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-
-    /// The child is gone: the processes that it left and its files go too.
-    fn clean_up(&mut self) {
-        if let Some(running) = self.running() {
-            child::sweep();
-            remove_files(&running.files);
-            self.child = Child::Nothing;
-        }
-    }
-
-    fn fail(&mut self, generation: Option<String>, text: String) {
-        self.log(&text);
-        self.runs.store(false, Ordering::SeqCst);
-        self.child = Child::Failed(Failed {
-            generation,
-            text,
-            report: Instant::now(),
-        });
-    }
-
-    fn report(&mut self) {
-        let Child::Failed(failed) = &self.child else {
-            return;
-        };
-        if Instant::now() < failed.report {
-            return;
-        }
-        let request = Request::Failed {
-            generation: failed.generation.clone(),
-            text: failed.text.clone(),
-        };
-        if let Err(e) = self.post(&request) {
-            self.log(format_args!("the report: {e}"));
-        }
-        if let Child::Failed(failed) = &mut self.child {
-            failed.report = Instant::now() + REPORT;
-        }
+        Ok(child)
     }
 }
 
@@ -318,14 +240,4 @@ fn write_file(file: &wire::File) -> io::Result<()> {
         .open(&new)?
         .write_all(file.data.as_bytes())?;
     fs::rename(&new, path)
-}
-
-fn remove_files(files: &[String]) {
-    for file in files {
-        match fs::remove_file(file) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("agent: {file} stays: {e}"),
-        }
-    }
 }

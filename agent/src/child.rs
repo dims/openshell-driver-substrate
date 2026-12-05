@@ -9,8 +9,12 @@ use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus};
+use std::time::Duration;
 
 pub type Pid = libc::pid_t;
+
+/// Between two looks for an ended process.
+const TICK: Duration = Duration::from_millis(200);
 
 /// Start `argv` with `env` added to the environment of this process. The
 /// key of the container stays with the agent.
@@ -47,6 +51,16 @@ pub fn collect(child: Option<Pid>) -> Option<ExitStatus> {
     }
 }
 
+/// Collect ended processes until `child` is one of them. Its status.
+pub fn wait(child: Pid) -> ExitStatus {
+    loop {
+        if let Some(status) = collect(Some(child)) {
+            return status;
+        }
+        std::thread::sleep(TICK);
+    }
+}
+
 fn signal(pid: Pid, signal: libc::c_int) {
     // SAFETY: kill takes two integers. The process can be gone already.
     unsafe { libc::kill(pid, signal) };
@@ -74,15 +88,6 @@ mod tests {
     fn shell(script: &str) -> Pid {
         let argv = ["/bin/sh", "-c", script].map(str::to_string);
         start(&argv, &BTreeMap::new()).unwrap()
-    }
-
-    fn wait(child: Pid) -> ExitStatus {
-        loop {
-            if let Some(status) = collect(Some(child)) {
-                return status;
-            }
-            std::thread::sleep(POLL);
-        }
     }
 
     // One test: `collect` takes each child of the test process.
