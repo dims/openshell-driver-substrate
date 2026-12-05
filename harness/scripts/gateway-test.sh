@@ -177,7 +177,8 @@ os sandbox stop alice || fail stop; wait_phase alice Stopped 60 || fail "stop ph
 # Substrate ends the resume when its wakeup probe gives up, after 2 minutes.
 kubectl-ate resume actor -a "$ATESPACE" "${ID[alice]}" > "$TMP/resume.out" 2>&1 & RESUME=$!
 while kill -0 "$RESUME" 2>/dev/null; do
-  [ "$(getj alice | jq -r '.phase // empty')" = "Stopped" ] || fail "the gateway left Stopped during a resume it did not ask for"
+  ph=$(getj alice | jq -r '.phase // empty')
+  [ "$ph" = Stopped ] || fail "the gateway shows '$ph' during a resume it did not ask for"
   sleep 2
 done
 wait "$RESUME" && fail "a resume that the gateway did not ask for started the sandbox"
