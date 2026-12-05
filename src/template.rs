@@ -242,8 +242,7 @@ fn drop_all() -> ateapi::SecurityContext {
     }
 }
 
-/// Errors specific to template management. Lifted into
-/// `SubstrateDriverError` at the lib boundary.
+/// Errors specific to template management.
 #[derive(Debug, thiserror::Error)]
 pub enum TemplateError {
     #[error("invalid sandbox spec: {0}")]
@@ -263,6 +262,20 @@ pub enum TemplateError {
     },
     #[error("timed out waiting for ActorTemplate {atespace}/{name} to reach Ready")]
     Timeout { atespace: String, name: String },
+}
+
+impl From<TemplateError> for Status {
+    fn from(err: TemplateError) -> Self {
+        let code = match &err {
+            TemplateError::InvalidSpec(_) => tonic::Code::InvalidArgument,
+            TemplateError::PhaseFailed { .. } => tonic::Code::FailedPrecondition,
+            TemplateError::Timeout { .. } => tonic::Code::DeadlineExceeded,
+            // The server's code stands: InvalidArgument and PermissionDenied
+            // are not transient.
+            TemplateError::Rpc { source, .. } => source.code(),
+        };
+        Status::new(code, err.to_string())
+    }
 }
 
 /// Ensure a template named `name` exists in `atespace`, creating it from
