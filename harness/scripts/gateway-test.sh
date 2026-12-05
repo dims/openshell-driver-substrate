@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Two sandboxes through the stock gateway, start to finish. alice: create to
 # Ready, exec and logs, the agent's egress allow-list, a chat, a suspend that
-# the gateway refuses, stop and start, a Substrate-side resume behind a stop
-# (it fails, and the gateway stays Stopped), a gateway pod restart behind a
-# stop, a Substrate-side suspend (a stop for the gateway), her worker's death
-# (Error, then stop and start), delete. bob: created after her from the same template and untouched
-# until the end. The agent is reached with `openshell sandbox exec`. Needs
+# the gateway refuses, stop and start (the files of the sandbox stay, the
+# workload is a new one), a Substrate-side resume behind a stop (it fails, and
+# the gateway stays Stopped), a gateway pod restart behind a stop, a
+# Substrate-side suspend (a stop for the gateway), her worker's death (Error,
+# then stop and start), delete. bob: created after her from the same template
+# and untouched until the end. The agent is reached with `openshell sandbox
+# exec`. Needs
 # gateway-up.sh, examples/helpdesk/build.sh and two free workers. With
 # WITH_MODEL=1 the chats go to the model endpoint (examples/helpdesk/model-up.sh)
 # and the egress check expects it reachable too; without it the agent answers
@@ -162,9 +164,13 @@ grep -q 'does not support sandbox suspend' <<<"$out" || fail "the refusal does n
 [ "$(getj alice | jq -r '.phase // empty')" = "Ready" ] || fail "alice left Ready after the refused suspend"
 expect_turns alice 1 || fail status
 
-step "gateway stop, then start"
+step "gateway stop, then start: the files of the sandbox stay, the workload is a new one"
+os sandbox exec alice -- sh -c 'echo kept > /sandbox/note' || fail "write a file in the sandbox"
 os sandbox stop alice || fail stop; wait_phase alice Stopped 60 || fail "stop phase"
 os sandbox start alice || fail start; wait_phase alice Ready 120 || fail "start phase"
+out=$(os sandbox exec alice -- cat /sandbox/note) || fail "read the file after the start"
+[ "$out" = kept ] || fail "the file of the sandbox is not there after the start: '$out'"
+expect_turns alice 0 || fail "the start did not boot a new workload"
 chat alice "Say hi in three words." || fail chat; expect_turns alice 1 || fail status
 
 step "a Substrate-side resume behind a stop: no agent gets a launch, the gateway stays Stopped"
