@@ -6,7 +6,7 @@
 #   harness/scripts/kind-up.sh
 #
 # Environment: WORK (default $HOME/openshell-substrate; the Substrate clone,
-# bin/ and logs/ live under it), SUBSTRATE_REF (default upstream/main),
+# bin/ and logs/ live under it), SUBSTRATE_REF (default the commit in substrate.rev),
 # ATESPACE (default ate-openshell-microvm), POOL_REPLICAS (the workers of a
 # new pool, default 2; each runs one sandbox), POST_KIND_HOOK (a script run
 # once the cluster exists, for a host firewall that blocks the kind bridge).
@@ -14,7 +14,9 @@ set -o errexit -o nounset -o pipefail
 shopt -s inherit_errexit
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${WORK:-$HOME/openshell-substrate}
-SUBSTRATE_REF=${SUBSTRATE_REF:-upstream/main}
+# shellcheck source=harness/scripts/pins.sh
+. "$REPO/harness/scripts/pins.sh"
+SUBSTRATE_REF=${SUBSTRATE_REF:-$SUBSTRATE_REV}
 export ATESPACE=${ATESPACE:-ate-openshell-microvm}
 export POOL_REPLICAS=${POOL_REPLICAS:-2}
 POST_KIND_HOOK=${POST_KIND_HOOK:+$(realpath "$POST_KIND_HOOK")}
