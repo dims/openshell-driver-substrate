@@ -752,9 +752,9 @@ Seven things make this safe:
    and the workload do not. So another process of the actor gets nothing from
    the driver and tells it nothing.
 3. The key of a container is the same in each sandbox, so the box names the
-   uid of its actor, and the driver refuses a box with the token of another
-   actor on it. A request of one actor, sent again for another one, changes
-   nothing.
+   uid of its actor next to its version, and the driver refuses a box with
+   the token of another actor on it before it reads more. A request of one
+   actor, sent again for another one, changes nothing.
 4. The driver hands out a launch only while a start of that actor is under
    way, and each part in a box from its own key to the key of the question.
    That key is the agent's alone, and it makes a new one for each question.

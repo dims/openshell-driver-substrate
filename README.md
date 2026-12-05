@@ -434,7 +434,8 @@ of a launch handed out` for each part, and `part of a launch handed out
 again` when a part goes out a second time in one start: the first reply did
 not come to the agent, or another holder of the key of the container asked.
 It logs `agent request with a token that is refused` with the reason,
-`request in no box of an agent` for a body that no key of a container opens,
+`request in no box of an agent` for a body that no key of a container opens
+or that names no actor,
 `request of an agent of another actor` for a box that names another actor
 than the token, `agent refused` when a container of the start has no child,
 and `a container has no child` with what an agent reported. In a start that

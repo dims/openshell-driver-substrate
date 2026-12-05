@@ -241,10 +241,10 @@ needs a change upstream and what to fix first here.
    `wire/src/lib.rs`), the agents of an older sandbox and the driver do not
    read each other. The driver answers 400, and the start fails with the
    report `the agent's request: the message has version <n> and this side has
-   version <m>`. An agent from before the sealed requests sends no box: it
-   gets 403 and makes no report, so its start fails at the probe timeout, and
-   the driver's log has `request in no box of an agent`. Delete such a
-   sandbox and create it again.
+   version <m>`. An agent from before wire version 6 sends no box that names
+   its actor: it gets 403 and makes no report, so its start fails at the
+   probe timeout, and the driver's log has `request in no box of an agent`.
+   Delete such a sandbox and create it again.
 
 ## Security
 
@@ -255,16 +255,17 @@ needs a change upstream and what to fix first here.
    in a box for a key of its question (`wire/src/lib.rs`). A reader of the hop
    can use the token for its 600 s, from any pod. Without the key of a
    container (item 2) it can make no request: the driver refuses a body that
-   is in no box of an agent, and changes nothing. It can send a request of
-   that actor again. A question that it sends again gets a reply that only
-   the key of that question opens; during a start it can make the driver's
-   line `part of a launch handed out again`. A report that it sends again
-   counts as a new report. With no start under way, the sandbox shows as
-   Error until the next start. A start that is under way fails when the
-   report names no generation.
+   is in no box of an agent or names no actor, and changes nothing. It can
+   send a request of that actor again. A question that it sends again gets a
+   reply that only the key of that question opens; during a start it can make
+   the driver's line `part of a launch handed out again`. A report that it
+   sends again counts as a new report. With no start under way, the sandbox
+   shows as Error until the next start. A start that is under way fails when
+   the report names no generation.
    One who can change the traffic of the hop can also put the token of
    another actor on a request. The driver refuses it, because the box names
-   the uid of its actor. No one on the hop can make a reply. Closing the rest
+   the uid of its actor, and the driver reads that uid before the rest of the
+   box. No one on the hop can make a reply. Closing the rest
    takes two changes: the driver must serve TLS on the
    endpoint (it serves only HTTP, `src/main.rs`), and the egress must trust an
    in-cluster origin, which it does not today: an `https` rule re-originates
@@ -284,8 +285,11 @@ needs a change upstream and what to fix first here.
    driver's check at the end of a start (`Start::taken`) then passes for a
    container that did not take it. It can send a false report, which shows
    the sandbox as Error. When the agent asks for the same part, the driver
-   writes `part of a launch handed out again`. On the hop it can read the
-   requests of the agents, and one that changes the traffic there can put a
+   writes `part of a launch handed out again`, or `agent refused` after a
+   report. With a question key of mixed order it learns a few bits of the
+   driver's key and no more: the driver refuses only a key of low order
+   (`wire/src/lib.rs`). On the hop it can read the requests of the agents,
+   and one that changes the traffic there can put a
    question of its own in the place of an agent's: the agent then starts its
    child again, or gets no answer that it takes. It makes no reply, and no
    agent takes the part of another actor or of the other container. It has
