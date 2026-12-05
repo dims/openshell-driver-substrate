@@ -415,7 +415,39 @@ async fn stop_does_not_revert_an_actor_that_runs_again_after_the_read() {
 }
 
 #[tokio::test]
-async fn stop_and_start_name_the_actor_they_read_and_not_a_later_one_of_the_name() {
+async fn stop_does_not_revert_a_later_actor_of_the_name_at_the_same_version() {
+    let f = fixture();
+    let t = template_name();
+    f.fake.add_actor("s1", &t, ActorState::Crashed);
+    f.fake.before("RevertActor", move |fake| {
+        fake.add_actor("s1", &t, ActorState::Running);
+    });
+    f.stop("s1").await.unwrap();
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            "GetActor s1",
+            "RevertActor s1",
+            "GetActor s1",
+            "SuspendActor s1"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn create_does_not_resume_a_later_actor_of_the_name() {
+    let f = fixture();
+    let t = template_name();
+    f.fake.before("ResumeActor", move |fake| {
+        fake.add_actor("s1", &t, ActorState::Suspended);
+    });
+    let err = f.create("s1").await.unwrap_err();
+    assert_eq!(err.code(), Code::Aborted);
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+}
+
+#[tokio::test]
+async fn stop_decides_again_and_start_fails_when_a_later_actor_has_the_name() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.fake.take_calls();
@@ -721,4 +753,23 @@ async fn watch_suspends_again_an_actor_resumed_behind_the_gateways_stop() {
         .filter(|call| *call == "SuspendActor s1")
         .count();
     assert_eq!(suspends, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn watch_does_not_suspend_a_later_actor_of_the_name_on_the_read_of_the_earlier_one() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    let mut events = f.watch().await;
+    next_sandbox(&mut events).await;
+
+    f.fake.set_actor_state("s1", ActorState::Running);
+    let t = template_name();
+    f.fake.before("SuspendActor", move |fake| {
+        fake.add_actor("s1", &t, ActorState::Running);
+    });
+    // One poll: the next one reads the later actor and suspends it.
+    tokio::time::sleep(WATCH_POLL_INTERVAL * 3 / 2).await;
+
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
 }
