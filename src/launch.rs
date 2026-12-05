@@ -11,19 +11,18 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use jsonwebtoken::jwk::{Jwk, JwkSet};
 use serde::Deserialize;
 use tokio::sync::{Mutex, watch};
 
 use crate::bundle::Bundle;
-use crate::jwt;
+use crate::jwt::ActorJwtVerifier;
 
 const LONG_POLL: Duration = Duration::from_secs(20);
 
@@ -114,81 +113,6 @@ fn remove_if_present(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-/// Verifies Substrate actor JWTs against the IdP's published keys.
-pub struct ActorJwtVerifier {
-    issuer: String,
-    audience: String,
-    jwks_url: String,
-    http: reqwest::Client,
-    keys: Mutex<Option<(JwkSet, Instant)>>,
-}
-
-/// An unknown key id refetches the JWKS, at most this often.
-const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
-/// A key set older than this is fetched again before use, so a key the IdP
-/// removed stops verifying within this long.
-const JWKS_MAX_AGE: Duration = Duration::from_secs(300);
-
-impl ActorJwtVerifier {
-    /// `ca_pem` signs the IdP's certificate; the client trusts nothing else.
-    pub fn new(
-        issuer: String,
-        audience: String,
-        jwks_url: String,
-        ca_pem: &[u8],
-    ) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
-            .use_rustls_tls()
-            .timeout(Duration::from_secs(10))
-            .add_root_certificate(
-                reqwest::Certificate::from_pem(ca_pem).map_err(|e| e.to_string())?,
-            )
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(Self {
-            issuer,
-            audience,
-            jwks_url,
-            http,
-            keys: Mutex::new(None),
-        })
-    }
-
-    /// The actor the token names, as `atespace/name`, and its uid.
-    pub async fn verify(&self, token: &str) -> Result<(String, String), String> {
-        let token = jwt::Token::parse(token)?;
-        let key = match self.key(token.key_id(), false).await? {
-            Some(key) => key,
-            None => self
-                .key(token.key_id(), true)
-                .await?
-                .ok_or_else(|| format!("unknown key {}", token.key_id()))?,
-        };
-        token.verify(&key, &self.issuer, &self.audience)
-    }
-
-    async fn key(&self, kid: &str, refresh: bool) -> Result<Option<Jwk>, String> {
-        let mut keys = self.keys.lock().await;
-        let age = keys.as_ref().map(|(_, fetched)| fetched.elapsed());
-        let stale = age.is_none_or(|age| age >= JWKS_REFRESH_INTERVAL);
-        let expired = age.is_some_and(|age| age >= JWKS_MAX_AGE);
-        if keys.is_none() || expired || (refresh && stale) {
-            let set: JwkSet = self
-                .http
-                .get(&self.jwks_url)
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-                .map_err(|e| format!("{}: {e}", self.jwks_url))?
-                .json()
-                .await
-                .map_err(|e| format!("{}: {e}", self.jwks_url))?;
-            *keys = Some((set, Instant::now()));
-        }
-        Ok(keys.as_ref().and_then(|(set, _)| set.find(kid)).cloned())
-    }
-}
-
 pub struct LaunchService {
     pub atespace: String,
     pub store: Arc<BundleStore>,
@@ -253,156 +177,13 @@ async fn launch(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use axum::body::Body;
     use axum::http::Request;
-    use jsonwebtoken::jwk::Jwk;
-    use jsonwebtoken::{Algorithm, EncodingKey, Header};
-    use serde_json::{Value, json};
+    use serde_json::json;
     use tower::ServiceExt;
 
     use super::*;
-
-    const ISSUER: &str = "https://idp.test";
-    const AUDIENCE: &str = "openshell-driver";
-
-    /// A JWKS endpoint with one ES256 key, `k1`, and that key.
-    struct Idp {
-        key: EncodingKey,
-        jwks_url: String,
-        fetches: Arc<AtomicUsize>,
-    }
-
-    fn new_key() -> EncodingKey {
-        let pem = rcgen::KeyPair::generate().unwrap().serialize_pem();
-        EncodingKey::from_ec_pem(pem.as_bytes()).unwrap()
-    }
-
-    fn sign(key: &EncodingKey, kid: &str, claims: &Value) -> String {
-        let mut header = Header::new(Algorithm::ES256);
-        header.kid = Some(kid.to_string());
-        jsonwebtoken::encode(&header, claims, key).unwrap()
-    }
-
-    /// The claims of actor `ws/alice`, uid `u1`: the actor of `bundle()`.
-    fn claims() -> Value {
-        json!({
-            "iss": ISSUER,
-            "aud": [AUDIENCE],
-            "exp": jsonwebtoken::get_current_timestamp() + 600,
-            "sub": "actor/ws/alice",
-            "actor.ate.dev": {"actorUID": "u1"},
-        })
-    }
-
-    fn with(claim: &str, value: Value) -> Value {
-        let mut claims = claims();
-        claims[claim] = value;
-        claims
-    }
-
-    fn without(claim: &str) -> Value {
-        let mut claims = claims();
-        claims.as_object_mut().unwrap().remove(claim);
-        claims
-    }
-
-    impl Idp {
-        async fn start() -> Self {
-            let key = new_key();
-            let mut jwk = Jwk::from_encoding_key(&key, Algorithm::ES256).unwrap();
-            jwk.common.key_id = Some("k1".to_string());
-            let set = JwkSet { keys: vec![jwk] };
-            let fetches = Arc::new(AtomicUsize::new(0));
-            let counter = fetches.clone();
-            let app = Router::new().route(
-                "/jwks",
-                get(move || {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    let set = set.clone();
-                    async move { Json(set) }
-                }),
-            );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let jwks_url = format!("http://{}/jwks", listener.local_addr().unwrap());
-            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            Self {
-                key,
-                jwks_url,
-                fetches,
-            }
-        }
-
-        /// The JWKS URL is plain HTTP, so the CA is parsed and not used.
-        fn verifier(&self) -> ActorJwtVerifier {
-            let ca = rcgen::generate_simple_self_signed(vec!["idp.test".to_string()])
-                .unwrap()
-                .cert
-                .pem();
-            ActorJwtVerifier::new(
-                ISSUER.to_string(),
-                AUDIENCE.to_string(),
-                self.jwks_url.clone(),
-                ca.as_bytes(),
-            )
-            .unwrap()
-        }
-
-        fn token(&self, claims: &Value) -> String {
-            sign(&self.key, "k1", claims)
-        }
-    }
-
-    #[tokio::test]
-    async fn verifier_takes_the_idps_token_for_an_actor_and_refuses_every_other() {
-        let idp = Idp::start().await;
-        let verifier = idp.verifier();
-        assert_eq!(
-            verifier.verify(&idp.token(&claims())).await,
-            Ok(("ws/alice".to_string(), "u1".to_string()))
-        );
-
-        let mut hs256 = Header::new(Algorithm::HS256);
-        hs256.kid = Some("k1".to_string());
-        let hs256 =
-            jsonwebtoken::encode(&hs256, &claims(), &EncodingKey::from_secret(b"secret")).unwrap();
-        let no_kid =
-            jsonwebtoken::encode(&Header::new(Algorithm::ES256), &claims(), &idp.key).unwrap();
-        let expired = jsonwebtoken::get_current_timestamp() - 600;
-        for (token, refusal) in [
-            (
-                idp.token(&with("iss", json!("https://another.test"))),
-                "InvalidIssuer",
-            ),
-            (idp.token(&without("iss")), "Missing required claim: iss"),
-            (
-                idp.token(&with("aud", json!(["another"]))),
-                "InvalidAudience",
-            ),
-            (idp.token(&without("aud")), "Missing required claim: aud"),
-            (idp.token(&with("exp", json!(expired))), "ExpiredSignature"),
-            (
-                idp.token(&with("sub", json!("system:serviceaccount:ws:alice"))),
-                "is not an actor",
-            ),
-            (idp.token(&without("actor.ate.dev")), "names no actor uid"),
-            (
-                idp.token(&with("actor.ate.dev", json!({"actorUID": ""}))),
-                "names no actor uid",
-            ),
-            (sign(&new_key(), "k1", &claims()), "InvalidSignature"),
-            (sign(&idp.key, "k2", &claims()), "unknown key k2"),
-            (hs256, "HS256 is not accepted"),
-            (no_kid, "token has no kid"),
-        ] {
-            let err = verifier.verify(&token).await.unwrap_err();
-            assert!(err.contains(refusal), "{refusal}: {err}");
-        }
-        // One key set served every token. The unknown key fetched no second
-        // one: the first is newer than JWKS_REFRESH_INTERVAL.
-        assert_eq!(idp.fetches.load(Ordering::SeqCst), 1);
-    }
+    use crate::jwt::tests::{Idp, claims, with};
 
     #[tokio::test]
     async fn launch_answers_only_the_actor_of_the_bundle_and_waits_for_a_new_generation() {

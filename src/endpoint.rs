@@ -1,0 +1,341 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The endpoint of the agents. An agent POSTs a `wire::Request`, and
+//! Substrate's egress puts the actor's token on it, so the token alone says
+//! which actor sends it. The answer to a question is in a box that only the
+//! key of the question opens.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use wire::{Reply, Request, SecretKey};
+
+use crate::jwt::ActorJwtVerifier;
+use crate::registry::Registry;
+use crate::tickets::{Answer, Tickets};
+
+/// The driver keeps this many characters of a report.
+const TEXT_LIMIT: usize = 1024;
+
+pub struct Endpoint {
+    pub atespace: String,
+    pub verifier: ActorJwtVerifier,
+    pub registry: Arc<Registry>,
+    pub tickets: Arc<Tickets>,
+    /// Each agent has the public half and takes a reply from it only.
+    pub key: SecretKey,
+}
+
+pub fn router(endpoint: Arc<Endpoint>) -> Router {
+    Router::new()
+        .route(wire::PATH, post(agent))
+        .with_state(endpoint)
+}
+
+type Refusal = (StatusCode, &'static str);
+
+const OTHER_ACTOR: Refusal = (
+    StatusCode::FORBIDDEN,
+    "the token is of another actor of the name",
+);
+
+async fn agent(State(endpoint): State<Arc<Endpoint>>, headers: HeaderMap, body: Bytes) -> Response {
+    match endpoint.answer(&headers, &body).await {
+        Ok(body) => body.into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+impl Endpoint {
+    /// The body of the 200: the sealed reply to a question, and nothing to
+    /// a report.
+    async fn answer(&self, headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, Refusal> {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .ok_or((StatusCode::UNAUTHORIZED, "the request has no bearer token"))?;
+        let (actor, uid) = self.verifier.verify(token).await.map_err(|err| {
+            tracing::warn!(%err, "agent request with a token that is refused");
+            (StatusCode::UNAUTHORIZED, "the token is refused")
+        })?;
+        let name = actor
+            .strip_prefix(&self.atespace)
+            .and_then(|name| name.strip_prefix('/'))
+            .ok_or((StatusCode::FORBIDDEN, "the actor is in another atespace"))?;
+        let generation = self.registry.generation(name).ok_or((
+            StatusCode::NOT_FOUND,
+            "the driver has no sandbox for the actor",
+        ))?;
+        match Request::from_json(body) {
+            Ok(Request::Ask { role, have, key }) => {
+                let reply = match self.tickets.ask(name, &uid, role, have.as_deref(), &key) {
+                    Answer::Reply(reply) => reply,
+                    // A wakeup that is no start of the driver: the container
+                    // keeps the launch of the last start.
+                    Answer::NoTicket if have.as_deref() == Some(generation.as_str()) => Reply::Keep,
+                    Answer::NoTicket => {
+                        return Err((StatusCode::NOT_FOUND, "no start of the actor is under way"));
+                    }
+                    Answer::OtherActor => return Err(OTHER_ACTOR),
+                    Answer::Refused(why) => {
+                        tracing::warn!(actor = name, role = role.name(), why, "agent refused");
+                        return Err((StatusCode::CONFLICT, why));
+                    }
+                };
+                if let Reply::Run(manifest) = &reply {
+                    tracing::info!(
+                        actor = name,
+                        role = role.name(),
+                        generation = manifest.generation,
+                        "part of a launch handed out"
+                    );
+                }
+                Ok(wire::seal(&reply, &key, &self.key))
+            }
+            Ok(Request::Failed { role, text }) => {
+                let text = format!("the {} container: {text}", role.name());
+                self.report(name, &uid, &text)
+                    .then(Vec::new)
+                    .ok_or(OTHER_ACTOR)
+            }
+            // An agent of another version says so here, and the driver
+            // shows it as the reason that the start fails.
+            Err(err) => {
+                self.report(name, &uid, &format!("the agent's request: {err}"));
+                Err((
+                    StatusCode::BAD_REQUEST,
+                    "the request is no message of this version",
+                ))
+            }
+        }
+    }
+
+    fn report(&self, name: &str, uid: &str, text: &str) -> bool {
+        let text: String = text.chars().take(TEXT_LIMIT).collect();
+        tracing::warn!(actor = name, text, "a container has no child");
+        self.tickets.report(name, uid, text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use serde_json::json;
+    use tower::ServiceExt;
+    use wire::{PublicKey, Role};
+
+    use super::*;
+    use crate::jwt::tests::{Idp, claims, with};
+    use crate::tickets::tests::{launch, manifest};
+
+    /// The endpoint of atespace `ws` with the sandbox `alice`. The token of
+    /// `claims()` is the one of actor `ws/alice`, uid `u1`.
+    struct Fixture {
+        app: Router,
+        registry: Arc<Registry>,
+        tickets: Arc<Tickets>,
+        driver: PublicKey,
+        idp: Idp,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn fixture() -> Fixture {
+        let idp = Idp::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(Registry::open(dir.path().to_path_buf()).unwrap());
+        registry.put("alice", "name-of-alice").unwrap();
+        let tickets = Arc::new(Tickets::default());
+        let key = SecretKey::generate();
+        Fixture {
+            driver: key.public(),
+            app: router(Arc::new(Endpoint {
+                atespace: "ws".to_string(),
+                verifier: idp.verifier(),
+                registry: registry.clone(),
+                tickets: tickets.clone(),
+                key,
+            })),
+            registry,
+            tickets,
+            idp,
+            _dir: dir,
+        }
+    }
+
+    impl Fixture {
+        async fn post(&self, token: Option<&str>, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+            let mut request = HttpRequest::post(wire::PATH);
+            if let Some(token) = token {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            let response = self
+                .app
+                .clone()
+                .oneshot(request.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, body.to_vec())
+        }
+
+        /// The question of the agent of `role` with the key `agent`, as
+        /// actor `ws/alice`, and the reply that the agent opens.
+        async fn ask(
+            &self,
+            role: Role,
+            have: Option<&str>,
+            agent: &SecretKey,
+        ) -> Result<Reply, (StatusCode, String)> {
+            let request = Request::Ask {
+                role,
+                have: have.map(str::to_string),
+                key: agent.public(),
+            };
+            let token = self.idp.token(&claims());
+            match self.post(Some(&token), request.to_json()).await {
+                (StatusCode::OK, body) => Ok(wire::open(&body, &self.driver, agent).unwrap()),
+                (status, body) => Err((status, String::from_utf8(body).unwrap())),
+            }
+        }
+
+        async fn report(&self, text: &str) -> StatusCode {
+            let request = Request::Failed {
+                role: Role::Sandbox,
+                text: text.to_string(),
+            };
+            let token = self.idp.token(&claims());
+            self.post(Some(&token), request.to_json()).await.0
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_token_of_a_sandbox_of_the_driver_gets_an_answer() {
+        let fixture = fixture().await;
+        fixture.tickets.put("alice", "u1", launch("g1"));
+        let question = Request::Ask {
+            role: Role::Supervisor,
+            have: None,
+            key: SecretKey::generate().public(),
+        };
+        let report = Request::Failed {
+            role: Role::Supervisor,
+            text: "no child".to_string(),
+        };
+        let token = |claims| Some(fixture.idp.token(&claims));
+        for (token, status) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("not.a.token".to_string()), StatusCode::UNAUTHORIZED),
+            (
+                token(with("sub", json!("actor/other/alice"))),
+                StatusCode::FORBIDDEN,
+            ),
+            // Atespace `ws2` has the name of `ws` as its first part.
+            (
+                token(with("sub", json!("actor/ws2/alice"))),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                token(with("sub", json!("actor/ws/bob"))),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                token(with("actor.ate.dev", json!({"actorUID": "u2"}))),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            for request in [&question, &report] {
+                let (answer, _) = fixture.post(token.as_deref(), request.to_json()).await;
+                assert_eq!(answer, status, "{token:?} {request:?}");
+            }
+        }
+        // None of them took the part or made a report.
+        assert_eq!(fixture.tickets.failed("alice", "u1"), None);
+        let agent = SecretKey::generate();
+        assert_eq!(
+            fixture.ask(Role::Supervisor, None, &agent).await,
+            Ok(Reply::Run(manifest("g1", "supervisor")))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_question_gets_its_answer_in_a_box_for_its_key() {
+        let fixture = fixture().await;
+        fixture.tickets.put("alice", "u1", launch("g2"));
+        let (supervisor, sandbox) = (SecretKey::generate(), SecretKey::generate());
+
+        assert_eq!(
+            fixture.ask(Role::Sandbox, Some("g1"), &sandbox).await,
+            Ok(Reply::Wait)
+        );
+        assert_eq!(
+            fixture.ask(Role::Supervisor, Some("g1"), &supervisor).await,
+            Ok(Reply::Run(manifest("g2", "supervisor")))
+        );
+        assert_eq!(
+            fixture.ask(Role::Supervisor, Some("g2"), &supervisor).await,
+            Ok(Reply::Keep)
+        );
+        assert_eq!(
+            fixture.ask(Role::Supervisor, None, &sandbox).await,
+            Err((
+                StatusCode::CONFLICT,
+                "this part of the start went to another key".to_string()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wakeup_with_no_start_keeps_the_launch_of_the_last_start() {
+        let fixture = fixture().await;
+        fixture.registry.set_generation("alice", "g2").unwrap();
+        let agent = SecretKey::generate();
+        assert_eq!(
+            fixture.ask(Role::Sandbox, Some("g2"), &agent).await,
+            Ok(Reply::Keep)
+        );
+        let no_start = Err((
+            StatusCode::NOT_FOUND,
+            "no start of the actor is under way".to_string(),
+        ));
+        assert_eq!(
+            fixture.ask(Role::Sandbox, Some("g1"), &agent).await,
+            no_start
+        );
+        assert_eq!(fixture.ask(Role::Sandbox, None, &agent).await, no_start);
+    }
+
+    #[tokio::test]
+    async fn a_report_is_why_the_container_has_no_child() {
+        let fixture = fixture().await;
+        let failed = || fixture.tickets.failed("alice", "u1");
+        assert_eq!(fixture.report("the child ended").await, StatusCode::OK);
+        assert_eq!(failed().unwrap(), "the sandbox container: the child ended");
+
+        fixture.tickets.forget("alice");
+        assert_eq!(fixture.report(&"x".repeat(2000)).await, StatusCode::OK);
+        assert_eq!(failed().unwrap().chars().count(), TEXT_LIMIT);
+
+        fixture.tickets.forget("alice");
+        let token = fixture.idp.token(&claims());
+        let other_version = br#"{"version":2,"body":[]}"#.to_vec();
+        assert_eq!(
+            fixture.post(Some(&token), other_version).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            failed().unwrap(),
+            "the agent's request: the message has version 2 and this side has version 1"
+        );
+    }
+}

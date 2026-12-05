@@ -151,14 +151,14 @@ impl Tickets {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use wire::{Manifest, SecretKey};
 
     use super::*;
 
-    fn manifest(generation: &str, program: &str) -> Manifest {
+    pub(crate) fn manifest(generation: &str, program: &str) -> Manifest {
         Manifest {
             generation: generation.to_string(),
             files: Vec::new(),
@@ -169,7 +169,7 @@ mod tests {
         }
     }
 
-    fn launch(generation: &str) -> Launch {
+    pub(crate) fn launch(generation: &str) -> Launch {
         Launch {
             generation: generation.to_string(),
             supervisor: manifest(generation, "supervisor"),

@@ -33,9 +33,10 @@ pub mod bundle;
 mod conditions;
 pub mod config;
 mod driver;
+pub mod endpoint;
 #[cfg(test)]
 mod fake;
-mod jwt;
+pub mod jwt;
 pub mod launch;
 pub mod layout;
 mod lifecycle;
