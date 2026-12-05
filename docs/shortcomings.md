@@ -148,7 +148,9 @@ needs a change upstream and what to fix first here.
    actor and tries one more time after `Aborted`. The
    driver retries nothing else and does not queue. A `create` fails and the
    gateway compensates with `delete_sandbox`; a `start` fails with that
-   error, and the sandbox stays Stopped.
+   error, and the sandbox stays Stopped. An actor has one start at a time: a
+   second `start` fails with `Aborted` (`another start of actor <name> is
+   under way`) until the first returns (`src/driver.rs`).
 8. **`stop` blocks on the upload.** `SuspendActor` runs with
    synchronous durability (`src/driver.rs`, `checkpoint`), so the RPC lasts as
    long as the snapshot takes to reach the object store, up to the 6 minutes
@@ -174,7 +176,10 @@ needs a change upstream and what to fix first here.
     `start` gets `ABORTED` (`another operation is in progress for this
     actor`, `acquireLease` in `cmd/ateapi/internal/controlapi/workflow.go`).
     The driver does not repeat a start. A `start` after the resume ended
-    reverts the actor and boots it (item 4).
+    reverts the actor and boots it (item 4). The driver holds the launch of
+    the failed start for the time of that call. Agents of the other boot
+    that ask in that time take it, and the actor then runs with the launch
+    of a start that failed.
 12. **The driver relies on each resume being a boot.** Known from the code
     only. The agents ask for a launch at their boot only, and the micro-VM
     worker at the pin discards the guest at a rootfs checkpoint
@@ -283,7 +288,7 @@ needs a change upstream and what to fix first here.
    its check at the end of a start (`Start::taken`) passes for a container
    whose agent did not take it. It can send a false report, which shows
    the sandbox as Error. When the agent asks for the same part, the driver
-   writes `part of a launch handed out again`, or `agent refused` after a
+   writes `part of a launch handed out again`, or answers 409 after a
    report. With a question key of mixed order it learns a few bits of the
    driver's key and no more: the driver refuses only a key of low order
    (`wire/src/lib.rs`). On the hop it can read the requests of the agents,
@@ -338,8 +343,9 @@ needs a change upstream and what to fix first here.
    policy (`EACCES`). A request gets 200 while the child of the container
    runs and 503 at any other time, and the agent sends nothing to the driver
    for it. The listener
-   serves one connection at a time, and a client that sends nothing holds it
-   for 2 s (`agent/src/probe.rs`).
+   serves one connection at a time. A 503 holds it for 100 ms
+   (`agent/src/run.rs`), and a client that sends nothing for 2 s
+   (`agent/src/probe.rs`).
 6. **A removed IdP key verifies for up to five minutes.** The JWKS cache is
    fetched again after that age or on an unknown `kid`, and a cold cache during
    an IdP outage holds the verifier's lock for the 10 s HTTP timeout per

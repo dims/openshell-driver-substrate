@@ -439,8 +439,9 @@ the sandbox container has its part and waits for the supervisor's listener,
 question that failed
 (`the lookup of <host>`, `the request to <host>`, `<host> answered 401`,
 `403`, `404` or `409` with the driver's reason, or a reply that is for
-another container), and `the child ended (<status>)`. An agent asks again
-one second after a question that failed. The driver logs `part
+another container), `the child ended (<status>)`, and `the report: <why>`
+when a report did not come to the driver. A text that repeats is one line.
+An agent asks again one second after a question that failed. The driver logs `part
 of a launch handed out` for each part, and `part of a launch handed out
 again` when a part goes out a second time in one start: the first reply did
 not come to the agent, or another holder of the key of the container asked.
@@ -448,11 +449,10 @@ It logs `agent request with a token that is refused` with the reason,
 `request in no box of an agent` for a body that no key of a container opens
 or that names no actor,
 `request of an agent of another actor` for a box that names another actor
-than the token, `agent refused` when a container of the start has no child,
-and `a container has no child` with what an agent reported. In a start that
-has a report, an agent that still asks gets `409`, and `agent refused` comes
-about one time a second. An agent that asks while no start of its actor is
-under way gets `404` with `no start of the actor is under way`.
+than the token, and `a container has no child` with what an agent reported.
+In a start that has a report, an agent that still asks gets `409` with `a
+container of this start has no child`. An agent that asks while no start of
+its actor is under way gets `404` with `no start of the actor is under way`.
 
 An agent that has no child reports it to the driver, and the gateway shows
 the sandbox as Error with that text. Nothing restarts the child before the

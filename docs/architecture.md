@@ -160,7 +160,7 @@ and the box around each of them. `agent/` is a workspace of its own and depends 
 | `get_capabilities` | Checks the gateway's extension metadata, names itself `substrate` and advertises no capability beside the compute contract, so the gateway refuses `openshell sandbox suspend` and `resume`; `gateway_manages_lifecycle`, `supports_sandbox_authentication` and `driver_reports_runtime_readiness` are false; CPU and memory limits are supported, GPUs are not. |
 | `validate_sandbox_create` | Requires `spec.template.image` with an `@sha256:` digest (ate-api-server rejects an unpinned image; the check saves a round trip) and resource limits that parse as Kubernetes quantities and are not above the operator's largest size; rejects GPU requests, `user_namespaces`, `agent_socket_path`, `platform_config`, resource requests and a policy whose `run_as_user` or `run_as_group` is a number other than 1000, each by name. |
 | `create_sandbox` | Names the template, `CreateActorTemplate` (an `AlreadyExists` is fine: the same name means the same template), the sandbox's name into the registry (before the actor exists: the gateway takes the name from every snapshot), `CreateActor` (an `AlreadyExists` for an actor of the same template is a retried create and is fine), one `GetActor` for the actor's template and uid, `CreateActorEgressPolicy` with the configured rules (before the first resume: the egress caches a missing policy; on a retried create, `GetActorEgressPolicy` and `UpdateActorEgressPolicy` put the configured rules into the policy that exists), then a start (below) with the launch from `spec.launch_authentication`. Refused without launch authentication. |
-| `start_sandbox` | `GetActor` for the uid, the name into the registry again, the launch of the new generation from the request's launch authentication, then a start: the launch into `tickets` for the agents of the actor, and `ResumeActor` with that uid as its guard, which boots the actor. A `RUNNING` or `SUSPENDING` actor gets `SuspendActor` first and a `CRASHED` or `REVERTING` one `RevertActor`: the agents take a launch at their boot only, and each call finishes what an earlier one left under way. The start fails with `Unavailable` when the driver did not hand out both parts of the launch, and with the text of an agent's report when a call failed and an agent sent one. `Aborted` when the name has a later actor. |
+| `start_sandbox` | `GetActor` for the uid, the name into the registry again, the launch of the new generation from the request's launch authentication, then a start: the launch into `tickets` for the agents of the actor, and `ResumeActor` with that uid as its guard, which boots the actor. A `RUNNING` or `SUSPENDING` actor gets `SuspendActor` first and a `CRASHED` or `REVERTING` one `RevertActor`: the agents take a launch at their boot only, and each call finishes what an earlier one left under way. The start fails with `Unavailable` when the driver did not hand out both parts of the launch, and with the text of an agent's report when a call failed and an agent sent one. `Aborted` when the name has a later actor, and while another start of the actor is under way. |
 | `stop_sandbox` | `GetActor`, then `SuspendActor` with synchronous durability: checkpoint, upload, free the worker, keep the snapshot. A `CRASHED` actor gets `RevertActor` instead, back to its last snapshot, and so does a `REVERTING` one, whose revert an earlier call left under way. Each write carries the uid that the read saw, and the revert the version too, so a revert cannot discard the state of an actor that runs again. After `Aborted` the driver reads and decides one more time. |
 | `suspend_sandbox` | Unimplemented. |
 | `delete_sandbox` | `DeleteActor`; Substrate deletes from any state. What `tickets` holds for the actor and the registry entry are dropped. The template stays; other actors may share it. |
@@ -329,7 +329,9 @@ is one boot of its container:
 
 - The agent listens on its probe port. A request of the wakeup probe gets 200
   while the child of the agent runs, and 503 before and after, and Substrate
-  asks again. The agent sends nothing to the driver for a probe request.
+  asks again 1 ms later. So the agent holds a request for 100 ms before a
+  503, and answers 200 when the child starts in that time. The agent sends
+  nothing to the driver for a probe request.
 - The agent asks the driver for the part of its container in the launch,
   until it gets it. After a question that failed, it asks again 1 s later. A
   question fails while no start of the actor is under way.
@@ -352,8 +354,9 @@ is one boot of its container:
 - From then on the agent collects ended processes, as process 1 does. When
   its child ends, it ends each other process of its container, removes the
   child's files and tells the driver which generation ended, again each
-  30 s. The driver shows the sandbox as Error. The agent starts no child
-  again: the next start of the sandbox is a boot, with new agents.
+  30 s, and 1 s after a report that did not come to the driver. The driver
+  shows the sandbox as Error. The agent starts no child again: the next
+  start of the sandbox is a boot, with new agents.
 
 **What the two children do.**
 
@@ -490,7 +493,9 @@ an actor that runs. So a `start` of a `RUNNING` actor suspends it first. After
 the calls of a start the driver checks that it handed out both parts of the
 launch of this start (`Start::taken` in `src/tickets.rs`), and the start fails
 when it did not: the resume was no boot, or the agents of the boot have the
-parts of an earlier start.
+parts of an earlier start. An actor has one start at a time. A second `start`
+fails with `ABORTED` while the first is under way: the agents of one boot
+would get the parts of two launches.
 
 A suspend from the Substrate side (`kubectl-ate suspend`) is a stop for the
 gateway. The driver reports a `SUSPENDED` actor that has a snapshot as
