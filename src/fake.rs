@@ -34,8 +34,8 @@ struct State {
     /// Template name to the `GetActorTemplate` calls it has answered.
     templates: BTreeMap<String, usize>,
     actors: BTreeMap<String, ateapi::Actor>,
-    /// The actors that have an egress policy.
-    policies: BTreeSet<String>,
+    /// Actor name to its egress policy.
+    policies: BTreeMap<String, ateapi::EgressPolicy>,
     uids: u64,
     golden: Golden,
     /// RPC to the answers a test set for its next calls, oldest first.
@@ -168,6 +168,11 @@ impl FakeControl {
         };
         set_state(&mut actor, state);
         fake.actors.insert(name.to_string(), actor);
+    }
+
+    /// The rules of the actor's egress policy.
+    pub fn policy_rules(&self, actor: &str) -> Option<Vec<ateapi::EgressRule>> {
+        self.state().policies.get(actor).map(|p| p.rules.clone())
     }
 
     pub fn actor_state(&self, name: &str) -> Option<ActorState> {
@@ -314,9 +319,61 @@ impl Control for FakeControl {
         let name = name_of(req.actor.as_ref());
         let mut state = self.call("CreateActorEgressPolicy", &name)?;
         // egress_policy.go:125
-        if !state.policies.insert(name) {
+        if state.policies.contains_key(&name) {
             return Err(Status::already_exists("EgressPolicy already exists"));
         }
+        state.uids += 1;
+        let mut policy = req.egress_policy.unwrap_or_default();
+        let metadata = policy.metadata.get_or_insert_default();
+        metadata.uid = format!("uid-{}", state.uids);
+        metadata.version = 1;
+        state.policies.insert(name, policy);
+        Ok(())
+    }
+
+    async fn get_actor_egress_policy(
+        &self,
+        req: ateapi::GetActorEgressPolicyRequest,
+    ) -> Result<ateapi::EgressPolicy, Status> {
+        let name = name_of(req.actor.as_ref());
+        let state = self.call("GetActorEgressPolicy", &name)?;
+        // egress_policy.go:63
+        state
+            .policies
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| Status::not_found(format!("EgressPolicy for actor {name} not found")))
+    }
+
+    async fn update_actor_egress_policy(
+        &self,
+        req: ateapi::UpdateActorEgressPolicyRequest,
+    ) -> Result<(), Status> {
+        let name = name_of(req.actor.as_ref());
+        let mut state = self.call("UpdateActorEgressPolicy", &name)?;
+        let update = req.egress_policy.unwrap_or_default();
+        let guard = update.metadata.unwrap_or_default();
+        // egress_policy.go:131
+        if guard.uid.is_empty() || guard.version == 0 {
+            return Err(Status::invalid_argument(
+                "EgressPolicy UID and version are required",
+            ));
+        }
+        // egress_policy.go:123
+        let policy = state
+            .policies
+            .get_mut(&name)
+            .ok_or_else(|| Status::not_found("EgressPolicy not found"))?;
+        let metadata = policy.metadata.get_or_insert_default();
+        // egress_policy.go:127-129
+        if guard.uid != metadata.uid {
+            return Err(Status::aborted("EgressPolicy UID conflict"));
+        }
+        if guard.version != metadata.version {
+            return Err(Status::aborted("EgressPolicy version conflict"));
+        }
+        metadata.version += 1;
+        policy.rules = update.rules;
         Ok(())
     }
 
