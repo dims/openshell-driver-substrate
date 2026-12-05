@@ -20,7 +20,7 @@ use openshell_core::proto::compute::v1::{
 };
 use tokio::sync::{Mutex, broadcast};
 use tonic::{Request, Response, Status};
-use wire::PublicKey;
+use wire::SecretKey;
 
 use crate::conditions::actor_to_driver_sandbox;
 use crate::config::Config;
@@ -40,8 +40,9 @@ pub struct SubstrateComputeDriver {
     config: Arc<Config>,
     /// The gateway the supervisors dial, put into every launch.
     gateway: Arc<plan::Gateway>,
-    /// The key that the agents take a reply from. Each template names it.
-    key: PublicKey,
+    /// The driver's key. Each template names its public half and holds
+    /// the keys of the agents, which are made from it.
+    key: SecretKey,
     control: Arc<dyn ActorWriter>,
     /// The launch of each start under way, where the endpoint of the agents
     /// reads it.
@@ -74,7 +75,7 @@ impl SubstrateComputeDriver {
     pub fn new(
         config: Config,
         gateway: plan::Gateway,
-        key: PublicKey,
+        key: SecretKey,
         control: Arc<dyn ActorWriter>,
         tickets: Arc<Tickets>,
         registry: Arc<registry::Registry>,

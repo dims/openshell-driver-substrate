@@ -38,7 +38,12 @@ ActorTemplate {
                 "/sandbox",
             ],
             args: [],
-            env: [],
+            env: [
+                EnvVar {
+                    name: "OPENSHELL_SUBSTRATE_AGENT_KEY",
+                    value: "cd7cd4f427a4e37fd1b82fc72db0a550a30fade7a338cce32017d02098f3b675",
+                },
+            ],
             wakeup_probe: Some(
                 WakeupProbe {
                     http_get: Some(
@@ -99,7 +104,12 @@ ActorTemplate {
                 "17901",
             ],
             args: [],
-            env: [],
+            env: [
+                EnvVar {
+                    name: "OPENSHELL_SUBSTRATE_AGENT_KEY",
+                    value: "6222ccf3b588296f6778635ab976aca608221b4ff9b91511b05254ac70483861",
+                },
+            ],
             wakeup_probe: Some(
                 WakeupProbe {
                     http_get: Some(

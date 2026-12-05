@@ -74,10 +74,8 @@ fn fixture() -> Fixture {
 /// way for it: each takes its part of the launch and says that it runs it.
 /// The generation of the launch.
 fn agents(registry: &Registry, tickets: &Tickets, name: &str, uid: &str) -> Option<String> {
-    let key = wire::SecretKey::generate().public();
-    let ask = |role, have: Option<&str>| {
-        endpoint::reply(registry, tickets, (name, uid), role, have, &key)
-    };
+    let ask =
+        |role, have: Option<&str>| endpoint::reply(registry, tickets, (name, uid), role, have);
     let mut generation = None;
     for role in [wire::Role::Supervisor, wire::Role::Sandbox] {
         let Ok(wire::Reply::Run(manifest)) = ask(role, None) else {
@@ -192,8 +190,7 @@ impl Fixture {
 /// The generation of the part that the supervisor's agent of the first
 /// actor of `id` gets now.
 fn generation_of(tickets: &Tickets, id: &str) -> Option<String> {
-    let key = wire::SecretKey::generate().public();
-    match tickets.ask(id, "uid-1", wire::Role::Supervisor, None, &key) {
+    match tickets.ask(id, "uid-1", wire::Role::Supervisor, None) {
         Answer::Reply(wire::Reply::Run(manifest)) => Some(manifest.generation),
         Answer::NoTicket => None,
         other => panic!("{other:?}"),

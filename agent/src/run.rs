@@ -62,14 +62,14 @@ struct Failed {
 
 struct Agent {
     args: Args,
-    /// The driver seals each reply to it. It is as old as this process.
+    /// The key of this container. The driver seals each reply to it.
     key: SecretKey,
     gate: Arc<Gate>,
     child: Child,
 }
 
 /// Run the agent. It returns only when it cannot start.
-pub fn run(mut args: Args) -> io::Result<Infallible> {
+pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, args.probe_port))?;
     // Before the first thread: the phase changes the identity of one thread.
     let not_root = match args.root.take().map(|phase| phase.run()) {
@@ -86,7 +86,7 @@ pub fn run(mut args: Args) -> io::Result<Infallible> {
     });
     let mut agent = Agent {
         args,
-        key: SecretKey::generate(),
+        key,
         gate,
         child: Child::Nothing,
     };
@@ -178,7 +178,6 @@ impl Agent {
         let request = Request::Ask {
             role: self.args.role,
             have: self.running().map(|running| running.generation.clone()),
-            key: self.key.public(),
         };
         let response = self.post(&request)?;
         wire::open(&response.body, &self.args.driver_key, &self.key)

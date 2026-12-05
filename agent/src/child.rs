@@ -16,12 +16,17 @@ pub type Pid = libc::pid_t;
 
 const POLL: Duration = Duration::from_millis(20);
 
-/// Start `argv` with `env` added to the environment of this process.
+/// Start `argv` with `env` added to the environment of this process. The
+/// key of the container stays with the agent.
 pub fn start(argv: &[String], env: &BTreeMap<String, String>) -> io::Result<Pid> {
     let (program, arguments) = argv
         .split_first()
         .ok_or_else(|| io::Error::other("the command is empty"))?;
-    let child = Command::new(program).args(arguments).envs(env).spawn()?;
+    let child = Command::new(program)
+        .args(arguments)
+        .env_remove(wire::KEY_ENV)
+        .envs(env)
+        .spawn()?;
     let pid = Pid::try_from(child.id()).map_err(io::Error::other)?;
     // `collect` waits for it, as for each other process.
     drop(child);

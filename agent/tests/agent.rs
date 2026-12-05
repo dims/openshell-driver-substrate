@@ -32,6 +32,8 @@ enum Holds {
 struct Driver {
     port: u16,
     key: SecretKey,
+    /// The key of the agent's container.
+    agent: SecretKey,
     holds: Arc<Mutex<Holds>>,
     /// The driver seals with another key than the one the agent knows.
     forges: Arc<Mutex<bool>>,
@@ -42,11 +44,11 @@ impl Driver {
     fn start(holds: Holds) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let key = SecretKey::generate();
+        let (key, agent) = (SecretKey::generate(), SecretKey::generate());
         let holds = Arc::new(Mutex::new(holds));
         let forges = Arc::new(Mutex::new(false));
         let (seen, requests) = channel();
-        let (own, now, forged) = (key.clone(), holds.clone(), forges.clone());
+        let (own, to, now, forged) = (key.clone(), agent.public(), holds.clone(), forges.clone());
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 // The agent of a test that ended sends no whole request.
@@ -69,13 +71,13 @@ impl Driver {
                     },
                 };
                 let (status, body) = match (&request, reply) {
-                    (Request::Ask { key, .. }, Some(reply)) => {
+                    (Request::Ask { .. }, Some(reply)) => {
                         let from = if *forged.lock().unwrap() {
                             SecretKey::generate()
                         } else {
                             own.clone()
                         };
-                        ("200 OK", wire::seal(&reply, key, &from))
+                        ("200 OK", wire::seal(&reply, &to, &from))
                     }
                     (Request::Ask { .. }, None) => ("404 Not Found", Vec::new()),
                     (Request::Failed { .. }, _) => ("200 OK", Vec::new()),
@@ -93,6 +95,7 @@ impl Driver {
         Self {
             port,
             key,
+            agent,
             holds,
             forges,
             requests,
@@ -168,16 +171,24 @@ struct Agent {
     dir: tempfile::TempDir,
 }
 
+/// The agent binary as the template of `driver` starts it.
+fn command(driver: &Driver, role: &str, probe_port: u16) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_openshell-substrate-agent"));
+    command
+        .arg(role)
+        .args(["--endpoint", &format!("127.0.0.1:{}", driver.port)])
+        .args(["--driver-key", &driver.key.public().to_string()])
+        .args(["--dns", "127.0.0.1:53"])
+        .args(["--probe-port", &probe_port.to_string()])
+        .env(wire::KEY_ENV, driver.agent.hex());
+    command
+}
+
 impl Agent {
     fn start(driver: &Driver, role: &str, more: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let probe_port = free_port();
-        let process = Command::new(env!("CARGO_BIN_EXE_openshell-substrate-agent"))
-            .arg(role)
-            .args(["--endpoint", &format!("127.0.0.1:{}", driver.port)])
-            .args(["--driver-key", &driver.key.public().to_string()])
-            .args(["--dns", "127.0.0.1:53"])
-            .args(["--probe-port", &probe_port.to_string()])
+        let process = command(driver, role, probe_port)
             .args(more)
             .process_group(0)
             .spawn()
@@ -289,10 +300,13 @@ fn read(path: &Path) -> Option<String> {
 fn the_container_runs_what_the_driver_holds_before_the_probe_gets_200() {
     let driver = Driver::start(Holds::Wait);
     let agent = Agent::start(&driver, "supervisor", &[]);
-    let Request::Ask { role, have, key } = driver.next() else {
-        panic!("the first request is a question");
-    };
-    assert_eq!((role, have), (Role::Supervisor, None));
+    assert_eq!(
+        driver.next(),
+        Request::Ask {
+            role: Role::Supervisor,
+            have: None,
+        }
+    );
     assert_eq!(driver.next_have(), None);
     assert_eq!(agent.probe(), Some(503));
 
@@ -312,14 +326,7 @@ fn the_container_runs_what_the_driver_holds_before_the_probe_gets_200() {
     // The next wakeup with the same generation: the child stays.
     while driver.requests.try_recv().is_ok() {}
     agent.wake();
-    let Request::Ask {
-        have, key: again, ..
-    } = driver.next()
-    else {
-        panic!("a wakeup is a question");
-    };
-    assert_eq!(have.as_deref(), Some("1"));
-    assert_eq!(again, key, "one key for the life of the agent");
+    assert_eq!(driver.next_have().as_deref(), Some("1"));
     assert_eq!(agent.child("1"), Some(first));
     assert!(runs(first));
 
@@ -498,6 +505,49 @@ fn a_generation_runs_when_the_address_of_its_manifest_listens() {
         }
     );
     assert_eq!(read(&agent.token()), None);
+}
+
+#[test]
+fn the_key_of_the_container_stays_with_the_agent() {
+    let driver = Driver::start(Holds::Wait);
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    let written = agent.dir.path().join("env");
+    let mut manifest = agent.manifest("1");
+    manifest.argv = [
+        "/bin/sh",
+        "-c",
+        r#"env > "$0.new"; mv "$0.new" "$0"; exec sleep 600"#,
+    ]
+    .map(str::to_string)
+    .into_iter()
+    .chain([written.to_str().unwrap().to_string()])
+    .collect();
+    driver.hold(Holds::Generation(manifest));
+    agent.wake();
+    until("the child writes its environment", || written.exists());
+    let env = read(&written).unwrap();
+    assert!(env.contains("GENERATION=1\n"), "{env}");
+    assert!(!env.contains(wire::KEY_ENV), "{env}");
+}
+
+#[test]
+fn an_agent_with_no_key_in_its_environment_does_not_start() {
+    let driver = Driver::start(Holds::Wait);
+    for key in [None, Some("not a key")] {
+        let mut command = command(&driver, "supervisor", free_port());
+        command.env_remove(wire::KEY_ENV);
+        if let Some(key) = key {
+            command.env(wire::KEY_ENV, key);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{key:?}");
+        let said = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            said.starts_with(&format!("agent: {}: ", wire::KEY_ENV)),
+            "{said}"
+        );
+        assert!(!said.contains("not a key"), "{said}");
+    }
 }
 
 #[test]
