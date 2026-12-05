@@ -18,10 +18,11 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use jsonwebtoken::jwk::JwkSet;
-use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use jsonwebtoken::jwk::{Jwk, JwkSet};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
+
+use crate::jwt;
 
 const LONG_POLL: Duration = Duration::from_secs(20);
 
@@ -176,19 +177,6 @@ const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 /// removed stops verifying within this long.
 const JWKS_MAX_AGE: Duration = Duration::from_secs(300);
 
-#[derive(Deserialize)]
-struct Claims {
-    sub: String,
-    #[serde(rename = "actor.ate.dev")]
-    actor: Option<ActorClaims>,
-}
-
-#[derive(Deserialize)]
-struct ActorClaims {
-    #[serde(rename = "actorUID")]
-    actor_uid: String,
-}
-
 impl ActorJwtVerifier {
     /// `ca_pem` signs the IdP's certificate; the client trusts nothing else.
     pub fn new(
@@ -216,40 +204,18 @@ impl ActorJwtVerifier {
 
     /// The actor the token names, as `atespace/name`, and its uid.
     pub async fn verify(&self, token: &str) -> Result<(String, String), String> {
-        let header = jsonwebtoken::decode_header(token).map_err(|e| e.to_string())?;
-        if !matches!(header.alg, Algorithm::ES256 | Algorithm::RS256) {
-            return Err(format!("algorithm {:?} is not accepted", header.alg));
-        }
-        let kid = header.kid.ok_or("token has no kid")?;
-        let key = match self.key(&kid, false).await? {
+        let token = jwt::Token::parse(token)?;
+        let key = match self.key(token.key_id(), false).await? {
             Some(key) => key,
             None => self
-                .key(&kid, true)
+                .key(token.key_id(), true)
                 .await?
-                .ok_or_else(|| format!("unknown key {kid}"))?,
+                .ok_or_else(|| format!("unknown key {}", token.key_id()))?,
         };
-        let mut validation = Validation::new(header.alg);
-        validation.set_issuer(&[&self.issuer]);
-        validation.set_audience(&[&self.audience]);
-        // jsonwebtoken checks the two only in a token that carries them.
-        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
-        let claims = jsonwebtoken::decode::<Claims>(token, &key, &validation)
-            .map_err(|e| e.to_string())?
-            .claims;
-        let actor = claims
-            .sub
-            .strip_prefix("actor/")
-            .map(str::to_string)
-            .ok_or_else(|| format!("subject {} is not an actor", claims.sub))?;
-        let uid = claims
-            .actor
-            .map(|a| a.actor_uid)
-            .filter(|uid| !uid.is_empty())
-            .ok_or("token names no actor uid")?;
-        Ok((actor, uid))
+        token.verify(&key, &self.issuer, &self.audience)
     }
 
-    async fn key(&self, kid: &str, refresh: bool) -> Result<Option<DecodingKey>, String> {
+    async fn key(&self, kid: &str, refresh: bool) -> Result<Option<Jwk>, String> {
         let mut keys = self.keys.lock().await;
         let age = keys.as_ref().map(|(_, fetched)| fetched.elapsed());
         let stale = age.is_none_or(|age| age >= JWKS_REFRESH_INTERVAL);
@@ -267,12 +233,7 @@ impl ActorJwtVerifier {
                 .map_err(|e| format!("{}: {e}", self.jwks_url))?;
             *keys = Some((set, Instant::now()));
         }
-        let Some(jwk) = keys.as_ref().and_then(|(set, _)| set.find(kid)) else {
-            return Ok(None);
-        };
-        DecodingKey::from_jwk(jwk)
-            .map(Some)
-            .map_err(|e| e.to_string())
+        Ok(keys.as_ref().and_then(|(set, _)| set.find(kid)).cloned())
     }
 }
 
@@ -351,7 +312,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use jsonwebtoken::jwk::Jwk;
-    use jsonwebtoken::{EncodingKey, Header};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
     use serde_json::{Value, json};
     use tower::ServiceExt;
 

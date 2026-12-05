@@ -72,6 +72,7 @@ pub mod control;
 #[cfg(test)]
 mod fake;
 pub mod fragment;
+mod jwt;
 pub mod launch;
 pub mod limits;
 #[cfg(test)]
