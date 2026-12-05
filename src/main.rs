@@ -13,7 +13,7 @@ use std::sync::Arc;
 use clap::Parser;
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
 use openshell_driver_substrate::{
-    ApiControl, SubstrateComputeDriver, bundle, config, launch, registry,
+    ApiControl, SubstrateComputeDriver, bundle, config, jwt, launch, registry,
 };
 
 #[derive(Parser)]
@@ -58,7 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let registry = Arc::new(registry::Registry::open(
         config.state_dir.join("sandboxes"),
     )?);
-    let verifier = launch::ActorJwtVerifier::new(
+    let verifier = jwt::ActorJwtVerifier::new(
         config.tokens.issuer.clone(),
         config.tokens.audience.clone(),
         config.tokens.jwks_url.clone(),

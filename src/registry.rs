@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! What the driver keeps about each sandbox: the gateway's name for it, and
-//! whether the gateway stopped it. One file for each actor, written through
-//! to the disk before a call returns, so a driver restart and a host crash
-//! keep both. No file holds a secret.
+//! What the driver keeps about each sandbox: the gateway's name for it,
+//! whether the gateway stopped it, and the generation of its last start.
+//! One file for each actor, written through to the disk before a call
+//! returns, so a driver restart and a host crash keep them. No file holds a
+//! secret.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -22,6 +23,8 @@ struct Entry {
     /// suspension is Substrate's own and is reported as a wait, so the
     /// gateway keeps the sandbox's credentials for the supervisor's return.
     stopped: bool,
+    /// The launch of the last start. Empty before the first one.
+    generation: String,
 }
 
 pub struct Registry {
@@ -63,6 +66,17 @@ impl Registry {
 
     pub fn set_stopped(&self, actor: &str, stopped: bool) -> std::io::Result<()> {
         self.update(actor, |entry| entry.stopped = stopped)
+    }
+
+    pub fn set_generation(&self, actor: &str, generation: &str) -> std::io::Result<()> {
+        self.update(actor, |entry| entry.generation = generation.to_string())
+    }
+
+    /// The generation of the actor's last start, for an actor that the
+    /// registry holds.
+    #[must_use]
+    pub fn generation(&self, actor: &str) -> Option<String> {
+        self.lock().get(actor).map(|entry| entry.generation.clone())
     }
 
     pub fn remove(&self, actor: &str) -> std::io::Result<()> {
@@ -174,6 +188,8 @@ mod tests {
 
         let registry = open();
         registry.put("a1", "alice").unwrap();
+        assert_eq!(registry.generation("a1").unwrap(), "");
+        registry.set_generation("a1", "g7").unwrap();
         registry.set_stopped("a1", true).unwrap();
         // A stop of an actor that the registry does not know.
         registry.set_stopped("a2", true).unwrap();
@@ -184,6 +200,8 @@ mod tests {
         let registry = open();
         assert_eq!(registry.names(), names(&[("a1", "alice")]));
         assert_eq!(registry.stopped(), set(&["a1", "a2"]));
+        assert_eq!(registry.generation("a1").unwrap(), "g7");
+        assert_eq!(registry.generation("a3"), None);
         registry.set_stopped("a1", false).unwrap();
         registry.set_stopped("a1", false).unwrap();
         registry.remove("a2").unwrap();
