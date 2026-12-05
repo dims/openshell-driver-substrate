@@ -14,7 +14,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use wire::{File, Manifest, Reply, Request, Role, SecretKey};
+use wire::{File, Manifest, Reply, Request, SecretKey};
 
 /// What the driver of the test holds for the agent.
 #[derive(Clone)]
@@ -62,7 +62,9 @@ impl Driver {
                 let Some(body) = read_body(&mut stream) else {
                     continue;
                 };
-                let request = Request::from_json(&body).unwrap();
+                let request = Request::open(&body, &container.public(), &own)
+                    .expect("a request is in a box from the key of the container")
+                    .unwrap();
                 let reply = match &request {
                     Request::Failed { .. } => None,
                     Request::Ask { have, .. } => match now.lock().unwrap().clone() {
@@ -80,14 +82,13 @@ impl Driver {
                 };
                 let (status, body) = match (&request, reply) {
                     (Request::Ask { key, .. }, Some(reply)) => {
-                        // The two secret keys of a box make the same box.
-                        let (to, from) = if *forged.lock().unwrap() {
-                            (own.public(), &container)
+                        let from = if *forged.lock().unwrap() {
+                            &container
                         } else {
-                            (container.public(), &own)
+                            &own
                         };
                         if !*repeated.lock().unwrap() {
-                            last = wire::seal(&reply, key, &to, from);
+                            last = reply.seal(key, from);
                         }
                         ("200 OK", last.clone())
                     }
@@ -339,10 +340,10 @@ fn read(path: &Path) -> Option<String> {
 fn the_container_runs_what_the_driver_holds_before_the_probe_gets_200() {
     let driver = Driver::start(Holds::Wait);
     let agent = Agent::start(&driver, "supervisor", &[]);
-    let Request::Ask { role, have, key } = driver.next() else {
+    let Request::Ask { have, key } = driver.next() else {
         panic!("the first request is a question");
     };
-    assert_eq!((role, have), (Role::Supervisor, None));
+    assert_eq!(have, None);
     assert_eq!(driver.next_have(), None);
     assert_eq!(agent.probe(), Some(503));
 
@@ -362,10 +363,7 @@ fn the_container_runs_what_the_driver_holds_before_the_probe_gets_200() {
     // The next wakeup with the same generation: the child stays.
     while driver.requests.try_recv().is_ok() {}
     agent.wake();
-    let Request::Ask {
-        have, key: again, ..
-    } = driver.next()
-    else {
+    let Request::Ask { have, key: again } = driver.next() else {
         panic!("a wakeup is a question");
     };
     assert_eq!(have.as_deref(), Some("1"));
@@ -387,7 +385,6 @@ fn the_container_runs_what_the_driver_holds_before_the_probe_gets_200() {
     assert_eq!(
         driver.next(),
         Request::Failed {
-            role: Role::Supervisor,
             generation: Some("2".to_string()),
             text: "the child ended (signal: 9 (SIGKILL))".to_string(),
         }
@@ -466,7 +463,6 @@ fn a_child_that_ends_in_a_wakeup_is_reported_before_the_next_question() {
     assert_eq!(
         after,
         Request::Failed {
-            role: Role::Supervisor,
             generation: Some("1".to_string()),
             text: "the child ended (signal: 9 (SIGKILL))".to_string(),
         }
@@ -542,7 +538,6 @@ fn a_generation_runs_when_the_address_of_its_manifest_listens() {
     assert_eq!(
         failed,
         Request::Failed {
-            role: Role::Supervisor,
             generation: Some("2".to_string()),
             text: format!("the child ended (exit status: 3) before {other} listened"),
         }
@@ -687,7 +682,6 @@ fn a_sandbox_container_that_does_not_start_as_root_reports_it() {
     assert_eq!(
         driver.next(),
         Request::Failed {
-            role: Role::Sandbox,
             generation: None,
             text: format!("the container starts as uid {euid}: the image must not name a USER"),
         }

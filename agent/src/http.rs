@@ -19,7 +19,7 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
-/// POST `body` as JSON to `path` at `address`, for the host name `host`.
+/// POST `body` to `path` at `address`, for the host name `host`.
 pub fn post(address: SocketAddrV4, host: &str, path: &str, body: &[u8]) -> io::Result<Response> {
     let mut stream = TcpStream::connect_timeout(&address.into(), CONNECT_TIMEOUT)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
@@ -27,7 +27,7 @@ pub fn post(address: SocketAddrV4, host: &str, path: &str, body: &[u8]) -> io::R
     write!(
         stream,
         "POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer x\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+         Content-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(body)?;
@@ -162,7 +162,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = Vec::new();
             let expected = "POST /v1/agent HTTP/1.1\r\nHost: driver.svc:17790\r\n\
-                 Authorization: Bearer x\r\nContent-Type: application/json\r\n\
+                 Authorization: Bearer x\r\nContent-Type: application/octet-stream\r\n\
                  Content-Length: 2\r\nConnection: close\r\n\r\n{}";
             while request.len() < expected.len() {
                 let mut buffer = [0; 512];

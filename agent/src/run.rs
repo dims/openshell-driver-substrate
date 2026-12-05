@@ -62,7 +62,8 @@ struct Failed {
 
 struct Agent {
     args: Args,
-    /// The key of this container. The driver seals each reply to it.
+    /// The key of this container. Each request goes to the driver in a box
+    /// from it.
     key: SecretKey,
     gate: Arc<Gate>,
     child: Child,
@@ -162,7 +163,8 @@ impl Agent {
             .map_err(|e| format!("the lookup of {} at {resolver}: {e}", endpoint.host))?;
         let host = format!("{}:{}", endpoint.host, endpoint.port);
         let address = SocketAddrV4::new(address, endpoint.port);
-        let response = http::post(address, &host, wire::PATH, &request.to_json())
+        let sealed = request.seal(&self.args.driver_key, &self.key);
+        let response = http::post(address, &host, wire::PATH, &sealed)
             .map_err(|e| format!("the request to {host}: {e}"))?;
         if response.status != 200 {
             return Err(format!(
@@ -179,12 +181,11 @@ impl Agent {
         let question = SecretKey::generate();
         let have = self.running().map(|running| running.generation.clone());
         let request = Request::Ask {
-            role: self.args.role,
             have: have.clone(),
             key: question.public(),
         };
         let response = self.post(&request)?;
-        let reply = wire::open(&response.body, &self.args.driver_key, &self.key, &question)?;
+        let reply = Reply::open(&response.body, &self.args.driver_key, &question)?;
         // The question can change on its way to the driver.
         match reply {
             Reply::Keep(kept) if have.as_ref() != Some(&kept) => Err(format!(
@@ -278,7 +279,6 @@ impl Agent {
             return;
         }
         let request = Request::Failed {
-            role: self.args.role,
             generation: failed.generation.clone(),
             text: failed.text.clone(),
         };

@@ -7,9 +7,8 @@
 //! of its own. So the key is one for each container of the template, the
 //! same in each sandbox of this driver, and the driver makes it from its
 //! own key. The template puts it in the environment of the container's
-//! first process, and the endpoint seals each reply for that container to
-//! it. The key opens a reply only: the driver gives one to a request with
-//! the token of the actor.
+//! first process. The agent seals each request with it, and the endpoint
+//! takes a request of an actor's token only in a box from one of the keys.
 
 use sha2::{Digest, Sha256};
 use wire::{Role, SecretKey};
