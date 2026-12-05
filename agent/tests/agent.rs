@@ -314,6 +314,7 @@ fn the_container_runs_what_the_driver_holds_before_the_probe_gets_200() {
         driver.next(),
         Request::Failed {
             role: Role::Supervisor,
+            generation: Some("2".to_string()),
             text: "the child ended (signal: 9 (SIGKILL))".to_string(),
         }
     );
@@ -390,6 +391,7 @@ fn a_child_that_ends_in_a_wakeup_is_reported_before_the_next_question() {
         after,
         Request::Failed {
             role: Role::Supervisor,
+            generation: Some("1".to_string()),
             text: "the child ended (signal: 9 (SIGKILL))".to_string(),
         }
     );
@@ -437,6 +439,7 @@ fn a_generation_runs_when_the_address_of_its_manifest_listens() {
         failed,
         Request::Failed {
             role: Role::Supervisor,
+            generation: Some("2".to_string()),
             text: format!("the child ended (exit status: 3) before {other} listened"),
         }
     );
@@ -494,6 +497,7 @@ fn a_sandbox_container_that_does_not_start_as_root_reports_it() {
         driver.next(),
         Request::Failed {
             role: Role::Sandbox,
+            generation: None,
             text: format!("the container starts as uid {euid}: the image must not name a USER"),
         }
     );

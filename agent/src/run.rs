@@ -53,6 +53,8 @@ struct Running {
 }
 
 struct Failed {
+    /// The generation that ended or did not start.
+    generation: Option<String>,
     text: String,
     /// When the driver hears it next.
     report: Instant,
@@ -95,7 +97,7 @@ pub fn run(mut args: Args) -> io::Result<Infallible> {
         // The process was never root and can start no child. The gate stays
         // shut, and the driver gets the reason.
         Some(text) => {
-            agent.fail(text);
+            agent.fail(None, text);
             loop {
                 agent.report();
                 std::thread::sleep(TICK);
@@ -119,8 +121,9 @@ impl Agent {
     fn step(&mut self) {
         let pid = self.running().map(|running| running.pid);
         if let Some(status) = child::collect(pid) {
+            let generation = self.running().map(|running| running.generation.clone());
             self.remove_files();
-            self.fail(format!("the child ended ({status})"));
+            self.fail(generation, format!("the child ended ({status})"));
             std::thread::sleep(RETRY);
         }
         // Before the next question: the driver hears first why the last
@@ -135,9 +138,10 @@ impl Agent {
                 }
                 Ok(Reply::Run(manifest)) => {
                     self.stop();
+                    let generation = manifest.generation.clone();
                     if let Err(e) = self.start(manifest) {
                         self.stop();
-                        self.fail(e);
+                        self.fail(Some(generation), e);
                         std::thread::sleep(RETRY);
                     }
                 }
@@ -244,9 +248,10 @@ impl Agent {
         }
     }
 
-    fn fail(&mut self, text: String) {
+    fn fail(&mut self, generation: Option<String>, text: String) {
         self.log(&text);
         self.child = Child::Failed(Failed {
+            generation,
             text,
             report: Instant::now(),
         });
@@ -261,6 +266,7 @@ impl Agent {
         }
         let request = Request::Failed {
             role: self.args.role,
+            generation: failed.generation.clone(),
             text: failed.text.clone(),
         };
         if let Err(e) = self.post(&request) {

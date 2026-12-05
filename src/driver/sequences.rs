@@ -634,7 +634,8 @@ async fn a_failed_start_puts_the_mark_back_and_says_what_an_agent_reported() {
     // probe then ends the resume.
     let tickets = f.tickets.clone();
     f.fake.before("ResumeActor", move |_| {
-        assert!(tickets.report("s1", "uid-1", "the sandbox container: no child".to_string()));
+        let text = "the sandbox container: no child".to_string();
+        assert!(tickets.report("s1", "uid-1", None, text));
     });
     f.fake.fail_next(
         "ResumeActor",
@@ -673,11 +674,15 @@ async fn a_start_that_the_gateway_cancels_ends_its_ticket() {
 async fn a_running_sandbox_whose_agent_reports_no_child_is_not_ready_until_its_next_start() {
     let f = fixture();
     f.create("s1").await.unwrap();
-    assert!(f.tickets.report(
-        "s1",
-        "uid-1",
-        "the supervisor container: the child ended".to_string()
-    ));
+    let generation = f.driver.registry.generation("s1").unwrap();
+    let report = {
+        let tickets = f.tickets.clone();
+        move || {
+            let text = "the supervisor container: the child ended".to_string();
+            assert!(tickets.report("s1", "uid-1", Some(&generation), text));
+        }
+    };
+    report();
     let get = || async {
         let request = GetSandboxRequest {
             sandbox_id: "s1".to_string(),
@@ -695,6 +700,8 @@ async fn a_running_sandbox_whose_agent_reports_no_child_is_not_ready_until_its_n
     );
 
     f.stop("s1").await.unwrap();
+    // The agent of the snapshot has no child yet, and says so again.
+    f.fake.before("ResumeActor", move |_| report());
     f.start("s1", "generation-2").await.unwrap();
     assert!(has(&get().await, "Ready", "True"));
 }
@@ -735,7 +742,10 @@ async fn delete_removes_the_actor_the_report_and_the_mark() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
-    assert!(f.tickets.report("s1", "uid-1", "no child".to_string()));
+    assert!(
+        f.tickets
+            .report("s1", "uid-1", None, "no child".to_string())
+    );
     f.fake.take_calls();
     let mut deleting = f.driver.deleting.subscribe();
 
