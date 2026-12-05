@@ -26,7 +26,7 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use tonic::Status;
 
-use crate::{Control, SubstrateComputeConfig, ateapi, limits};
+use crate::{ActorWriter, SubstrateComputeConfig, ateapi, limits};
 
 const READY_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -271,7 +271,7 @@ pub enum TemplateError {
 /// name and an existing, healthy template is `CreateActorTemplate`
 /// (`AlreadyExists`) and one `GetActorTemplate`.
 pub async fn ensure_ready(
-    control: &dyn Control,
+    control: &dyn ActorWriter,
     name: &str,
     atespace: &str,
     sandbox: &DriverSandbox,

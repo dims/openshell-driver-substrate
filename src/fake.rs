@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! An in-memory `Control` for tests. It keeps the rules of ate-api-server
+//! An in-memory `ateapi.Control` for tests. It keeps the rules of ate-api-server
 //! that the driver's sequences depend on. Each rule names its source in
 //! Substrate at the commit in `substrate.rev`, under
 //! `cmd/ateapi/internal/controlapi`.
@@ -12,7 +12,7 @@ use std::sync::{Mutex, MutexGuard};
 use tonic::Status;
 
 use crate::ateapi::{self, ActorState};
-use crate::control::Control;
+use crate::substrate::{ActorReader, ActorWriter};
 
 /// What the golden snapshot of every template does.
 #[derive(Default)]
@@ -193,7 +193,7 @@ impl FakeControl {
 }
 
 #[tonic::async_trait]
-impl Control for FakeControl {
+impl ActorReader for FakeControl {
     async fn get_atespace(&self, req: ateapi::GetAtespaceRequest) -> Result<(), Status> {
         let name = name_of(req.atespace.as_ref());
         let state = self.call("GetAtespace", &name)?;
@@ -201,42 +201,6 @@ impl Control for FakeControl {
         if !state.atespaces.contains(&name) {
             return Err(Status::not_found(format!("Atespace {name} not found")));
         }
-        Ok(())
-    }
-
-    async fn create_atespace(&self, req: ateapi::CreateAtespaceRequest) -> Result<(), Status> {
-        let name = req
-            .atespace
-            .and_then(|a| a.metadata)
-            .map(|m| m.name)
-            .unwrap_or_default();
-        let mut state = self.call("CreateAtespace", &name)?;
-        // atespace.go:56
-        if !state.atespaces.insert(name.clone()) {
-            return Err(Status::already_exists(format!(
-                "Atespace {name} already exists"
-            )));
-        }
-        Ok(())
-    }
-
-    async fn create_actor_template(
-        &self,
-        req: ateapi::CreateActorTemplateRequest,
-    ) -> Result<(), Status> {
-        let name = req
-            .actor_template
-            .and_then(|t| t.metadata)
-            .map(|m| m.name)
-            .unwrap_or_default();
-        let mut state = self.call("CreateActorTemplate", &name)?;
-        // actor_template.go:53
-        if state.templates.contains_key(&name) {
-            return Err(Status::already_exists(format!(
-                "ActorTemplate {name} already exists"
-            )));
-        }
-        state.templates.insert(name, 0);
         Ok(())
     }
 
@@ -279,6 +243,89 @@ impl Control for FakeControl {
             }),
             ..Default::default()
         })
+    }
+
+    async fn get_actor_egress_policy(
+        &self,
+        req: ateapi::GetActorEgressPolicyRequest,
+    ) -> Result<ateapi::EgressPolicy, Status> {
+        let name = name_of(req.actor.as_ref());
+        let state = self.call("GetActorEgressPolicy", &name)?;
+        // egress_policy.go:63
+        state
+            .policies
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| Status::not_found(format!("EgressPolicy for actor {name} not found")))
+    }
+
+    async fn get_actor(&self, req: ateapi::GetActorRequest) -> Result<ateapi::Actor, Status> {
+        let name = name_of(req.actor.as_ref());
+        let state = self.call("GetActor", &name)?;
+        // actor.go:211
+        state
+            .actors
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| no_actor(&name))
+    }
+
+    async fn list_actors(
+        &self,
+        req: ateapi::ListActorsRequest,
+    ) -> Result<ateapi::ListActorsResponse, Status> {
+        let options = req.options.unwrap_or_default();
+        let subject = format!(
+            "{} {} {:?}",
+            req.atespace, options.page_size, options.page_token
+        );
+        let mut state = self.call("ListActors", &subject)?;
+        if let Some(page) = state.pages.pop_front() {
+            return Ok(page);
+        }
+        Ok(ateapi::ListActorsResponse {
+            actors: state.actors.values().cloned().collect(),
+            next_page_token: String::new(),
+        })
+    }
+}
+
+#[tonic::async_trait]
+impl ActorWriter for FakeControl {
+    async fn create_atespace(&self, req: ateapi::CreateAtespaceRequest) -> Result<(), Status> {
+        let name = req
+            .atespace
+            .and_then(|a| a.metadata)
+            .map(|m| m.name)
+            .unwrap_or_default();
+        let mut state = self.call("CreateAtespace", &name)?;
+        // atespace.go:56
+        if !state.atespaces.insert(name.clone()) {
+            return Err(Status::already_exists(format!(
+                "Atespace {name} already exists"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn create_actor_template(
+        &self,
+        req: ateapi::CreateActorTemplateRequest,
+    ) -> Result<(), Status> {
+        let name = req
+            .actor_template
+            .and_then(|t| t.metadata)
+            .map(|m| m.name)
+            .unwrap_or_default();
+        let mut state = self.call("CreateActorTemplate", &name)?;
+        // actor_template.go:53
+        if state.templates.contains_key(&name) {
+            return Err(Status::already_exists(format!(
+                "ActorTemplate {name} already exists"
+            )));
+        }
+        state.templates.insert(name, 0);
+        Ok(())
     }
 
     async fn delete_actor_template(
@@ -331,20 +378,6 @@ impl Control for FakeControl {
         Ok(())
     }
 
-    async fn get_actor_egress_policy(
-        &self,
-        req: ateapi::GetActorEgressPolicyRequest,
-    ) -> Result<ateapi::EgressPolicy, Status> {
-        let name = name_of(req.actor.as_ref());
-        let state = self.call("GetActorEgressPolicy", &name)?;
-        // egress_policy.go:63
-        state
-            .policies
-            .get(&name)
-            .cloned()
-            .ok_or_else(|| Status::not_found(format!("EgressPolicy for actor {name} not found")))
-    }
-
     async fn update_actor_egress_policy(
         &self,
         req: ateapi::UpdateActorEgressPolicyRequest,
@@ -375,36 +408,6 @@ impl Control for FakeControl {
         metadata.version += 1;
         policy.rules = update.rules;
         Ok(())
-    }
-
-    async fn get_actor(&self, req: ateapi::GetActorRequest) -> Result<ateapi::Actor, Status> {
-        let name = name_of(req.actor.as_ref());
-        let state = self.call("GetActor", &name)?;
-        // actor.go:211
-        state
-            .actors
-            .get(&name)
-            .cloned()
-            .ok_or_else(|| no_actor(&name))
-    }
-
-    async fn list_actors(
-        &self,
-        req: ateapi::ListActorsRequest,
-    ) -> Result<ateapi::ListActorsResponse, Status> {
-        let options = req.options.unwrap_or_default();
-        let subject = format!(
-            "{} {} {:?}",
-            req.atespace, options.page_size, options.page_token
-        );
-        let mut state = self.call("ListActors", &subject)?;
-        if let Some(page) = state.pages.pop_front() {
-            return Ok(page);
-        }
-        Ok(ateapi::ListActorsResponse {
-            actors: state.actors.values().cloned().collect(),
-            next_page_token: String::new(),
-        })
     }
 
     async fn resume_actor(&self, req: ateapi::ResumeActorRequest) -> Result<(), Status> {

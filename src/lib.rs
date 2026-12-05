@@ -34,7 +34,7 @@ use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status};
 
 use conditions::actor_to_driver_sandbox;
-pub use control::{ApiConfig, ApiControl, Control};
+pub use substrate::{ActorReader, ActorWriter, ApiConfig, ApiControl};
 
 /// Poll interval for the synthetic `watch_sandboxes` stream. `ateapi.Control`
 /// has no streaming watch RPC, so the driver materialises one by diffing
@@ -68,7 +68,6 @@ pub mod ateapi {
 pub mod bundle;
 mod conditions;
 pub mod configfile;
-pub mod control;
 #[cfg(test)]
 mod fake;
 pub mod fragment;
@@ -78,6 +77,7 @@ pub mod limits;
 pub mod registry;
 #[cfg(test)]
 mod sequences;
+pub mod substrate;
 pub mod template;
 
 const DRIVER_NAME: &str = "substrate";
@@ -184,7 +184,7 @@ impl From<SubstrateDriverError> for Status {
 #[derive(Clone)]
 pub struct SubstrateComputeDriver {
     config: Arc<SubstrateComputeConfig>,
-    control: Arc<dyn Control>,
+    control: Arc<dyn ActorWriter>,
     /// Where the launch endpoint reads from.
     bundles: Arc<launch::BundleStore>,
     /// The gateway's name for each sandbox and its stop mark. The mark goes
@@ -213,7 +213,7 @@ impl SubstrateComputeDriver {
     #[must_use]
     pub fn new(
         config: SubstrateComputeConfig,
-        control: Arc<dyn Control>,
+        control: Arc<dyn ActorWriter>,
         bundles: Arc<launch::BundleStore>,
         registry: Arc<registry::Registry>,
     ) -> Self {
@@ -407,7 +407,11 @@ fn registry_error(actor: &str, e: &std::io::Error) -> Status {
 type WatchStream = Pin<Box<dyn Stream<Item = Result<WatchSandboxesEvent, Status>> + Send>>;
 
 /// The uid of the actor as Substrate has it now.
-async fn actor_uid(control: &dyn Control, atespace: &str, name: &str) -> Result<String, Status> {
+async fn actor_uid(
+    control: &dyn ActorReader,
+    atespace: &str,
+    name: &str,
+) -> Result<String, Status> {
     Ok(control
         .get_actor(ateapi::GetActorRequest {
             actor: Some(ateapi::ObjectRef {
@@ -597,7 +601,7 @@ async fn sleep_or_closed<T>(tx: &mpsc::Sender<T>) -> bool {
 /// may return an empty page with a continuation token, so it is walked to
 /// the end.
 async fn list_atespace_actors(
-    control: &dyn Control,
+    control: &dyn ActorReader,
     atespace: &str,
 ) -> Result<Vec<ateapi::Actor>, Status> {
     let mut actors = Vec::new();
@@ -624,7 +628,7 @@ async fn list_atespace_actors(
 /// a golden snapshot takes, the reconciler's golden actor too. The gateway
 /// drops an id it does not know.
 async fn list_driver_actors(
-    control: &dyn Control,
+    control: &dyn ActorReader,
     atespace: &str,
 ) -> Result<Vec<ateapi::Actor>, Status> {
     let mut actors = list_atespace_actors(control, atespace).await?;
