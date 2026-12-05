@@ -15,7 +15,7 @@ use crate::rootphase::RootPhase;
 
 pub const USAGE: &str = "\
 usage: agent supervisor|sandbox --endpoint HOST:PORT --driver-key KEY --dns ADDRESS:PORT --probe-port PORT
-       the sandbox role also takes --uid UID --gid GID --resolver-file FILE --nameserver ADDRESS --private-dir DIR --workdir DIR";
+       the sandbox role also takes --uid UID --gid GID --resolver-file FILE --nameserver ADDRESS --private-dir DIR --public-dir DIR --workdir DIR";
 
 #[derive(Debug, PartialEq)]
 pub struct Args {
@@ -98,6 +98,7 @@ impl Args {
                     uid: flags.identity("--uid")?,
                     gid: flags.identity("--gid")?,
                     private: flags.take("--private-dir")?,
+                    public: flags.take("--public-dir")?,
                     workdir: flags.take("--workdir")?,
                 }),
             },
@@ -136,7 +137,7 @@ mod tests {
             .collect()
     }
 
-    const ROOT: [&str; 12] = [
+    const ROOT: [&str; 14] = [
         "--uid",
         "1000",
         "--gid",
@@ -147,6 +148,8 @@ mod tests {
         "127.0.0.53",
         "--private-dir",
         "/.openshell/channel/sandbox",
+        "--public-dir",
+        "/run/openshell-supervisor-ca",
         "--workdir",
         "/sandbox",
     ];
@@ -178,6 +181,7 @@ mod tests {
                 uid: 1000,
                 gid: 1001,
                 private: "/.openshell/channel/sandbox".into(),
+                public: "/run/openshell-supervisor-ca".into(),
                 workdir: "/sandbox".into(),
             })
         );

@@ -2,14 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The root phase of the sandbox container. The container starts as uid 0
-//! with CHOWN, SETGID, SETPCAP and SETUID, for four things that an
+//! with CHOWN, SETGID, SETPCAP and SETUID, for five things that an
 //! unchanged image needs: the resolver file in a root-owned `/etc`, a
-//! directory for the agent's files, a working directory for the workload,
-//! and the drop to the workload's identity.
+//! directory for the agent's files, a directory that the child fills for
+//! the workload, a working directory for the workload, and the drop to the
+//! workload's identity.
 //!
 //! The phase reads its arguments only: it ends before the agent takes any
-//! input from the network. It follows no link and changes the owner of two
-//! directories, not of a tree. It runs before the agent starts a thread,
+//! input from the network. It follows no link and changes the owner of
+//! three directories, not of a tree. It runs before the agent starts a thread,
 //! because the capability calls change one thread.
 
 use std::ffi::OsString;
@@ -31,6 +32,8 @@ pub struct RootPhase {
     /// The directory of the agent's files. The phase makes it with its
     /// parents, for the workload's identity only.
     pub private: PathBuf,
+    /// A directory of the workload's identity that each user can read.
+    pub public: PathBuf,
     /// The workload's working directory.
     pub workdir: PathBuf,
 }
@@ -59,7 +62,7 @@ impl std::fmt::Display for Failure {
 }
 
 impl RootPhase {
-    /// Point the resolver file at the nameserver, give the two directories
+    /// Point the resolver file at the nameserver, give the three directories
     /// to the workload's identity, become that identity with no capability
     /// and with `no_new_privs`, and enter the working directory.
     pub fn run(&self) -> Result<(), Failure> {
@@ -77,6 +80,7 @@ impl RootPhase {
             fs::create_dir_all(parent)?;
         }
         own_dir(&self.private, 0o700, self.uid, self.gid)?;
+        own_dir(&self.public, 0o755, self.uid, self.gid)?;
         own_dir(&self.workdir, 0o755, self.uid, self.gid)?;
         drop_to(self.uid, self.gid)?;
         std::env::set_current_dir(&self.workdir)
@@ -266,6 +270,7 @@ mod tests {
             uid: 1000,
             gid: 1000,
             private: dir.path().join("private"),
+            public: dir.path().join("public"),
             workdir: dir.path().join("sandbox"),
         };
         let failure = phase.run().unwrap_err();
