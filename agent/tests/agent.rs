@@ -22,6 +22,8 @@ enum Holds {
     /// This generation: `run` to an agent that has another one, `keep` to
     /// one that has it.
     Generation(Manifest),
+    /// `keep` for this generation, whatever the agent has.
+    Keep(String),
     /// Nothing yet.
     Wait,
     /// No start is under way, and the agent has not the generation of the
@@ -64,10 +66,11 @@ impl Driver {
                 let reply = match &request {
                     Request::Failed { .. } => None,
                     Request::Ask { have, .. } => match now.lock().unwrap().clone() {
+                        Holds::Keep(generation) => Some(Reply::Keep(generation)),
                         Holds::Wait => Some(Reply::Wait),
                         Holds::Generation(manifest) => {
                             Some(if have.as_ref() == Some(&manifest.generation) {
-                                Reply::Keep
+                                Reply::Keep(manifest.generation)
                             } else {
                                 Reply::Run(manifest)
                             })
@@ -603,6 +606,28 @@ fn a_reply_from_the_holder_of_the_key_of_the_container_opens_no_gate() {
     *driver.forges.lock().unwrap() = false;
     agent.wake();
     agent.running("1");
+}
+
+#[test]
+fn a_keep_of_a_generation_that_the_container_does_not_run_opens_no_gate() {
+    let driver = Driver::start(Holds::Keep("1".to_string()));
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    for _ in 0..2 {
+        let question = agent.waking(&driver);
+        assert!(matches!(question, Request::Ask { have: None, .. }));
+    }
+
+    // With a child of another generation.
+    driver.hold(Holds::Generation(agent.manifest("1")));
+    agent.wake();
+    let child = agent.running("1");
+    driver.hold(Holds::Keep("2".to_string()));
+    while driver.requests.try_recv().is_ok() {}
+    for _ in 0..2 {
+        let question = agent.waking(&driver);
+        assert!(matches!(question, Request::Ask { have: Some(_), .. }));
+    }
+    assert!(runs(child));
 }
 
 #[test]

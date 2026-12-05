@@ -131,7 +131,7 @@ impl Agent {
         self.report();
         if self.gate.checking() {
             match self.ask() {
-                Ok(Reply::Keep) => self.gate.open(),
+                Ok(Reply::Keep(_)) => self.gate.open(),
                 Ok(Reply::Wait) => {
                     self.stop();
                     std::thread::sleep(WAIT);
@@ -177,13 +177,22 @@ impl Agent {
     fn ask(&self) -> Result<Reply, String> {
         // A key for this question: the reply opens with it only.
         let question = SecretKey::generate();
+        let have = self.running().map(|running| running.generation.clone());
         let request = Request::Ask {
             role: self.args.role,
-            have: self.running().map(|running| running.generation.clone()),
+            have: have.clone(),
             key: question.public(),
         };
         let response = self.post(&request)?;
-        wire::open(&response.body, &self.args.driver_key, &self.key, &question)
+        let reply = wire::open(&response.body, &self.args.driver_key, &self.key, &question)?;
+        // The question can change on its way to the driver.
+        match reply {
+            Reply::Keep(kept) if have.as_ref() != Some(&kept) => Err(format!(
+                "the driver keeps generation {kept}, and this container runs {}",
+                have.as_deref().unwrap_or("no child")
+            )),
+            reply => Ok(reply),
+        }
     }
 
     /// Write the files and start the child. The container runs the

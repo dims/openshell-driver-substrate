@@ -83,7 +83,7 @@ fn agents(registry: &Registry, tickets: &Tickets, name: &str, uid: &str) -> Opti
         };
         assert_eq!(
             ask(role, Some(manifest.generation.as_str())),
-            Ok(wire::Reply::Keep)
+            Ok(wire::Reply::Keep(manifest.generation.clone()))
         );
         generation = Some(manifest.generation);
     }
