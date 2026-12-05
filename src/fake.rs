@@ -28,10 +28,13 @@ struct State {
     hooks: HashMap<&'static str, Hook>,
     pages: VecDeque<ateapi::ListActorsResponse>,
     resume_hangs: bool,
+    /// What the agents of an actor do at a wakeup, by its name and uid.
+    agents: Option<Agents>,
     calls: Vec<String>,
 }
 
 type Hook = Box<dyn FnOnce(&FakeControl) + Send>;
+type Agents = Box<dyn Fn(&str, &str) + Send>;
 
 #[derive(Default)]
 pub struct FakeControl(Mutex<State>);
@@ -145,6 +148,12 @@ impl FakeControl {
         };
         set_state(&mut actor, state);
         fake.actors.insert(name.to_string(), actor);
+    }
+
+    /// `agents` runs at each wakeup of an actor, before `ResumeActor`
+    /// returns. It makes no call to the fake.
+    pub fn at_wakeup(&self, agents: impl Fn(&str, &str) + Send + 'static) {
+        self.state().agents = Some(Box::new(agents));
     }
 
     /// The next `ResumeActor` does not return: no wakeup probe gets its 200.
@@ -347,7 +356,8 @@ impl ActorWriter for FakeControl {
             std::future::pending::<()>().await;
         }
         let mut state = self.state();
-        let actor = state.actors.get_mut(&name).ok_or_else(|| no_actor(&name))?;
+        let State { actors, agents, .. } = &mut *state;
+        let actor = actors.get_mut(&name).ok_or_else(|| no_actor(&name))?;
         // workflow_resume.go:87
         check_guards(actor, &options.uid, options.version)?;
         match state_of(actor) {
@@ -355,6 +365,10 @@ impl ActorWriter for FakeControl {
             ActorState::Running => Ok(()),
             ActorState::Suspended | ActorState::Resuming => {
                 set_state(actor, ActorState::Running);
+                // The wakeup probes get their 200 before the call returns.
+                if let (Some(agents), Some(metadata)) = (agents, &actor.metadata) {
+                    agents(&name, &metadata.uid);
+                }
                 Ok(())
             }
             // workflow_resume.go:254-264

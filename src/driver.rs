@@ -127,8 +127,8 @@ impl SubstrateComputeDriver {
 
     /// The calls of `lifecycle::start` for the actor as `read` has it. The
     /// agents of the actor get `launch` while the calls run: `ResumeActor`
-    /// returns when each agent runs its part. A failure carries what an
-    /// agent reported.
+    /// returns when each agent runs its part, and a start whose launch the
+    /// agents did not take fails. A failure carries what an agent reported.
     async fn start(
         &self,
         actor: &ateapi::ObjectRef,
@@ -142,7 +142,7 @@ impl SubstrateComputeDriver {
         self.registry
             .set_generation(name, &launch.generation)
             .map_err(|e| registry_error(name, &e))?;
-        let _start = self.tickets.put(name, uid, launch);
+        let start = self.tickets.put(name, uid, launch);
         self.send(actor, read, lifecycle::start(state_of(read)))
             .await
             .map_err(|status| match self.tickets.failed(name, uid) {
@@ -151,7 +151,15 @@ impl SubstrateComputeDriver {
                     format!("{}; an agent reported: {report}", status.message()),
                 ),
                 None => status,
-            })
+            })?;
+        // The resume was no wakeup, or a probe got its 200 from another
+        // answer of the driver.
+        if !start.taken() {
+            return Err(Status::unavailable(format!(
+                "actor {name} runs, and its agents did not take the launch of this start"
+            )));
+        }
+        Ok(())
     }
 
     /// The calls of `lifecycle::stop`. The mark goes on before the first of
