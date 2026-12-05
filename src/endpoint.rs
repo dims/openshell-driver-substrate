@@ -99,16 +99,20 @@ impl Endpoint {
                 }
                 Ok(wire::seal(&reply, &key, &self.key))
             }
-            Ok(Request::Failed { role, text }) => {
+            Ok(Request::Failed {
+                role,
+                generation,
+                text,
+            }) => {
                 let text = format!("the {} container: {text}", role.name());
-                self.report(name, &uid, &text)
+                self.report(name, &uid, generation.as_deref(), &text)
                     .then(Vec::new)
                     .ok_or(OTHER_ACTOR)
             }
             // An agent of another version says so here, and the driver
             // shows it as the reason that the start fails.
             Err(err) => {
-                self.report(name, &uid, &format!("the agent's request: {err}"));
+                self.report(name, &uid, None, &format!("the agent's request: {err}"));
                 Err((
                     StatusCode::BAD_REQUEST,
                     "the request is no message of this version",
@@ -117,10 +121,10 @@ impl Endpoint {
         }
     }
 
-    fn report(&self, name: &str, uid: &str, text: &str) -> bool {
+    fn report(&self, name: &str, uid: &str, about: Option<&str>, text: &str) -> bool {
         let text: String = text.chars().take(TEXT_LIMIT).collect();
         tracing::warn!(actor = name, text, "a container has no child");
-        self.tickets.report(name, uid, text)
+        self.tickets.report(name, uid, about, text)
     }
 }
 
@@ -221,6 +225,7 @@ mod tests {
         async fn report(&self, text: &str) -> StatusCode {
             let request = Request::Failed {
                 role: Role::Sandbox,
+                generation: None,
                 text: text.to_string(),
             };
             let token = self.idp.token(&claims());
@@ -239,6 +244,7 @@ mod tests {
         };
         let report = Request::Failed {
             role: Role::Supervisor,
+            generation: None,
             text: "no child".to_string(),
         };
         let token = |claims| Some(fixture.idp.token(&claims));

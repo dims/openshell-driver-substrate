@@ -64,7 +64,13 @@ pub enum Request {
         key: PublicKey,
     },
     /// The container has no child and gets none before the next start.
-    Failed { role: Role, text: String },
+    /// `generation` is the one that ended or did not start. A container that
+    /// can start no child names none.
+    Failed {
+        role: Role,
+        generation: Option<String>,
+        text: String,
+    },
 }
 
 impl Request {
@@ -310,9 +316,10 @@ mod tests {
 
         let failed = Request::Failed {
             role: Role::Sandbox,
+            generation: Some("7".to_string()),
             text: "the child ended with status 1".to_string(),
         };
-        let json = r#"{"version":1,"body":{"failed":{"role":"sandbox","text":"the child ended with status 1"}}}"#;
+        let json = r#"{"version":1,"body":{"failed":{"role":"sandbox","generation":"7","text":"the child ended with status 1"}}}"#;
         assert_eq!(String::from_utf8(failed.to_json()).unwrap(), json);
         assert_eq!(Request::from_json(json.as_bytes()).unwrap(), failed);
 
