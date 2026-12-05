@@ -63,6 +63,37 @@ pub trait ActorWriter: ActorReader {
     async fn delete_actor(&self, req: ateapi::DeleteActorRequest) -> Result<(), Status>;
 }
 
+/// `ListActors` page size. ate-api-server caps a page at 1000 and treats 0
+/// as that cap, so this is the largest page it serves.
+const LIST_PAGE_SIZE: i32 = 1000;
+
+/// Every actor in one atespace. `ListActors` pages at the server's cap and
+/// may return an empty page with a continuation token, so it is walked to
+/// the end.
+pub(crate) async fn list_atespace_actors(
+    reader: &dyn ActorReader,
+    atespace: &str,
+) -> Result<Vec<ateapi::Actor>, Status> {
+    let mut actors = Vec::new();
+    let mut page_token = String::new();
+    loop {
+        let resp = reader
+            .list_actors(ateapi::ListActorsRequest {
+                atespace: atespace.to_string(),
+                options: Some(ateapi::ListOptions {
+                    page_size: LIST_PAGE_SIZE,
+                    page_token: page_token.clone(),
+                }),
+            })
+            .await?;
+        actors.extend(resp.actors);
+        if resp.next_page_token.is_empty() {
+            return Ok(actors);
+        }
+        page_token = resp.next_page_token;
+    }
+}
+
 /// How to reach `ate-api-server`.
 #[derive(Debug, Clone, Default)]
 pub struct ApiConfig {

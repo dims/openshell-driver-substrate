@@ -13,9 +13,7 @@
 //! wiring it in is gateway configuration, not a source change.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use openshell_core::proto::compute::v1::{
     AuthenticateSandboxRequest, AuthenticateSandboxResponse, CpuResourceCapabilities,
@@ -25,31 +23,17 @@ use openshell_core::proto::compute::v1::{
     GetSandboxResponse, ListSandboxesRequest, ListSandboxesResponse, MemoryResourceCapabilities,
     ResourceCapabilities, StartSandboxRequest, StartSandboxResponse, StopSandboxRequest,
     StopSandboxResponse, SuspendSandboxRequest, SuspendSandboxResponse,
-    ValidateSandboxCreateRequest, ValidateSandboxCreateResponse, WatchSandboxesDeletedEvent,
-    WatchSandboxesEvent, WatchSandboxesRequest, WatchSandboxesSandboxEvent,
-    compute_driver_server::ComputeDriver, watch_sandboxes_event,
+    ValidateSandboxCreateRequest, ValidateSandboxCreateResponse, WatchSandboxesRequest,
+    compute_driver_server::ComputeDriver,
 };
-use tokio::sync::{Mutex, broadcast, mpsc, watch};
-use tokio_stream::{Stream, wrappers::ReceiverStream};
+use tokio::sync::{Mutex, broadcast};
 use tonic::{Request, Response, Status};
 
 use conditions::actor_to_driver_sandbox;
 pub use substrate::{ActorReader, ActorWriter, ApiConfig, ApiControl};
 
-/// Poll interval for the synthetic `watch_sandboxes` stream. `ateapi.Control`
-/// has no streaming watch RPC, so the driver materialises one by diffing
-/// successive `ListActors` calls.
-const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
-
-/// Bounded channel capacity for the watch stream.
-const WATCH_CHANNEL_BUFFER: usize = 64;
-
 /// How many deletes a watch loop can fall behind between two polls.
 const DELETING_CHANNEL_BUFFER: usize = 1024;
-
-/// `ListActors` page size. ate-api-server caps a page at 1000 and treats 0
-/// as that cap, so this is the largest page it serves.
-const LIST_PAGE_SIZE: i32 = 1000;
 
 /// Generated tonic client for Substrate's `ateapi.Control` service.
 /// `build.rs` compiles it from the proto at the commit in `substrate.rev`.
@@ -79,6 +63,7 @@ pub mod registry;
 mod sequences;
 pub mod substrate;
 pub mod template;
+mod watch;
 
 const DRIVER_NAME: &str = "substrate";
 
@@ -198,7 +183,7 @@ pub struct SubstrateComputeDriver {
     /// and the gateway waits for its deleted event.
     deleting: broadcast::Sender<String>,
     /// True from `close_watches` on.
-    closing: watch::Sender<bool>,
+    closing: tokio::sync::watch::Sender<bool>,
 }
 
 impl std::fmt::Debug for SubstrateComputeDriver {
@@ -224,7 +209,7 @@ impl SubstrateComputeDriver {
             registry,
             locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             deleting: broadcast::channel(DELETING_CHANNEL_BUFFER).0,
-            closing: watch::channel(false).0,
+            closing: tokio::sync::watch::channel(false).0,
         }
     }
 
@@ -379,7 +364,7 @@ impl SubstrateComputeDriver {
     /// exist: a delete the driver did not see through, or a cluster rebuilt
     /// under the same state directory. The number of actors dropped.
     pub async fn reap_orphans(&self) -> Result<usize, Status> {
-        let live: HashSet<String> = list_driver_actors(&*self.control, &self.config.atespace)
+        let live: HashSet<String> = watch::driver_actors(&*self.control, &self.config.atespace)
             .await?
             .into_iter()
             .filter_map(|a| a.metadata.map(|m| m.name))
@@ -403,8 +388,6 @@ impl SubstrateComputeDriver {
 fn registry_error(actor: &str, e: &std::io::Error) -> Status {
     Status::internal(format!("registry entry of {actor}: {e}"))
 }
-
-type WatchStream = Pin<Box<dyn Stream<Item = Result<WatchSandboxesEvent, Status>> + Send>>;
 
 /// The uid of the actor as Substrate has it now.
 async fn actor_uid(
@@ -558,91 +541,9 @@ fn validate_substrate_sandbox(
     Ok(())
 }
 
-/// The events one poll owes the gateway: a deleted event for each sandbox of
-/// `prior` that `current` lacks, then a sandbox event for each new or changed
-/// one.
-fn watch_events(
-    prior: &HashMap<String, DriverSandbox>,
-    current: &HashMap<String, DriverSandbox>,
-) -> Vec<WatchSandboxesEvent> {
-    let deleted = prior
-        .keys()
-        .filter(|id| !current.contains_key(*id))
-        .map(|id| {
-            watch_sandboxes_event::Payload::Deleted(WatchSandboxesDeletedEvent {
-                sandbox_id: id.clone(),
-            })
-        });
-    let changed = current
-        .iter()
-        .filter(|(id, sandbox)| prior.get(*id) != Some(*sandbox))
-        .map(|(_, sandbox)| {
-            watch_sandboxes_event::Payload::Sandbox(WatchSandboxesSandboxEvent {
-                sandbox: Some(sandbox.clone()),
-            })
-        });
-    deleted
-        .chain(changed)
-        .map(|payload| WatchSandboxesEvent {
-            payload: Some(payload),
-        })
-        .collect()
-}
-
-/// True when the watch stream's receiver went away during the poll interval.
-async fn sleep_or_closed<T>(tx: &mpsc::Sender<T>) -> bool {
-    tokio::select! {
-        () = tx.closed() => true,
-        () = tokio::time::sleep(WATCH_POLL_INTERVAL) => false,
-    }
-}
-
-/// Every actor in one atespace. `ListActors` pages at the server's cap and
-/// may return an empty page with a continuation token, so it is walked to
-/// the end.
-async fn list_atespace_actors(
-    control: &dyn ActorReader,
-    atespace: &str,
-) -> Result<Vec<ateapi::Actor>, Status> {
-    let mut actors = Vec::new();
-    let mut page_token = String::new();
-    loop {
-        let resp = control
-            .list_actors(ateapi::ListActorsRequest {
-                atespace: atespace.to_string(),
-                options: Some(ateapi::ListOptions {
-                    page_size: LIST_PAGE_SIZE,
-                    page_token: page_token.clone(),
-                }),
-            })
-            .await?;
-        actors.extend(resp.actors);
-        if resp.next_page_token.is_empty() {
-            return Ok(actors);
-        }
-        page_token = resp.next_page_token;
-    }
-}
-
-/// The actors of `oshl-` templates: this driver's, and for the half minute
-/// a golden snapshot takes, the reconciler's golden actor too. The gateway
-/// drops an id it does not know.
-async fn list_driver_actors(
-    control: &dyn ActorReader,
-    atespace: &str,
-) -> Result<Vec<ateapi::Actor>, Status> {
-    let mut actors = list_atespace_actors(control, atespace).await?;
-    actors.retain(|a| {
-        a.actor_template
-            .as_ref()
-            .is_some_and(|t| t.name.starts_with(template::NAME_PREFIX))
-    });
-    Ok(actors)
-}
-
 #[tonic::async_trait]
 impl ComputeDriver for SubstrateComputeDriver {
-    type WatchSandboxesStream = WatchStream;
+    type WatchSandboxesStream = watch::WatchStream;
 
     async fn authenticate_sandbox(
         &self,
@@ -755,7 +656,7 @@ impl ComputeDriver for SubstrateComputeDriver {
         &self,
         _request: Request<ListSandboxesRequest>,
     ) -> Result<Response<ListSandboxesResponse>, Status> {
-        let actors = list_driver_actors(&*self.control, &self.config.atespace).await?;
+        let actors = watch::driver_actors(&*self.control, &self.config.atespace).await?;
         let names = self.registry.names();
         let stopped = self.registry.stopped();
         let sandboxes = actors
@@ -989,86 +890,19 @@ impl ComputeDriver for SubstrateComputeDriver {
         &self,
         _request: Request<WatchSandboxesRequest>,
     ) -> Result<Response<Self::WatchSandboxesStream>, Status> {
-        // ateapi.Control has no streaming watch RPC; this materialises one by
-        // polling ListActors and diffing snapshots.
-        let (tx, rx) = mpsc::channel(WATCH_CHANNEL_BUFFER);
         let driver = self.clone();
-        // Here and not in the task: a delete can end before the task runs.
-        let mut deleting = self.deleting.subscribe();
-        let mut closing = self.closing.subscribe();
-        let poll = async move {
-            let atespace = driver.config.atespace.clone();
-            let mut prior: HashMap<String, DriverSandbox> = HashMap::new();
-            loop {
-                if tx.is_closed() {
-                    return;
-                }
-                let actors = match list_driver_actors(&*driver.control, &atespace).await {
-                    Ok(actors) => actors,
-                    Err(status) => {
-                        tracing::warn!(?status, "ListActors poll failed; retrying");
-                        if sleep_or_closed(&tx).await {
-                            return;
-                        }
-                        continue;
-                    }
-                };
-                let names = driver.registry.names();
-                let stopped = driver.registry.stopped();
-                for a in &actors {
-                    let name = a
-                        .metadata
-                        .as_ref()
-                        .map(|m| m.name.clone())
-                        .unwrap_or_default();
-                    let running =
-                        a.status.as_ref().map(|s| s.state()) == Some(ateapi::ActorState::Running);
-                    if running && stopped.contains(&name) {
-                        tokio::spawn(driver.clone().suspend_again(name));
-                    }
-                }
-                let current: HashMap<String, DriverSandbox> = actors
-                    .iter()
-                    .map(|a| {
-                        let sandbox = actor_to_driver_sandbox(a, &names, &stopped);
-                        (sandbox.id.clone(), sandbox)
-                    })
-                    .collect();
-
-                loop {
-                    match deleting.try_recv() {
-                        Ok(id) => {
-                            prior.entry(id.clone()).or_insert_with(|| DriverSandbox {
-                                id,
-                                ..Default::default()
-                            });
-                        }
-                        Err(broadcast::error::TryRecvError::Lagged(missed)) => {
-                            tracing::warn!(missed, "the watch loop missed deleted sandboxes");
-                        }
-                        Err(_) => break,
-                    }
-                }
-                for evt in watch_events(&prior, &current) {
-                    if tx.send(Ok(evt)).await.is_err() {
-                        return;
-                    }
-                }
-                prior = current;
-                if sleep_or_closed(&tx).await {
-                    return;
-                }
-            }
-        };
-        tokio::spawn(async move {
-            tokio::select! {
-                () = poll => {}
-                _ = closing.wait_for(|closing| *closing) => {}
-            }
-        });
-
-        let stream: WatchStream = Box::pin(ReceiverStream::new(rx));
-        Ok(Response::new(stream))
+        Ok(Response::new(watch::stream(
+            self.control.clone(),
+            self.config.atespace.clone(),
+            self.registry.clone(),
+            // Here and not in the watch's task: a delete can end before the
+            // task runs.
+            self.deleting.subscribe(),
+            self.closing.subscribe(),
+            move |name| {
+                tokio::spawn(driver.clone().suspend_again(name));
+            },
+        )))
     }
 
     async fn ensure_workspace(
@@ -1337,41 +1171,5 @@ mod tests {
             assert_eq!(status.code(), code, "{what}: {status}");
             assert!(status.message().contains(what), "{what}: {status}");
         }
-    }
-
-    fn actor(name: &str) -> ateapi::Actor {
-        ateapi::Actor {
-            metadata: Some(ateapi::ResourceMetadata {
-                name: name.to_string(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn watch_events_report_a_deleted_sandbox_no_poll_saw() {
-        let listed = actor_to_driver_sandbox(&actor("listed"), &HashMap::new(), &HashSet::new());
-        // What the watch loop holds once delete_sandbox named both.
-        let named = |id: &str| DriverSandbox {
-            id: id.to_string(),
-            ..Default::default()
-        };
-        let prior = HashMap::from([
-            ("listed".to_string(), named("listed")),
-            ("gone".to_string(), named("gone")),
-        ]);
-        let current = HashMap::from([("listed".to_string(), listed.clone())]);
-
-        let events = watch_events(&prior, &current);
-        assert_eq!(events.len(), 2, "{events:?}");
-        assert!(matches!(
-            &events[0].payload,
-            Some(watch_sandboxes_event::Payload::Deleted(d)) if d.sandbox_id == "gone"
-        ));
-        assert!(matches!(
-            &events[1].payload,
-            Some(watch_sandboxes_event::Payload::Sandbox(s)) if s.sandbox.as_ref() == Some(&listed)
-        ));
     }
 }
