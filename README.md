@@ -285,16 +285,17 @@ the agents on a port, with two Services, `openshell-gateway:17670` and
 this checkout, mirrors OpenShell's `supervisor` and `sandbox` images from
 `quay.io/ai-openshell` into the registry, makes the gateway's TLS pair and
 Ed25519 JWT keys and the driver's key for its replies to the agents, renders
-`harness/gateway/*.tmpl` into ConfigMaps, labels the namespace for API access,
-gives the driver's ServiceAccount the `editor` role on the atespace, and
-installs the `openshell` CLI under `$WORK/bin`. It fails when the CLI on `PATH` is not
-`OPENSHELL_VERSION`. Rerun it after `build.sh` or a driver change:
-the pod restarts, its database, its credential key and the driver's state
-directory are on volumes, and the supervisors reconnect. Only this platform's
-manifest of an OpenShell image is mirrored, so run it on the architecture the
-cluster runs. Knobs: `WORK`, `REGISTRY`,
-`ATESPACE`, `OPENSHELL_VERSION`, `OPENSHELL_REGISTRY`, `OPENSHELL_CLI_DIR`,
-`MODEL_HOST`, `MODEL_PORT`, `DEFAULT_IMAGE`.
+`gateway.toml.tmpl` and `driver.toml.tmpl` of `harness/gateway` into
+ConfigMaps, labels the namespace for API access, gives the driver's
+ServiceAccount the `editor` role on the atespace, and installs the
+`openshell` CLI under `$WORK/bin` when none is on `PATH`. It fails when the
+CLI on `PATH` is not `OPENSHELL_VERSION`. Rerun it after `build.sh` or a
+driver change: the pod restarts, its database, its credential key and the
+driver's state directory are on volumes, and the supervisors reconnect. Only
+this platform's manifest of an OpenShell image is mirrored, so run it on the
+architecture the cluster runs. Knobs: `WORK`, `REGISTRY`, `ATESPACE`,
+`SUBSTRATE_DIR`, `OPENSHELL_VERSION`, `OPENSHELL_REGISTRY`,
+`OPENSHELL_CLI_DIR`, `MODEL_HOST`, `MODEL_PORT`, `DEFAULT_IMAGE`.
 
 `OPENSHELL_VERSION` is an image tag: a release version, or the full commit
 hash of a main build, which is the default. A main build has images for both

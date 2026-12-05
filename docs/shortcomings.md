@@ -43,10 +43,11 @@ needs a change upstream and what to fix first here.
    `agent_socket_path` and `platform_config` are refused by name, as the
    docker driver does, and so are resource requests. The limits size the
    whole micro-VM, not a container.
-7. **No `openshell sandbox update`, `suspend` or `resume`.** The driver
-   advertises no capability beside the compute contract. Without
+7. **No sandbox update, and no `openshell sandbox suspend` or `resume`.**
+   The driver advertises no capability beside the compute contract. Without
    `openshell.compute.update-sandbox-configuration` the gateway refuses an
-   update of image, command or environment. Without
+   update of image, command or environment (its `UpdateSandbox` RPC; the CLI
+   at the pin has no command for it). Without
    `openshell.compute.suspend-resume` it refuses a suspend: a resume would
    restart the workload as a start does (Lifecycle 1). A record that an
    earlier driver left Suspending or Suspended needs a `stop`, which the
@@ -76,8 +77,8 @@ needs a change upstream and what to fix first here.
     non-loopback peer, and the gateway's loopback service endpoint, which
     would publish a port, is not wired up.
 12. **No `host.openshell.internal`.** `src/plan.rs` sets no
-    `host_gateway_ip`, and Substrate's egress rules take DNS names only, with
-    no IP address and no port, so a sandbox cannot reach a server on the
+    `host_gateway_ip`, and Substrate's egress rules name a host by DNS name
+    only, never by IP address, so a sandbox cannot reach a server on the
     machine that runs the CLI.
 
 ## Lifecycle
@@ -178,6 +179,10 @@ needs a change upstream and what to fix first here.
     cleared.** The mark goes back only when the start returns an error
     (`start_sandbox` in `src/driver.rs`). After a dropped call the actor can
     be `SUSPENDED` with no mark, which the driver reports as a wait (item 7).
+    Known from the code only: when the drop comes after the supervisor's
+    agent took its part and before the sandbox's agent asked, the sandbox's
+    agent keeps the launch of the last start beside the new supervisor. A
+    `stop` and a `start` repair it.
 15. **A gateway start during a Substrate-side wakeup can fail.** Known from
     the code only. Substrate resumes a stopped actor, the supervisor's agent
     asks while no start is under way and gets `keep`, and the gateway's
@@ -200,10 +205,10 @@ needs a change upstream and what to fix first here.
    and a start in flight fails with it; running sandboxes continue and their
    supervisors reconnect after a backoff, during which the gateway shows them
    Provisioning (`SupervisorNotConnected`). The
-   gateway's state dir (`XDG_STATE_HOME`) is an emptyDir: its database and
-   its credential-store key are pointed at the data volume by name
-   (`gateway.toml.tmpl`), and anything else it may keep there is lost on a
-   restart.
+   gateway's state dir (`XDG_STATE_HOME`) is an emptyDir: its database
+   (`--db-url` in `deployment.yaml.tmpl`) and its credential-store key
+   (`gateway.toml.tmpl`) are pointed at the data volume, and anything else
+   it may keep there is lost on a restart.
 3. **Little reconciliation.** The driver drops the registry entries of
    vanished actors once, at startup, if `ate-api-server` answers then, and
    suspends a resumed actor the gateway stopped; nothing more. A lost gateway
@@ -259,9 +264,11 @@ needs a change upstream and what to fix first here.
    the snapshot, when its policy names the driver's host: the supervisor
    then carries its request to the egress, which puts the actor's token on
    it. The driver does not refuse such a policy. The helpdesk policy has no
-   such rule, and the connection fails with `EACCES`. On a cluster with such
-   a rule, the supervisor's agent asked first in each start that was tried,
-   and the workload got 409 or no answer. The workload must ask before that
+   such rule, and the connection fails with `EACCES`. On clusters with such
+   a rule, a workload that asked each 5 ms was first in one start of 16: the
+   driver sealed the supervisor's part to its key, and that start failed
+   after 120 s. In the other starts the supervisor's agent was first, and
+   the workload got 409 or no answer. The workload must ask before that
    agent does, and it ends at the first `wait` of the sandbox's agent.
    Nothing pins a part to the key of an earlier start: after a restore
    without memory the agents are new processes with new keys, and Substrate
@@ -354,10 +361,10 @@ needs a change upstream and what to fix first here.
    container, so nothing of a generation stays. It has no signal handler
    (Security 4), so SIGTERM does not end it; how long a graceful stop of its
    container then takes is not measured. It asks the driver over plain HTTP
-   with fixed limits: 10 s for a request and 4 MiB for an answer
-   (`agent/src/http.rs`). The driver reads the body of a request only after
-   it accepted the token, 64 KiB at most and for 10 s at most
-   (`src/endpoint.rs`).
+   with fixed limits: 3 s to connect, 10 s for each read or write, and
+   4 MiB for an answer (`agent/src/http.rs`). The driver reads the body of a
+   request only after it accepted the token, 64 KiB at most and for 10 s at
+   most (`src/endpoint.rs`).
 3. **A driver restart ends the watch stream.** The gateway reopens it after
    2 s; names, stopped marks and generations survive on disk, and a start in
    flight is lost.
