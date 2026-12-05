@@ -86,21 +86,23 @@ One `ActorTemplate` is reused for every actor whose template comes out
 identical, because its name is a hash of the template itself. Nothing that
 varies per sandbox goes into a template: the sandbox id, the gateway's tokens
 and the request's environment come to the actor with each start. A template
-selects its workers by label (`substrate.worker_selector` in the
-configuration file), and the pool those labels name decides the sandbox class.
-The driver builds the template in code (`src/shape.rs`): a `sandbox` container
-with the request's image and a `supervisor` container with OpenShell's
-supervisor image. The first process of each is the agent of this repository
-(`agent/`), a static binary from an image volume. OpenShell's sandbox image is
-a second image volume of the sandbox container, and an identity volume gives
-that container the actor's uid. The supervisor container drops all
-capabilities. The sandbox container starts as root with `CHOWN`, `SETGID`,
-`SETPCAP` and `SETUID` only, and its agent drops to uid and gid 1000 with no
-capability before it starts anything. The template takes memory snapshots and
-has no golden snapshot, so each create boots its own micro-VM. Its limits are
-the sandbox template's `cpu_limit` and `memory_limit` (Kubernetes
-quantities), or the operator's default size. A limit above the operator's
-largest size is refused.
+selects its workers by label (`substrate.worker_selector` in the configuration
+file), and the pool those labels name decides the sandbox class. The driver
+builds the template in code (`src/shape.rs`): a `sandbox` container with the
+request's image and a `supervisor` container with OpenShell's supervisor
+image. The first process of each is the agent of this repository (`agent/`), a
+static binary from an image volume. OpenShell's sandbox image is a second
+image volume of the sandbox container, and an identity volume gives that
+container the actor's uid. The environment of each container holds the key of
+its agent. The driver makes that key from its own, and it is the same in each
+sandbox of the driver. The supervisor container drops all capabilities. The
+sandbox container starts as root with `CHOWN`, `SETGID`, `SETPCAP` and
+`SETUID` only, and its agent drops to uid and gid 1000 with no capability
+before it starts anything. The template takes memory snapshots and has no
+golden snapshot, so each create boots its own micro-VM. Its limits are the
+sandbox template's `cpu_limit` and `memory_limit` (Kubernetes quantities), or
+the operator's default size. A limit above the operator's largest size is
+refused.
 
 The configuration file (`--config`, TOML) holds what an operator decides, as
 typed values that the driver checks at start (`src/config.rs`;
@@ -120,14 +122,17 @@ one. The gateway mints the launch credentials per sandbox and per start. The
 driver makes from them what each container runs (`src/plan.rs`) and holds it
 in memory for the time of the start. At each wakeup of the actor, the agent of
 each container asks the driver what to run (`POST /v1/agent`). atenet-egress
-puts a Substrate-minted actor JWT on the request, the driver answers only for
-that actor, and it seals the answer to the key of the agent that asks. The
-agent writes the files and starts `openshell-supervisor` or
-`openshell-sandbox`. It answers Substrate's wakeup probe with 200 only when
-the driver says that the container runs the launch that the driver holds. So
-`ResumeActor` returns when both containers run it, and the supervisor's
-session takes the sandbox to `Ready`. The
-[Credentials](docs/architecture.md#credentials) section has the checks on
+puts a Substrate-minted actor JWT on the request, and the driver answers only
+for that actor. It seals the answer to a key that the agent made for the
+question, and then to the key of the container that the question names. In the
+actor, only the agent of that container has the second key, so another process
+of the actor gets an answer that it cannot open. Only the agent has the first
+one, so it takes an answer from the driver only. The agent writes the files
+and starts `openshell-supervisor` or `openshell-sandbox`. It answers
+Substrate's wakeup probe with 200 only when the driver says that the container
+runs the launch that the driver holds. So `ResumeActor` returns when both
+containers run it, and the supervisor's session takes the sandbox to `Ready`.
+The [Credentials](docs/architecture.md#credentials) section has the checks on
 both sides.
 
 The driver registers out of process over a Unix socket, as OpenShell's in-tree
@@ -424,9 +429,9 @@ Each agent writes to the worker pod log as `agent[supervisor]` or
 `403`, `404` or `409` with the driver's reason), and `the child ended
 (<status>)`. The driver logs `part of a launch handed out` for each part,
 `agent request with a token that is refused` with the reason, `agent refused`
-when a part went to another key or a container of the start has no child, and
-`a container has no child` with what an agent reported. In a start that
-fails, `agent refused` comes about one time a second.
+when a container of the start has no child, and `a container has no child`
+with what an agent reported. In a start that fails after a report, `agent
+refused` comes about one time a second.
 
 An agent that has no child reports it to the driver, and the gateway shows
 the sandbox as Error with that text. Nothing restarts the child before the
