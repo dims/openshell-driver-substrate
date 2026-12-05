@@ -43,6 +43,8 @@ struct Driver {
     forges: Arc<Mutex<bool>>,
     /// The driver sends the box of its last reply again.
     repeats: Arc<Mutex<bool>>,
+    /// The driver takes no report: 500.
+    fails: Arc<Mutex<bool>>,
     requests: Receiver<Request>,
 }
 
@@ -57,10 +59,12 @@ impl Driver {
         let holds = Arc::new(Mutex::new(holds));
         let forges = Arc::new(Mutex::new(false));
         let repeats = Arc::new(Mutex::new(false));
+        let fails = Arc::new(Mutex::new(false));
         let (seen, requests) = channel();
         let (own, container, now, forged) =
             (key.clone(), agent.clone(), holds.clone(), forges.clone());
         let (repeated, mut last, container_of) = (repeats.clone(), Vec::new(), to.clone());
+        let failed = fails.clone();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 // The agent of a test that ended sends no whole request.
@@ -89,6 +93,9 @@ impl Driver {
                         ("200 OK", last.clone())
                     }
                     (Request::Ask { .. }, None) => ("404 Not Found", Vec::new()),
+                    (Request::Failed { .. }, _) if *failed.lock().unwrap() => {
+                        ("500 Internal Server Error", Vec::new())
+                    }
                     (Request::Failed { .. }, _) => ("200 OK", Vec::new()),
                 };
                 let head = format!(
@@ -110,6 +117,7 @@ impl Driver {
             holds,
             forges,
             repeats,
+            fails,
             requests,
         }
     }
@@ -123,6 +131,15 @@ impl Driver {
         self.requests
             .recv_timeout(LIMIT)
             .expect("the agent sends a request")
+    }
+
+    /// The next report of the agent.
+    fn report(&self) -> Request {
+        loop {
+            if let report @ Request::Failed { .. } = self.next() {
+                return report;
+            }
+        }
     }
 
     /// Forget the requests that came, then wait until the agent sends none
@@ -379,6 +396,21 @@ fn the_probe_gets_200_while_the_child_of_the_part_runs() {
     // An agent takes one part in its life.
     assert!(driver.requests.recv_timeout(QUIET).is_err());
     assert_eq!(agent.child("2"), None);
+}
+
+#[test]
+fn a_report_that_the_driver_did_not_take_goes_again_soon() {
+    let driver = Driver::start(Holds::NoStart);
+    *driver.fails.lock().unwrap() = true;
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    takes_its_part(&agent, &driver);
+    // SAFETY: kill takes two integers.
+    unsafe { libc::kill(agent.child("1").unwrap(), libc::SIGKILL) };
+    let first = driver.report();
+    let begin = Instant::now();
+    assert_eq!(driver.report(), first);
+    // A report that the driver took goes again after 30 s.
+    assert!(begin.elapsed() < Duration::from_secs(10));
 }
 
 // The agent reads the kernel's table of Linux.
