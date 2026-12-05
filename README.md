@@ -130,7 +130,7 @@ runtime/              the image every workload starts from: the OpenShell binari
 examples/helpdesk/    the example workload: a Python agent on the runtime image, and the optional model endpoint
 harness/
   gateway/            the gateway and driver pod: Deployment, gateway.toml, driver.toml, the actor fragment, the egress rules, access policy
-  conformance/        the image and the filter list for OpenShell's conformance tests
+  conformance/        the image and the list of unsupported tests for OpenShell's conformance tests
   manifests/          the WorkerPool
   scripts/prep-host.sh  packages, Docker, Go, kind, kubectl and Rust on Ubuntu 24.04
   scripts/kind-up.sh    Substrate on kind, the pool and the atespace
@@ -327,10 +327,10 @@ harness/scripts/conformance.sh                         # about ten minutes
 
 `conformance.sh` builds OpenShell's `openshell-conformance` program at the
 pinned commit, registers the harness gateway in a CLI config directory of
-its own, and runs the tests that `harness/conformance/filters.txt` selects,
-one at a time: 66 of the suite's 92. The other 26 start a server on the test
-machine that the sandbox must reach as `host.openshell.internal`, and this
-driver gives a sandbox no route to it
+its own, and runs the suite one test at a time: 66 of the 92 run. The other
+26 are named in `harness/conformance/unsupported.txt` and are reported as
+skipped. Each starts a server on the test machine that the sandbox must reach
+as `host.openshell.internal`, and this driver gives a sandbox no route to it
 ([`docs/shortcomings.md`](docs/shortcomings.md)). An argument is a filter
 and runs a part of the suite: `harness/scripts/conformance.sh smoke::`. The
 last line is `CONFORMANCE_EXIT=<rc>`, and the report is
