@@ -1,0 +1,490 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The agent binary against a driver that the test plays.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use wire::{File, Manifest, Reply, Request, Role, SecretKey};
+
+/// What the driver of the test holds for the agent.
+#[derive(Clone)]
+enum Holds {
+    /// This generation: `run` to an agent that has another one, `keep` to
+    /// one that has it.
+    Generation(Manifest),
+    /// Nothing yet.
+    Wait,
+}
+
+struct Driver {
+    port: u16,
+    key: SecretKey,
+    holds: Arc<Mutex<Holds>>,
+    /// The driver seals with another key than the one the agent knows.
+    forges: Arc<Mutex<bool>>,
+    requests: Receiver<Request>,
+}
+
+impl Driver {
+    fn start(holds: Holds) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let key = SecretKey::generate();
+        let holds = Arc::new(Mutex::new(holds));
+        let forges = Arc::new(Mutex::new(false));
+        let (seen, requests) = channel();
+        let (own, now, forged) = (key.clone(), holds.clone(), forges.clone());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                // The agent of a test that ended sends no whole request.
+                let Some(body) = read_body(&mut stream) else {
+                    continue;
+                };
+                let request = Request::from_json(&body).unwrap();
+                let body = match &request {
+                    Request::Failed { .. } => Vec::new(),
+                    Request::Ask { have, key, .. } => {
+                        let reply = match now.lock().unwrap().clone() {
+                            Holds::Wait => Reply::Wait,
+                            Holds::Generation(manifest) => {
+                                if have.as_ref() == Some(&manifest.generation) {
+                                    Reply::Keep
+                                } else {
+                                    Reply::Run(manifest)
+                                }
+                            }
+                        };
+                        let from = if *forged.lock().unwrap() {
+                            SecretKey::generate()
+                        } else {
+                            own.clone()
+                        };
+                        wire::seal(&reply, key, &from)
+                    }
+                };
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+                // The test is over when nothing takes the request.
+                let _ = seen.send(request);
+            }
+        });
+        Self {
+            port,
+            key,
+            holds,
+            forges,
+            requests,
+        }
+    }
+
+    fn hold(&self, holds: Holds) {
+        *self.holds.lock().unwrap() = holds;
+    }
+
+    /// The next request of the agent.
+    fn next(&self) -> Request {
+        self.requests
+            .recv_timeout(LIMIT)
+            .expect("the agent sends a request")
+    }
+
+    /// The generation in the next question of the agent.
+    fn next_have(&self) -> Option<String> {
+        loop {
+            if let Request::Ask { have, .. } = self.next() {
+                return have;
+            }
+        }
+    }
+}
+
+fn read_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut request = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        let head = request.windows(4).position(|end| end == b"\r\n\r\n");
+        if let Some(head) = head {
+            let length: usize = String::from_utf8_lossy(&request[..head])
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .expect("a request has a length")
+                .parse()
+                .unwrap();
+            if request.len() >= head + 4 + length {
+                return Some(request[head + 4..head + 4 + length].to_vec());
+            }
+        }
+        let read = stream.read(&mut buffer).ok().filter(|read| *read != 0)?;
+        request.extend(&buffer[..read]);
+    }
+}
+
+const LIMIT: Duration = Duration::from_secs(30);
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let begin = Instant::now();
+    while !done() {
+        assert!(begin.elapsed() < LIMIT, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A port that nothing has now.
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// The agent process, in a process group of its own with each child that
+/// it starts.
+struct Agent {
+    process: Child,
+    probe_port: u16,
+    dir: tempfile::TempDir,
+}
+
+impl Agent {
+    fn start(driver: &Driver, role: &str, more: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let probe_port = free_port();
+        let process = Command::new(env!("CARGO_BIN_EXE_openshell-substrate-agent"))
+            .arg(role)
+            .args(["--endpoint", &format!("127.0.0.1:{}", driver.port)])
+            .args(["--driver-key", &driver.key.public().to_string()])
+            .args(["--dns", "127.0.0.1:53"])
+            .args(["--probe-port", &probe_port.to_string()])
+            .args(more)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        Self {
+            process,
+            probe_port,
+            dir,
+        }
+    }
+
+    /// One request of the wakeup probe: the status, or nothing while the
+    /// agent does not listen yet.
+    fn probe(&self) -> Option<u16> {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.probe_port)).ok()?;
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: probe\r\n\r\n")
+            .ok()?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).ok()?;
+        answer.split(' ').nth(1)?.parse().ok()
+    }
+
+    /// Ask as Substrate does at a wakeup: until the first 200.
+    fn wake(&self) {
+        until("the probe gets 200", || self.probe() == Some(200));
+    }
+
+    fn manifest(&self, generation: &str) -> Manifest {
+        let path = |name: &str| self.dir.path().join(name).to_str().unwrap().to_string();
+        Manifest {
+            generation: generation.to_string(),
+            files: vec![File {
+                path: path("files/token"),
+                mode: 0o600,
+                data: format!("token {generation}"),
+            }],
+            env: BTreeMap::from([("GENERATION".to_string(), generation.to_string())]),
+            // The child writes its process id and its generation.
+            argv: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                r#"echo $$ $GENERATION > "$0"; exec sleep 600"#.to_string(),
+                path("child"),
+            ],
+            wait_listen: None,
+            stop_grace_secs: 5,
+        }
+    }
+
+    fn token(&self) -> PathBuf {
+        self.dir.path().join("files/token")
+    }
+
+    /// The process id of the child of `generation`, when the child wrote it.
+    fn child(&self, generation: &str) -> Option<i32> {
+        let written = std::fs::read_to_string(self.dir.path().join("child")).ok()?;
+        let (pid, of) = written.trim_end().split_once(' ')?;
+        (of == generation && written.ends_with('\n')).then(|| pid.parse().unwrap())
+    }
+
+    /// The child of `generation`. The gate does not wait for what a child
+    /// writes.
+    fn running(&self, generation: &str) -> i32 {
+        until("the child writes its process id", || {
+            self.child(generation).is_some()
+        });
+        let child = self.child(generation).unwrap();
+        assert!(runs(child));
+        child
+    }
+}
+
+fn runs(pid: i32) -> bool {
+    // SAFETY: kill with signal 0 only asks if the process is there.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let group = i32::try_from(self.process.id()).unwrap();
+        // SAFETY: kill takes two integers. A negative id is a process group.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+        let _ = self.process.wait();
+        // Again, for a child that the agent started during the first call.
+        // SAFETY: as above.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+}
+
+fn read(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+#[test]
+fn the_container_runs_what_the_driver_holds_before_the_probe_gets_200() {
+    let driver = Driver::start(Holds::Wait);
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    let Request::Ask { role, have, key } = driver.next() else {
+        panic!("the first request is a question");
+    };
+    assert_eq!((role, have), (Role::Supervisor, None));
+    assert_eq!(driver.next_have(), None);
+    assert_eq!(agent.probe(), Some(503));
+
+    // The first generation. The gate opens on `keep`: the agent asks again
+    // when the child runs.
+    driver.hold(Holds::Generation(agent.manifest("1")));
+    until("the agent has generation 1", || {
+        driver.next_have().as_deref() == Some("1")
+    });
+    agent.wake();
+    let first = agent.running("1");
+    assert_eq!(read(&agent.token()).unwrap(), "token 1");
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&agent.token()), 0o600);
+    assert_eq!(mode(agent.token().parent().unwrap()), 0o700);
+
+    // The next wakeup with the same generation: the child stays.
+    while driver.requests.try_recv().is_ok() {}
+    assert_eq!(agent.probe(), Some(503));
+    let Request::Ask {
+        have, key: again, ..
+    } = driver.next()
+    else {
+        panic!("a wakeup is a question");
+    };
+    assert_eq!(have.as_deref(), Some("1"));
+    assert_eq!(again, key, "one key for the life of the agent");
+    agent.wake();
+    assert_eq!(agent.child("1"), Some(first));
+    assert!(runs(first));
+
+    // A wakeup with a new generation: a new child and new files.
+    driver.hold(Holds::Generation(agent.manifest("2")));
+    assert_eq!(agent.probe(), Some(503));
+    agent.wake();
+    let second = agent.running("2");
+    assert!(!runs(first));
+    assert_eq!(read(&agent.token()).unwrap(), "token 2");
+
+    // The child ends: the files go, and the driver gets a report.
+    while driver.requests.try_recv().is_ok() {}
+    // SAFETY: kill takes two integers.
+    unsafe { libc::kill(second, libc::SIGKILL) };
+    assert_eq!(
+        driver.next(),
+        Request::Failed {
+            role: Role::Supervisor,
+            text: "the child ended (signal: 9 (SIGKILL))".to_string(),
+        }
+    );
+    assert_eq!(read(&agent.token()), None);
+    // No wakeup: the agent asks nothing.
+    assert!(
+        driver
+            .requests
+            .recv_timeout(Duration::from_millis(500))
+            .is_err()
+    );
+    // The next wakeup: the agent has no generation and gets the one of the driver.
+    assert_eq!(agent.probe(), Some(503));
+    assert_eq!(driver.next_have(), None);
+    agent.wake();
+    until("a new child of generation 2 runs", || {
+        agent.child("2").is_some_and(|child| child != second)
+    });
+    let third = agent.running("2");
+
+    // The driver holds nothing for the role yet: the old child stops at once.
+    driver.hold(Holds::Wait);
+    assert_eq!(agent.probe(), Some(503));
+    until("the child of generation 2 stops", || !runs(third));
+    until("its files go", || read(&agent.token()).is_none());
+    assert_eq!(agent.probe(), Some(503));
+    driver.hold(Holds::Generation(agent.manifest("3")));
+    agent.wake();
+    agent.running("3");
+}
+
+#[test]
+fn a_child_that_ends_in_a_wakeup_is_reported_before_the_next_question() {
+    let driver = Driver::start(Holds::Wait);
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    driver.hold(Holds::Generation(agent.manifest("1")));
+    agent.wake();
+    let child = agent.running("1");
+
+    // A wakeup that does not end: the agent opens no reply.
+    *driver.forges.lock().unwrap() = true;
+    assert_eq!(agent.probe(), Some(503));
+    until("the agent asks in the wakeup", || {
+        driver.next_have().as_deref() == Some("1")
+    });
+    // SAFETY: kill takes two integers.
+    unsafe { libc::kill(child, libc::SIGKILL) };
+    let after = loop {
+        match driver.next() {
+            Request::Ask { have: Some(_), .. } => {}
+            other => break other,
+        }
+    };
+    assert_eq!(
+        after,
+        Request::Failed {
+            role: Role::Supervisor,
+            text: "the child ended (signal: 9 (SIGKILL))".to_string(),
+        }
+    );
+    assert_eq!(driver.next_have(), None);
+}
+
+// The agent reads the kernel's table of Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_generation_runs_when_the_address_of_its_manifest_listens() {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    let driver = Driver::start(Holds::Wait);
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_port());
+    let mut manifest = agent.manifest("1");
+    manifest.wait_listen = Some(address);
+    driver.hold(Holds::Generation(manifest));
+    agent.running("1");
+    // The child runs and nothing listens: the agent does not say that it
+    // has the generation.
+    while let Ok(request) = driver.requests.recv_timeout(Duration::from_millis(500)) {
+        assert!(!matches!(request, Request::Ask { have: Some(_), .. }));
+    }
+    assert_eq!(agent.probe(), Some(503));
+    let _listener = TcpListener::bind(address).unwrap();
+    until("the agent has generation 1", || {
+        driver.next_have().as_deref() == Some("1")
+    });
+    agent.wake();
+
+    // A child that ends before its address listens.
+    let other = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_port());
+    let mut manifest = agent.manifest("2");
+    manifest.wait_listen = Some(other);
+    manifest.argv = ["/bin/sh", "-c", "exit 3"].map(str::to_string).to_vec();
+    driver.hold(Holds::Generation(manifest));
+    assert_eq!(agent.probe(), Some(503));
+    let failed = loop {
+        if let failed @ Request::Failed { .. } = driver.next() {
+            break failed;
+        }
+    };
+    assert_eq!(
+        failed,
+        Request::Failed {
+            role: Role::Supervisor,
+            text: format!("the child ended (exit status: 3) before {other} listened"),
+        }
+    );
+    assert_eq!(read(&agent.token()), None);
+}
+
+#[test]
+fn a_reply_from_another_key_opens_no_gate() {
+    let driver = Driver::start(Holds::Wait);
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    *driver.forges.lock().unwrap() = true;
+    driver.hold(Holds::Generation(agent.manifest("1")));
+    while driver.requests.try_recv().is_ok() {}
+    // Two more questions: the agent opened no reply.
+    assert_eq!(driver.next_have(), None);
+    assert_eq!(driver.next_have(), None);
+    assert_eq!(agent.probe(), Some(503));
+    assert_eq!(agent.child("1"), None);
+    assert_eq!(read(&agent.token()), None);
+
+    *driver.forges.lock().unwrap() = false;
+    agent.wake();
+    agent.running("1");
+}
+
+#[test]
+fn a_sandbox_container_that_does_not_start_as_root_reports_it() {
+    // SAFETY: geteuid reads one value of the process.
+    let euid = unsafe { libc::geteuid() };
+    assert_ne!(euid, 0, "run the tests as another user than root");
+    let driver = Driver::start(Holds::Wait);
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let agent = Agent::start(
+        &driver,
+        "sandbox",
+        &[
+            "--uid",
+            "1000",
+            "--gid",
+            "1000",
+            "--resolver-file",
+            &path("resolv.conf"),
+            "--nameserver",
+            "127.0.0.53",
+            "--private-dir",
+            &path("private"),
+            "--workdir",
+            &path("sandbox"),
+        ],
+    );
+    assert_eq!(
+        driver.next(),
+        Request::Failed {
+            role: Role::Sandbox,
+            text: format!("the container starts as uid {euid}: the image must not name a USER"),
+        }
+    );
+    assert_eq!(agent.probe(), Some(503));
+    // It asks for nothing, and the phase changed nothing.
+    assert!(
+        driver
+            .requests
+            .recv_timeout(Duration::from_millis(500))
+            .is_err()
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}

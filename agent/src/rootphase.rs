@@ -16,22 +16,23 @@ use std::ffi::OsString;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What the phase does. Every value comes from the agent's arguments.
-pub struct RootPhase<'a> {
+#[derive(Debug, PartialEq)]
+pub struct RootPhase {
     /// The resolver file of the container, and the one address it names
     /// after the phase.
-    pub resolver: &'a Path,
-    pub nameserver: &'a str,
-    /// The workload's identity.
+    pub resolver: PathBuf,
+    pub nameserver: String,
+    /// The workload's identity, which is not root.
     pub uid: u32,
     pub gid: u32,
     /// The directory of the agent's files. The phase makes it with its
     /// parents, for the workload's identity only.
-    pub private: &'a Path,
+    pub private: PathBuf,
     /// The workload's working directory.
-    pub workdir: &'a Path,
+    pub workdir: PathBuf,
 }
 
 /// Why the phase did not end.
@@ -57,7 +58,7 @@ impl std::fmt::Display for Failure {
     }
 }
 
-impl RootPhase<'_> {
+impl RootPhase {
     /// Point the resolver file at the nameserver, give the two directories
     /// to the workload's identity, become that identity with no capability
     /// and with `no_new_privs`, and enter the working directory.
@@ -71,17 +72,14 @@ impl RootPhase<'_> {
     }
 
     fn as_root(&self) -> io::Result<()> {
-        if self.uid == 0 || self.gid == 0 {
-            return Err(io::Error::other("the workload identity must not be root"));
-        }
-        write_resolver(self.resolver, self.nameserver)?;
+        write_resolver(&self.resolver, &self.nameserver)?;
         if let Some(parent) = self.private.parent() {
             fs::create_dir_all(parent)?;
         }
-        own_dir(self.private, 0o700, self.uid, self.gid)?;
-        own_dir(self.workdir, 0o755, self.uid, self.gid)?;
+        own_dir(&self.private, 0o700, self.uid, self.gid)?;
+        own_dir(&self.workdir, 0o755, self.uid, self.gid)?;
         drop_to(self.uid, self.gid)?;
-        std::env::set_current_dir(self.workdir)
+        std::env::set_current_dir(&self.workdir)
     }
 }
 
@@ -263,12 +261,12 @@ mod tests {
         assert_ne!(euid, 0, "run the tests as another user than root");
         let dir = tempfile::tempdir().unwrap();
         let phase = RootPhase {
-            resolver: &dir.path().join("resolv.conf"),
-            nameserver: "127.0.0.53",
+            resolver: dir.path().join("resolv.conf"),
+            nameserver: "127.0.0.53".to_string(),
             uid: 1000,
             gid: 1000,
-            private: &dir.path().join("private"),
-            workdir: &dir.path().join("sandbox"),
+            private: dir.path().join("private"),
+            workdir: dir.path().join("sandbox"),
         };
         let failure = phase.run().unwrap_err();
         assert!(matches!(failure, Failure::NotRoot(uid) if uid == euid));

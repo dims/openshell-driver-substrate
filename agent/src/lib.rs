@@ -5,5 +5,12 @@
 //! is one static binary on an image volume, so a sandbox image holds nothing
 //! of this driver.
 
+pub mod args;
+pub mod child;
+pub mod dns;
+pub mod gate;
+pub mod http;
+pub mod listen;
 pub mod probe;
 pub mod rootphase;
+pub mod run;
