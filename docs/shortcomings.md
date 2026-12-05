@@ -205,6 +205,14 @@ needs a change upstream and what to fix first here.
     processes of an actor, its agents would ask for nothing, and the start
     would fail with `actor <name> runs, and its agents did not take the
     launch of this start` (`src/driver.rs`).
+13. **After a boot that failed, the next start can fail in the worker.**
+    Seen one time in the box runs, on amd64. Substrate's micro-VM worker
+    could not remove the cgroup of the actor after a Substrate-side resume
+    that failed (`Failed to remove the actor's cgroup`, `device or resource
+    busy`, in the worker pod log). The next `start` came to the same worker
+    pod and failed there with `virtiofsd socket ... did not appear within
+    10s`, and the sandbox was in Error. The driver repeats no start
+    (item 7). Not tested: a `stop`, then a `start` of that sandbox.
 
 ## State and recovery
 
@@ -476,7 +484,9 @@ needs a change upstream and what to fix first here.
   never garbage-collected, no `no_new_privileges` field and no user field in a
   container, so the agent drops privileges itself and an image with a `USER`
   cannot run, `Linux.Seccomp`, `ApparmorProfile` and `Sysctl` not settable
-  from a template, `Aborted` on concurrent operations, wakeup probes that run
+  from a template, `Aborted` on concurrent operations, a micro-VM worker that
+  can keep the cgroup of an actor after a boot that failed (Lifecycle 13),
+  wakeup probes that run
   on activation only and cannot say that an activation failed, no value of its
   own for an actor and no template value that a `viewer` cannot read, so each
   sandbox has the same agent keys and a reader of a template has them
