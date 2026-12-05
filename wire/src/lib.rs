@@ -9,12 +9,12 @@
 //! environment ([`KEY_ENV`]), so the driver takes a request from a holder of
 //! it only, and the key says which container sends the request. Each reader
 //! of a template has that key, and it is the same in each actor: the box
-//! names the actor of the agent, and the driver takes it with the token of
-//! that actor only. The answer to [`Request::Ask`] is a [`Reply`] in a box
-//! from the driver's key to a key that the agent makes for the question:
-//! only the one that asked reads it, and the agent takes an answer from the
-//! driver only. That box names the actor of the token and the container: an
-//! agent takes an answer for its own container only.
+//! names the actor of the agent next to the version, and the driver takes it
+//! with the token of that actor only. The answer to [`Request::Ask`] is a
+//! [`Reply`] in a box from the driver's key to a key that the agent makes for
+//! the question: only the one that asked reads it, and the agent takes an
+//! answer from the driver only. That box names the actor of the token and the
+//! container: an agent takes an answer for its own container only.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -30,7 +30,7 @@ pub const PATH: &str = "/v1/agent";
 
 /// Each message carries it, and each side refuses another one. A change to
 /// the form of a message changes it.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// The variable in the environment of a container's first process that
 /// holds the key of its agent: the 64 hexadecimal digits of a [`SecretKey`].
@@ -83,17 +83,24 @@ pub enum Request {
     },
 }
 
-/// What the box of a request holds.
+/// What the box of a request holds. The actor stays next to the version in
+/// each version: the driver reads it in a request that it cannot read.
 #[derive(Serialize)]
 struct RequestOut<'a> {
+    version: u32,
     actor: &'a str,
-    request: &'a Request,
+    body: &'a Request,
 }
 
 #[derive(Deserialize)]
 struct RequestIn {
+    body: Request,
+}
+
+/// The actor that a box names.
+#[derive(Deserialize)]
+struct Named {
     actor: String,
-    request: Request,
 }
 
 impl Request {
@@ -101,22 +108,25 @@ impl Request {
     /// driver's key. The box names the uid of the agent's actor.
     pub fn seal(&self, actor: &str, driver: &PublicKey, container: &SecretKey) -> Vec<u8> {
         let out = RequestOut {
+            version: VERSION,
             actor,
-            request: self,
+            body: self,
         };
         boxed(&encode(&out), driver, container)
     }
 
     /// The uid of the actor and the request in `sealed`, when a holder of
-    /// the key `container` made the box for the driver's key. Nothing for
-    /// other bytes, and an error for a message of another version.
+    /// the key `container` made the box for the driver's key and the box
+    /// names an actor. Nothing for other bytes. The request is an error
+    /// when the message has another version.
     pub fn open(
         sealed: &[u8],
         container: &PublicKey,
         driver: &SecretKey,
-    ) -> Option<Result<(String, Self), String>> {
+    ) -> Option<(String, Result<Self, String>)> {
         let json = unboxed(sealed, container, driver)?;
-        Some(decode(&json).map(|of: RequestIn| (of.actor, of.request)))
+        let Named { actor } = serde_json::from_slice(&json).ok()?;
+        Some((actor, decode(&json).map(|of: RequestIn| of.body)))
     }
 }
 
@@ -135,16 +145,17 @@ pub enum Reply {
 /// What the box of a reply holds.
 #[derive(Serialize)]
 struct ReplyOut<'a> {
+    version: u32,
     actor: &'a str,
     role: Role,
-    reply: &'a Reply,
+    body: &'a Reply,
 }
 
 #[derive(Deserialize)]
 struct ReplyIn {
     actor: String,
     role: Role,
-    reply: Reply,
+    body: Reply,
 }
 
 impl Reply {
@@ -159,9 +170,10 @@ impl Reply {
         driver: &SecretKey,
     ) -> Vec<u8> {
         let out = ReplyOut {
+            version: VERSION,
             actor,
             role,
-            reply: self,
+            body: self,
         };
         boxed(&encode(&out), question, driver)
     }
@@ -185,7 +197,7 @@ impl Reply {
                 of.actor
             ));
         }
-        Ok(of.reply)
+        Ok(of.body)
     }
 }
 
@@ -222,30 +234,16 @@ impl fmt::Debug for File {
     }
 }
 
-#[derive(Serialize)]
-struct Outgoing<'a, T> {
-    version: u32,
-    body: &'a T,
-}
-
 #[derive(Deserialize)]
 struct Version {
     version: u32,
 }
 
-#[derive(Deserialize)]
-struct Incoming<T> {
-    body: T,
+fn encode<T: Serialize>(message: &T) -> Vec<u8> {
+    serde_json::to_vec(message).expect("a message has string keys only")
 }
 
-fn encode<T: Serialize>(body: &T) -> Vec<u8> {
-    let message = Outgoing {
-        version: VERSION,
-        body,
-    };
-    serde_json::to_vec(&message).expect("a message has string keys only")
-}
-
+/// The message in `json`, when it has the version of this side.
 fn decode<T: DeserializeOwned>(json: &[u8]) -> Result<T, String> {
     let Version { version } = serde_json::from_slice(json).map_err(|e| e.to_string())?;
     if version != VERSION {
@@ -253,9 +251,7 @@ fn decode<T: DeserializeOwned>(json: &[u8]) -> Result<T, String> {
             "the message has version {version} and this side has version {VERSION}"
         ));
     }
-    serde_json::from_slice(json)
-        .map(|message: Incoming<T>| message.body)
-        .map_err(|e| e.to_string())
+    serde_json::from_slice(json).map_err(|e| e.to_string())
 }
 
 /// An X25519 public key, written as 64 hexadecimal digits.
@@ -458,81 +454,90 @@ mod tests {
         }
         // The key of a question too.
         let json = format!(
-            r#"{{"version":5,"body":{{"ask":{{"have":null,"key":"{}"}}}}}}"#,
+            r#"{{"version":6,"body":{{"ask":{{"have":null,"key":"{}"}}}}}}"#,
             LOW_ORDER[2]
         );
-        let refused = decode::<Request>(json.as_bytes()).unwrap_err();
+        let refused = request(&json).unwrap_err();
         assert!(
             refused.starts_with("the key is a point of low order"),
             "{refused}"
         );
     }
 
+    /// The request in the text of a box.
+    fn request(json: &str) -> Result<Request, String> {
+        decode(json.as_bytes()).map(|of: RequestIn| of.body)
+    }
+
     #[test]
     fn the_form_of_each_message_is_fixed() {
-        let json = format!(r#"{{"version":5,"body":{{"ask":{{"have":null,"key":"{PUBLIC}"}}}}}}"#);
-        assert_eq!(String::from_utf8(encode(&ask())).unwrap(), json);
-        assert_eq!(decode::<Request>(json.as_bytes()).unwrap(), ask());
-        let out = RequestOut {
-            actor: "u1",
-            request: &ask(),
+        let boxed = |request: &Request| {
+            let out = RequestOut {
+                version: VERSION,
+                actor: "u1",
+                body: request,
+            };
+            String::from_utf8(encode(&out)).unwrap()
         };
-        assert_eq!(
-            String::from_utf8(encode(&out)).unwrap(),
-            format!(
-                r#"{{"version":5,"body":{{"actor":"u1","request":{{"ask":{{"have":null,"key":"{PUBLIC}"}}}}}}}}"#
-            )
+        let json = format!(
+            r#"{{"version":6,"actor":"u1","body":{{"ask":{{"have":null,"key":"{PUBLIC}"}}}}}}"#
         );
+        assert_eq!(boxed(&ask()), json);
+        assert_eq!(request(&json).unwrap(), ask());
 
         let failed = Request::Failed {
             generation: Some("7".to_string()),
             text: "the child ended with status 1".to_string(),
         };
-        let json = r#"{"version":5,"body":{"failed":{"generation":"7","text":"the child ended with status 1"}}}"#;
-        assert_eq!(String::from_utf8(encode(&failed)).unwrap(), json);
-        assert_eq!(decode::<Request>(json.as_bytes()).unwrap(), failed);
+        let json = concat!(
+            r#"{"version":6,"actor":"u1","#,
+            r#""body":{"failed":{"generation":"7","text":"the child ended with status 1"}}}"#
+        );
+        assert_eq!(boxed(&failed), json);
+        assert_eq!(request(json).unwrap(), failed);
 
         let boxed = |reply: &Reply| {
             let out = ReplyOut {
+                version: VERSION,
                 actor: "u1",
                 role: Role::Sandbox,
-                reply,
+                body: reply,
             };
             String::from_utf8(encode(&out)).unwrap()
         };
         assert_eq!(
             boxed(&keep()),
-            r#"{"version":5,"body":{"actor":"u1","role":"sandbox","reply":{"keep":"7"}}}"#
+            r#"{"version":6,"actor":"u1","role":"sandbox","body":{"keep":"7"}}"#
         );
         assert_eq!(
             boxed(&Reply::Wait),
-            r#"{"version":5,"body":{"actor":"u1","role":"sandbox","reply":"wait"}}"#
+            r#"{"version":6,"actor":"u1","role":"sandbox","body":"wait"}"#
         );
         assert_eq!(
             boxed(&Reply::Run(manifest())),
             concat!(
-                r#"{"version":5,"body":{"actor":"u1","role":"sandbox","reply":{"run":{"generation":"7","#,
+                r#"{"version":6,"actor":"u1","role":"sandbox","body":{"run":{"generation":"7","#,
                 r#""files":[{"path":"/tmp/openshell-supervisor/auth.json","mode":384,"data":"a token"}],"#,
                 r#""env":{"OPENSHELL_LOG_LEVEL":"info"},"argv":["/openshell-supervisor"],"#,
-                r#""wait_listen":"169.254.17.2:17777","stop_grace_secs":10}}}}"#
+                r#""wait_listen":"169.254.17.2:17777","stop_grace_secs":10}}}"#
             )
         );
     }
 
     #[test]
     fn a_message_of_another_version_is_refused() {
-        // A request of version 4 has the form of this version.
-        let json = format!(r#"{{"version":4,"body":{{"ask":{{"have":null,"key":"{PUBLIC}"}}}}}}"#);
+        // A request of version 5 with the form of this version.
+        let json = format!(r#"{{"version":5,"body":{{"ask":{{"have":null,"key":"{PUBLIC}"}}}}}}"#);
         assert_eq!(
-            decode::<Request>(json.as_bytes()).unwrap_err(),
-            "the message has version 4 and this side has version 5"
+            request(&json).unwrap_err(),
+            "the message has version 5 and this side has version 6"
         );
         // The body of a later version can have another form.
         assert_eq!(
-            decode::<Request>(br#"{"version":6,"body":[]}"#).unwrap_err(),
-            "the message has version 6 and this side has version 5"
+            request(r#"{"version":7,"body":[]}"#).unwrap_err(),
+            "the message has version 7 and this side has version 6"
         );
-        assert!(decode::<Request>(br#"{"body":"keep"}"#).is_err());
+        assert!(request(r#"{"body":"keep"}"#).is_err());
     }
 
     fn keys() -> (SecretKey, SecretKey, SecretKey) {
@@ -554,25 +559,36 @@ mod tests {
             let sealed = request.seal("u1", &driver.public(), &container);
             assert_eq!(
                 Request::open(&sealed, &container.public(), &driver),
-                Some(Ok(("u1".to_string(), request.clone())))
+                Some(("u1".to_string(), Ok(request.clone())))
             );
             // The key of another container, and another driver.
             assert_eq!(Request::open(&sealed, &other.public(), &driver), None);
             assert_eq!(Request::open(&sealed, &container.public(), &other), None);
             // A request in no box.
-            assert_eq!(
-                Request::open(&encode(&request), &container.public(), &driver),
-                None
-            );
+            let plain = unboxed(&sealed, &container.public(), &driver).unwrap();
+            assert_eq!(Request::open(&plain, &container.public(), &driver), None);
         }
+    }
+
+    #[test]
+    fn a_request_of_another_version_names_its_actor() {
+        let (driver, container, _) = keys();
+        let open = |json: &[u8]| {
+            let sealed = boxed(json, &driver.public(), &container);
+            Request::open(&sealed, &container.public(), &driver)
+        };
         // An agent of another version has the key of its container.
-        let sealed = boxed(br#"{"version":4,"body":[]}"#, &driver.public(), &container);
         assert_eq!(
-            Request::open(&sealed, &container.public(), &driver),
-            Some(Err(
-                "the message has version 4 and this side has version 5".to_string()
+            open(br#"{"version":7,"actor":"u1","body":[]}"#),
+            Some((
+                "u1".to_string(),
+                Err("the message has version 7 and this side has version 6".to_string())
             ))
         );
+        // A box that names no actor is no request.
+        assert_eq!(open(br#"{"version":2,"body":"wait"}"#), None);
+        assert_eq!(open(br#"{"version":6,"body":{"actor":"u1"}}"#), None);
+        assert_eq!(open(b"no message"), None);
     }
 
     const SANDBOX: Role = Role::Sandbox;
