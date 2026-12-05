@@ -100,7 +100,7 @@ Three trust domains meet here:
 |---|---|---|
 | OpenShell gateway and this driver | one pod in the atespace (`harness/scripts/gateway-up.sh`), or the driver alone on a host | `ate-api-server` over TLS with a bearer token whose audience is `api.ate-system.svc`; the IdP's JWKS for the actor JWTs on the endpoint of the agents |
 | Substrate control plane and node agents | namespace `ate-system`, one atelet per node, one ateworker per worker pod | Kubernetes RBAC, image digests, the object store |
-| The guest | one micro-VM per actor | its own kernel and cloud-hypervisor; inside it, each agent trusts the driver's key in its arguments and opens a reply with the key in its container's environment and the key of its question, the sandbox trusts only the gateway keys in its bootstrap and the actor uid Substrate writes under `/run/ate`, and the supervisor the gateway's CA from its files |
+| The guest | one micro-VM per actor | its own kernel and cloud-hypervisor; inside it, each agent trusts the driver's key in its arguments and the actor uid Substrate writes under `/run/ate`, seals each request with the key in its container's environment and opens a reply with the key of its question, the sandbox trusts only the gateway keys in its bootstrap and the same actor uid, and the supervisor the gateway's CA from its files |
 
 ## Components
 
@@ -149,7 +149,7 @@ The modules, each with one job. A module of rules does no I/O:
 | `watch` | The poll loop; it holds `ActorReader` only | Effects |
 
 `wire/` is a crate of its own: the messages between the driver and the agent,
-and the box around a reply. `agent/` is a workspace of its own and depends on
+and the box around each of them. `agent/` is a workspace of its own and depends on
 `wire` only.
 
 `src/driver.rs` implements the trait:
@@ -241,7 +241,7 @@ The shape is code, and a change to a template field needs a driver build:
 | Environment | One variable in each container, `OPENSHELL_SUBSTRATE_AGENT_KEY`: the key of that container's agent. |
 | `agent` volume | The agent image (`images.agent`): one static binary, at `/opt/openshell-substrate` in both containers. |
 | `runtime` volume | OpenShell's sandbox image (`images.sandbox`), at `/.openshell/runtime` in the sandbox container, for `openshell-sandbox`. |
-| `identity` volume | The actor's uid from Substrate, as `/run/ate/actor-uid` in the sandbox container. |
+| `identity` volume | The actor's uid from Substrate, as `/run/ate/actor-uid` in both containers. |
 | Wakeup probes | `GET /healthz` on port 17902 (sandbox) and 17901 (supervisor), which the agents answer. An activation has 120 s for both. |
 | Snapshots | Memory fidelity, and no golden snapshot: a golden snapshot would give every actor the memory of one agent. |
 | Limits | The size of the micro-VM. |
@@ -327,11 +327,14 @@ Then both agents do the same thing (`agent/src/run.rs`):
   (`HOLD` in `agent/src/run.rs`). Any other request gets 503, and Substrate
   asks again. After a question that failed, the agent asks again only at the
   next request.
-- A question is `POST /v1/agent` to the driver through the egress: the role,
+- A question is `POST /v1/agent` to the driver through the egress: the uid
+  of the actor, which the agent reads from `/run/ate/actor-uid` at its start,
   the generation that the container runs, and the public half of a key that
-  the agent makes for the question. The answer is in two boxes from the
-  driver's key: one to the key of the question, and around it one to the key
-  of that container, which the agent reads from its environment at its start.
+  the agent makes for the question. It is in a box to the driver's key from
+  the key of the container, which the agent reads from its environment at its
+  start. The answer is in a box from the driver's key to the key of the
+  question. It names the uid of the actor and the container, and the agent
+  takes no answer for another one.
 - `run` carries a manifest: files, an environment, a command, and for the
   supervisor an address that must listen. The agent stops its child, ends
   each other process of its container, removes the child's files, writes the
@@ -399,19 +402,19 @@ sequenceDiagram
   A->>SB: start the agent, role sandbox, as root
   SB->>SB: root phase: resolver file, three directories, drop to 1000:1000, no_new_privs
   Note over A,SB: the wakeup probes ask GET /healthz on 17901 and 17902 until each answers 200. Each request makes the agent ask the driver
-  SU->>D: ask: role supervisor, no generation, a key for the question
-  D-->>SU: run: the supervisor's manifest, in a box
-  SB->>D: ask: role sandbox, no generation
+  SU->>D: ask, in the box of the supervisor container: the actor uid, no generation, a key for the question
+  D-->>SU: run: the supervisor's manifest, in a box for that key
+  SB->>D: ask, in the box of the sandbox container: the actor uid, no generation
   D-->>SB: wait
   SU->>SU: write the files, start openshell-supervisor
   Note over SU,SB: the supervisor listens on 169.254.17.2:17777, "Runtime-initiated Sandbox Protocol listener ready"
-  SU->>D: ask: role supervisor, the generation
+  SU->>D: ask: the generation
   D-->>SU: keep
   SU-->>A: 200 for the supervisor's probe
-  SB->>D: ask: role sandbox, no generation
-  D-->>SB: run: the sandbox's manifest, in a box
+  SB->>D: ask: no generation
+  D-->>SB: run: the sandbox's manifest, in a box for the key of that question
   SB->>SB: write the files, start openshell-sandbox
-  SB->>D: ask: role sandbox, the generation
+  SB->>D: ask: the generation
   D-->>SB: keep
   SB-->>A: 200 for the sandbox's probe
   A-->>A: both probes answered: the actor is RUNNING, and ResumeActor returns
@@ -720,17 +723,17 @@ sequenceDiagram
   Note over GW,D: the launch: auth.json, runtime-descriptor.json and the gateway CA for the supervisor, bootstrap.json and a new TLS pair for the sandbox, the main-process spec, the actor uid as a resource claim. In memory, as the ticket of this start
   Note over D,EG: CreateActorEgressPolicy on the first create, then ResumeActor
   Note over SU,SB: the wakeup: Substrate asks the probes, and each request makes an agent ask the driver
-  SU->>EG: POST /v1/agent: ask, role supervisor, the generation it runs, a key for the question
+  SU->>EG: POST /v1/agent, a box from the key of the supervisor container: ask, the actor uid, the generation it runs, a key for the question
   Note over EG,SU: plain HTTP to the host and port of network.launch_host
   EG->>D: the same request with Authorization: Bearer <actor JWT>
   Note over D,EG: the EgressPolicy rule replaces the header with the actor JWT, audience = the driver, 600 s
-  Note over GW,EG: the driver verifies the JWT against the IdP's JWKS: signature, issuer, audience, expiry, sub = actor/<atespace>/<name>. The uid of the token must be the uid of the ticket
-  D-->>SU: run, with the supervisor's manifest, in boxes from the driver's key to the key of the question and to the key of the supervisor container
-  SU->>SU: open the box, write the files with mode 0600, start openshell-supervisor
+  Note over GW,EG: the driver verifies the JWT against the IdP's JWKS: signature, issuer, audience, expiry, sub = actor/<atespace>/<name>. The uid of the token must be the uid of the ticket and the uid in the box
+  D-->>SU: run, with the supervisor's manifest, in a box from the driver's key to the key of the question. The box names the actor uid and the supervisor container
+  SU->>SU: open the box, check the actor uid and the container, write the files with mode 0600, start openshell-supervisor
   SU->>GW: ConnectSupervisor through the egress (tlsPassthrough rule), "supervisor session: accepted"
   SU->>D: ask again when 169.254.17.2:17777 listens
   D-->>SU: keep: the supervisor's probe gets 200
-  SB->>D: ask, role sandbox
+  SB->>D: ask, in a box from the key of the sandbox container
   D-->>SB: wait, until the supervisor's agent said that it runs its part. Then run, with the sandbox's manifest, in a box
   SB->>SB: write the files, start openshell-sandbox, which checks the claim against /run/ate/actor-uid
   SB->>D: ask again
@@ -740,27 +743,37 @@ sequenceDiagram
   SU->>GW: configuration report, Ready
 ```
 
-Five things make this safe. The egress mints the actor JWT only for that
-actor's own request, so the driver knows which actor asks without a shared
-secret in any image. The driver hands out a launch only while a start of that
-actor is under way, only to a token with that actor's name and uid, and each
-part in two boxes: one that only the key of the question opens, in one that
-only the key of its container opens. The agent of the container has the
-container's key from its environment, and its child and the workload do not.
-So another process of the actor and a reader of the plain HTTP hop get the box
-and not the launch. A reader of the template has the container's key, and the
-holder of either key of a box can make the box. The key of the question is the
-agent's alone, and it makes a new one for each question. So the agent takes a
-reply from the driver's key only, which the template gives it, and only as the
-answer to a question that it sent. The question is not sealed, and one who
-changes it on the hop changes what the driver answers. A `keep` names its
-generation for that reason: an agent that runs another one does not take it.
-The launch is bound to the actor's uid: the endpoint refuses a token
-whose `actor.ate.dev` uid is not the ticket's, and the sandbox refuses a
-bootstrap whose `substrate.actor_uid` claim does not match
-`/run/ate/actor-uid`, so material for an earlier actor of the same name is
-never accepted. And the driver keeps no credential of a sandbox on disk: its
-state directory has names, stop marks and generations only.
+Seven things make this safe:
+
+1. The egress mints the actor JWT only for that actor's own request, so the
+   driver knows which actor asks without a shared secret in any image.
+2. The driver takes a request only in a box from the key of a container. The
+   agent of the container has that key from its environment, and its child
+   and the workload do not. So another process of the actor gets nothing from
+   the driver and tells it nothing.
+3. The key of a container is the same in each sandbox, so the box names the
+   uid of its actor, and the driver refuses a box with the token of another
+   actor on it. A request of one actor, sent again for another one, changes
+   nothing.
+4. The driver hands out a launch only while a start of that actor is under
+   way, and each part in a box from its own key to the key of the question.
+   That key is the agent's alone, and it makes a new one for each question.
+   So a reader of the plain HTTP hop gets the box and not the launch, and the
+   agent takes a reply from the driver's key only, which the template gives
+   it, and only as the answer to a question that it sent.
+5. The box of a reply names the uid of the actor and the container that the
+   driver made it for, and the agent takes no reply for another one. A
+   `keep` names its generation, and an agent that runs another one does not
+   take it. A reader of the template has the keys of the containers and can
+   make a question in the place of an agent's. The reply to it names the
+   actor of its token and the container of its key.
+6. The launch is bound to the actor's uid: the endpoint refuses a token whose
+   `actor.ate.dev` uid is not the ticket's, and the sandbox refuses a
+   bootstrap whose `substrate.actor_uid` claim does not match
+   `/run/ate/actor-uid`, so material for an earlier actor of the same name is
+   never accepted.
+7. The driver keeps no credential of a sandbox on disk: its state directory
+   has names, stop marks and generations only.
 
 A wakeup that is no start of the driver, such as a Substrate-side resume,
 hands out nothing. The driver answers `keep` to a container that runs the

@@ -235,32 +235,37 @@ needs a change upstream and what to fix first here.
    directory of a driver from before `state_dir/sandboxes`: such a sandbox
    shows under its id, and a stopped one reads as a wait, until its next
    `start` writes the name. The old `.stopped` files stay.
+7. **A sandbox keeps the agent of its create.** A sandbox keeps its template,
+   and with it the agent image and the arguments of its agents. After a
+   driver change that changes the wire version (`VERSION` in
+   `wire/src/lib.rs`), the agents of an older sandbox and the driver do not
+   read each other. The driver answers 400, and the start fails with the
+   report `the agent's request: the message has version <n> and this side has
+   version <m>`. An agent from before the sealed requests sends no box: it
+   gets 403 and makes no report, so its start fails at the probe timeout, and
+   the driver's log has `request in no box of an agent`. Delete such a
+   sandbox and create it again.
 
 ## Security
 
 1. **The hop to the driver is plain HTTP** from atenet-egress to the driver's
    Service (`egress_rules` in `src/shape.rs`), so the actor JWT crosses the
-   cluster network in the clear. The reply does not: it is in a box for a key
-   of its question, in a box for the key of the agent's container
-   (`wire/src/lib.rs`). A reader of the hop can use the token for its 600 s,
-   from any pod: for a part of a start that is under way, which it cannot open
-   without the key of that container (item 2); for a false report, which
-   shows the sandbox as Error; and for a question that names the generation of
-   a start, which the driver takes as the agent's word that the container runs
-   it. The driver's check at the end of a start (`Start::taken`) then passes
-   for a container that did not take the launch. The questions and the
-   reports are not sealed. So one who can change the traffic of the hop can
-   also put the token of another actor on the questions of an agent. During a
-   start of that actor, the agent then gets what the driver holds for that
-   actor: `wait`, or a part of its launch. On each of them the agent stops its
-   child. On a part it writes the files of the other actor and starts its
-   command, and its next question, changed the same way, gets a `keep` that
-   opens its gate. OpenShell's sandbox process refuses a bootstrap of another
-   actor's uid and ends. The agent of the supervisor container does not know
-   its actor, and its supervisor runs with the credentials of the other
-   sandbox. No one on the hop can make a reply. A `keep` names its generation,
-   so an agent that runs another one does not take it. Closing it takes two
-   changes: the driver must serve TLS on the
+   cluster network in the clear. The requests and the replies do not: a
+   request is in a box from the key of the agent's container, and a reply is
+   in a box for a key of its question (`wire/src/lib.rs`). A reader of the hop
+   can use the token for its 600 s, from any pod. Without the key of a
+   container (item 2) it can make no request: the driver refuses a body that
+   is in no box of an agent, and changes nothing. It can send a request of
+   that actor again. A question that it sends again gets a reply that only
+   the key of that question opens; during a start it can make the driver's
+   line `part of a launch handed out again`. A report that it sends again
+   counts as a new report. With no start under way, the sandbox shows as
+   Error until the next start. A start that is under way fails when the
+   report names no generation.
+   One who can change the traffic of the hop can also put the token of
+   another actor on a request. The driver refuses it, because the box names
+   the uid of its actor. No one on the hop can make a reply. Closing the rest
+   takes two changes: the driver must serve TLS on the
    endpoint (it serves only HTTP, `src/main.rs`), and the egress must trust an
    in-cluster origin, which it does not today: an `https` rule re-originates
    against the public roots only
@@ -271,22 +276,31 @@ needs a change upstream and what to fix first here.
    each container from its own key (`src/keys.rs`) and puts it in the
    environment of that container. A template is shared, and Substrate gives an
    actor no value of its own, so the two keys are the same in each sandbox of
-   the driver. A key alone opens no reply and makes none: each reply is also
-   in a box for a key of its question, which only the one that asks has. So a
-   holder of a key gets a part of a launch only when it asks for one itself,
-   with the token of the actor and during a start. It has the token as a
-   reader of the hop (item 1), or as a workload whose policy names the
+   the driver. A key alone opens no reply and makes none: each reply is in a
+   box for a key of its question, which only the one that asks has. A holder
+   of a key that also has the token of an actor can do what the agent of that
+   container does. During a start it can ask for the part of that container
+   and open the reply. It can say that the container runs the launch, and the
+   driver's check at the end of a start (`Start::taken`) then passes for a
+   container that did not take it. It can send a false report, which shows
+   the sandbox as Error. When the agent asks for the same part, the driver
+   writes `part of a launch handed out again`. On the hop it can read the
+   requests of the agents, and one that changes the traffic there can put a
+   question of its own in the place of an agent's: the agent then starts its
+   child again, or gets no answer that it takes. It makes no reply, and no
+   agent takes the part of another actor or of the other container. It has
+   the token as a reader of the hop (item 1), or as a workload whose policy
+   names the
    driver's host: the supervisor then carries its request to the egress, which
    puts the actor's token on it. The driver does not refuse such a policy. The
    holders of a key are each one with the `viewer` role on the atespace
    (`GetActorTemplate`), Substrate's store, the worker nodes, and each
    snapshot (item 3). In the actor the key is in the environment of process 1
-   of its container. The agent does not give it to its child, the workload
-   reads no environment of process 1 (item 4), and the supervisor's key is in
-   another container. A caller with the token and no key gets a box that it
-   cannot open. On clusters with such a policy rule, a workload that asked
-   each 5 ms during its starts got such a box, an error status or no answer,
-   and each start ended `Ready`. The helpdesk policy has no such rule, and the
+   of its container. The agent does not give it to its child, no other
+   process of its user reads the environment or the memory of the agent
+   (item 4), and the supervisor's key is in another container. A caller with
+   the token and no key gets 403, and the driver writes `request in no box of
+   an agent`. The helpdesk policy has no rule for the driver's host, and the
    connection fails with `EACCES`.
 3. **Every per-actor snapshot carries the generation's credentials and the
    keys of both agents.** The supervisor's files sit on its container's
@@ -302,9 +316,10 @@ needs a change upstream and what to fix first here.
    passes, seccomp, and the brokered network. Under the helpdesk policy the
    workload reads no environment, memory or descriptor of either process, and
    neither that directory nor `/run/ate/actor-uid`. The kernel refuses the
-   read of the agent's environment for one more reason: the agent changed its
-   uid, and the guest has `fs.suid_dumpable` at 0, so the agent is not
-   dumpable. A policy that grants `/.openshell` or `/` hands those files over.
+   read of the agent's environment and memory for one more reason: after its
+   root phase the agent sets itself not dumpable (`PR_SET_DUMPABLE`), in both
+   containers. A policy that grants `/.openshell` or `/` hands those files
+   over.
    OpenShell refuses a signal of the workload to `openshell-sandbox` and
    delivers one to the agent, where the kernel drops it: the agent is process
    1 of its container and has no signal handler. A handler would let the
@@ -326,8 +341,10 @@ needs a change upstream and what to fix first here.
 7. **One driver key, no rotation.** `network.launch_key_file` holds the
    secret half. Each template names the public half as an argument of the
    agent and holds the keys of the agents, which are made from it. After a
-   change of the key a new sandbox gets a new template, and the agents of the
-   older actors take no reply of the new key, so their next start fails.
+   change of the key a new sandbox gets a new template, and the driver opens
+   no request of the agents of the older actors. Their next start fails at
+   the probe timeout, with `request in no box of an agent` in the driver's
+   log.
 8. **The harness gateway is open.** `allow_unauthenticated_users = true`, no
    NetworkPolicy on the gateway or the driver's Service, the whole namespace
    labelled for API access, the CLI running with `--gateway-insecure` because

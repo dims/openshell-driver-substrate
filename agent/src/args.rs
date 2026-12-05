@@ -25,7 +25,7 @@ pub struct Args {
     pub role: Role,
     /// The driver's endpoint, as the egress rule of the actor names it.
     pub endpoint: Endpoint,
-    /// The key that the driver seals each reply from.
+    /// The driver's key: each request is sealed to it, and each reply from it.
     pub driver_key: PublicKey,
     /// Where Substrate writes the uid of this actor.
     pub actor_uid_file: PathBuf,
