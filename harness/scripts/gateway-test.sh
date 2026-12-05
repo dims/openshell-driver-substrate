@@ -152,7 +152,8 @@ chat alice "User foo reports their database is timing out. Answer in one line." 
 expect_turns alice 1 || fail status
 
 step "gateway suspend is refused: the driver has no suspend capability"
-out=$(os sandbox suspend alice) && fail "the gateway accepted a suspend"
+# No terminal on stdin: the CLI wraps its error text at the terminal's width.
+out=$(os sandbox suspend alice </dev/null) && fail "the gateway accepted a suspend"
 echo "$out"
 grep -q 'does not support sandbox suspend' <<<"$out" || fail "the refusal does not name the missing capability"
 [ "$(getj alice | jq -r '.phase // empty')" = "Ready" ] || fail "alice left Ready after the refused suspend"
