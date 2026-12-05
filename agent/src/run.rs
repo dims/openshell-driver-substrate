@@ -65,7 +65,8 @@ struct Agent {
     /// The key of this container. Each request goes to the driver in a box
     /// from it.
     key: SecretKey,
-    /// The uid of this actor. The agent takes a reply for it only.
+    /// The uid of this actor. Each request names it, and the agent takes a
+    /// reply for it only.
     actor: String,
     gate: Arc<Gate>,
     child: Child,
@@ -175,7 +176,7 @@ impl Agent {
             .map_err(|e| format!("the lookup of {} at {resolver}: {e}", endpoint.host))?;
         let host = format!("{}:{}", endpoint.host, endpoint.port);
         let address = SocketAddrV4::new(address, endpoint.port);
-        let sealed = request.seal(&self.args.driver_key, &self.key);
+        let sealed = request.seal(&self.actor, &self.args.driver_key, &self.key);
         let response = http::post(address, &host, wire::PATH, &sealed)
             .map_err(|e| format!("the request to {host}: {e}"))?;
         if response.status != 200 {

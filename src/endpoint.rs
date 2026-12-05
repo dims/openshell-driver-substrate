@@ -4,8 +4,9 @@
 //! The endpoint of the agents. An agent POSTs a `wire::Request` in a box
 //! from the key of its container, and Substrate's egress puts the actor's
 //! token on it. The token says which actor sends the request, and the key
-//! says which container of it. The answer to a question is in a box to the
-//! key of the question, and the box names that actor and that container.
+//! says which container of it. The key is the same in each actor, so the box
+//! names the actor too. The answer to a question is in a box to the key of
+//! the question, and that box names the actor and the container.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -107,7 +108,15 @@ impl Endpoint {
             ));
         };
         match request {
-            Ok(Request::Ask { have, key }) => {
+            // The box of an agent of another actor, with this token on it.
+            Ok((from, _)) if from != uid => {
+                tracing::warn!(actor = name, "request of an agent of another actor");
+                Err((
+                    StatusCode::FORBIDDEN,
+                    "the request is of an agent of another actor",
+                ))
+            }
+            Ok((_, Request::Ask { have, key })) => {
                 let (actor, have) = ((name, uid.as_str()), have.as_deref());
                 let reply = reply(&self.registry, &self.tickets, actor, role, have)?;
                 if let Reply::Run(manifest) = &reply {
@@ -120,7 +129,7 @@ impl Endpoint {
                 }
                 Ok(reply.seal(&uid, role, &key, &self.key))
             }
-            Ok(Request::Failed { generation, text }) => {
+            Ok((_, Request::Failed { generation, text })) => {
                 let text = format!("the {} container: {text}", role.name());
                 self.report(name, &uid, generation.as_deref(), &text)
                     .then(Vec::new)
@@ -286,9 +295,9 @@ mod tests {
             (status, body.to_vec())
         }
 
-        /// `request` in the box of the agent of `role`.
+        /// `request` in the box of the agent of `role` in actor `ws/alice`.
         fn sealed(&self, role: Role, request: &Request) -> Vec<u8> {
-            request.seal(&self.key.public(), &container_key(&self.key, role))
+            request.seal("u1", &self.key.public(), &container_key(&self.key, role))
         }
 
         /// The question of the agent of `role`, as actor `ws/alice`, and the
@@ -388,11 +397,11 @@ mod tests {
         let supervisor = container_key(&fixture.key, Role::Supervisor);
         for request in [&question, &report] {
             for body in [
-                br#"{"version":4,"body":{"failed":{"generation":"g2","text":"no child"}}}"#
+                br#"{"version":5,"body":{"failed":{"generation":"g2","text":"no child"}}}"#
                     .to_vec(),
-                request.seal(&driver, &other),
+                request.seal("u1", &driver, &other),
                 // The box of an agent of another driver.
-                request.seal(&other.public(), &supervisor),
+                request.seal("u1", &other.public(), &supervisor),
                 Vec::new(),
             ] {
                 let (status, said) = fixture.post(Some(&token), body).await;
@@ -405,6 +414,37 @@ mod tests {
         }
         // None of them is a report, and none said that the supervisor
         // container runs the launch.
+        assert_eq!(fixture.tickets.failed("alice", "u1"), None);
+        assert_eq!(fixture.ask(Role::Sandbox, None).await, Ok(Reply::Wait));
+    }
+
+    #[tokio::test]
+    async fn a_request_of_an_agent_of_another_actor_gets_nothing_and_changes_nothing() {
+        let fixture = fixture().await;
+        let _start = fixture.tickets.put("alice", "u1", launch("g2"));
+        let token = fixture.idp.token(&claims());
+        let question = Request::Ask {
+            have: Some("g2".to_string()),
+            key: SecretKey::generate().public(),
+        };
+        let report = Request::Failed {
+            generation: None,
+            text: "no child".to_string(),
+        };
+
+        // The keys of the containers are the same in each actor. Somebody
+        // sends the request of an agent of actor `u2` again, with the token
+        // of this one.
+        let supervisor = container_key(&fixture.key, Role::Supervisor);
+        for request in [&question, &report] {
+            let sealed = request.seal("u2", &fixture.key.public(), &supervisor);
+            let (status, said) = fixture.post(Some(&token), sealed).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(
+                String::from_utf8(said).unwrap(),
+                "the request is of an agent of another actor"
+            );
+        }
         assert_eq!(fixture.tickets.failed("alice", "u1"), None);
         assert_eq!(fixture.ask(Role::Sandbox, None).await, Ok(Reply::Wait));
     }

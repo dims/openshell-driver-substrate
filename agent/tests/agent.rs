@@ -73,9 +73,10 @@ impl Driver {
                 let Some(body) = read_body(&mut stream) else {
                     continue;
                 };
-                let request = Request::open(&body, &container.public(), &own)
+                let (actor, request) = Request::open(&body, &container.public(), &own)
                     .expect("a request is in a box from the key of the container")
                     .unwrap();
+                assert_eq!(actor, ACTOR, "a request names the actor of the agent");
                 let reply = match &request {
                     Request::Failed { .. } => None,
                     Request::Ask { have, .. } => match now.lock().unwrap().clone() {
