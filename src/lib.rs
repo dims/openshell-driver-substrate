@@ -44,4 +44,5 @@ pub mod plan;
 pub mod registry;
 pub mod shape;
 pub mod substrate;
+pub mod tickets;
 mod watch;
