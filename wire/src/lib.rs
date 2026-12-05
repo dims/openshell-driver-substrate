@@ -96,8 +96,9 @@ impl Request {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reply {
-    /// The agent runs what the driver holds for it.
-    Keep,
+    /// The driver holds this generation for the container, and the question
+    /// said that the container runs it.
+    Keep(String),
     /// Nothing for this role yet. The agent asks again.
     Wait,
     /// The agent replaces its child and the child's files with these.
@@ -318,6 +319,10 @@ mod tests {
         }
     }
 
+    fn keep() -> Reply {
+        Reply::Keep("7".to_string())
+    }
+
     #[test]
     fn a_key_is_64_hexadecimal_digits() {
         let secret: SecretKey = SECRET.parse().unwrap();
@@ -363,7 +368,7 @@ mod tests {
         assert_eq!(Request::from_json(json.as_bytes()).unwrap(), failed);
 
         let boxed = |reply| String::from_utf8(encode(&reply)).unwrap();
-        assert_eq!(boxed(Reply::Keep), r#"{"version":2,"body":"keep"}"#);
+        assert_eq!(boxed(keep()), r#"{"version":2,"body":{"keep":"7"}}"#);
         assert_eq!(boxed(Reply::Wait), r#"{"version":2,"body":"wait"}"#);
         assert_eq!(
             boxed(Reply::Run(manifest())),
@@ -406,17 +411,13 @@ mod tests {
     fn a_reply_opens_for_the_keys_it_is_sealed_to() {
         let (driver, container, question) = keys();
         let seal = |reply: &Reply| seal(reply, &question.public(), &container.public(), &driver);
-        for reply in [Reply::Keep, Reply::Wait, Reply::Run(manifest())] {
+        for reply in [keep(), Reply::Wait, Reply::Run(manifest())] {
             assert_eq!(
                 open(&seal(&reply), &driver.public(), &container, &question).unwrap(),
                 reply
             );
         }
-        assert_ne!(
-            seal(&Reply::Keep),
-            seal(&Reply::Keep),
-            "each box has its own nonce"
-        );
+        assert_ne!(seal(&keep()), seal(&keep()), "each box has its own nonce");
     }
 
     #[test]
@@ -444,12 +445,7 @@ mod tests {
         let (driver, container, question) = keys();
         // The two secret keys of a box make the same box, so the outer one
         // opens.
-        let forged = seal(
-            &Reply::Keep,
-            &question.public(),
-            &driver.public(),
-            &container,
-        );
+        let forged = seal(&keep(), &question.public(), &driver.public(), &container);
         assert_eq!(
             open(&forged, &driver.public(), &container, &question).unwrap_err(),
             "the reply is not a box from the driver's key to the key of this question"
@@ -459,12 +455,7 @@ mod tests {
     #[test]
     fn a_changed_or_cut_box_does_not_open() {
         let (driver, container, question) = keys();
-        let sealed = seal(
-            &Reply::Keep,
-            &question.public(),
-            &container.public(),
-            &driver,
-        );
+        let sealed = seal(&keep(), &question.public(), &container.public(), &driver);
         let open = |sealed: &[u8]| open(sealed, &driver.public(), &container, &question);
         for at in 0..sealed.len() {
             let mut changed = sealed.clone();

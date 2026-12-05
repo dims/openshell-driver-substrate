@@ -127,11 +127,11 @@ impl Tickets {
             Role::Sandbox if !ticket.supervisor_runs => return Answer::Reply(Reply::Wait),
             Role::Sandbox => (&mut ticket.sandbox_runs, &ticket.launch.sandbox),
         };
-        // A caller that names the generation opened a part of this start:
-        // the name has a mark of the start's new key material.
+        // Nothing proves that the caller runs it. The reply names the
+        // generation, and an agent that runs another one does not take it.
         if have == Some(ticket.launch.generation.as_str()) {
             *runs = true;
-            return Answer::Reply(Reply::Keep);
+            return Answer::Reply(Reply::Keep(ticket.launch.generation.clone()));
         }
         Answer::Reply(Reply::Run(manifest.clone()))
     }
@@ -201,7 +201,10 @@ pub(crate) mod tests {
         Answer::Reply(Reply::Run(manifest(generation, program)))
     }
 
-    const KEEP: Answer = Answer::Reply(Reply::Keep);
+    fn keep(generation: &str) -> Answer {
+        Answer::Reply(Reply::Keep(generation.to_string()))
+    }
+
     const WAIT: Answer = Answer::Reply(Reply::Wait);
 
     #[test]
@@ -217,18 +220,18 @@ pub(crate) mod tests {
         // The first reply was lost.
         assert_eq!(ask(Role::Supervisor, None), run("g2", "supervisor"));
         assert_eq!(ask(Role::Sandbox, None), WAIT);
-        assert_eq!(ask(Role::Supervisor, Some("g2")), KEEP);
+        assert_eq!(ask(Role::Supervisor, Some("g2")), keep("g2"));
         assert_eq!(ask(Role::Sandbox, None), run("g2", "sandbox"));
         assert!(!start.taken());
-        assert_eq!(ask(Role::Sandbox, Some("g2")), KEEP);
+        assert_eq!(ask(Role::Sandbox, Some("g2")), keep("g2"));
         assert!(start.taken());
-        assert_eq!(ask(Role::Supervisor, Some("g2")), KEEP);
+        assert_eq!(ask(Role::Supervisor, Some("g2")), keep("g2"));
 
         // A later start of the actor: the agents take its launch only.
         let later = tickets.put("a", "u1", launch("g3"));
         for role in [Role::Supervisor, Role::Sandbox] {
             ask(role, Some("g2"));
-            assert_eq!(ask(role, Some("g3")), KEEP);
+            assert_eq!(ask(role, Some("g3")), keep("g3"));
         }
         assert!(later.taken());
         assert!(!start.taken());

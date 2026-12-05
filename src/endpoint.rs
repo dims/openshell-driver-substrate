@@ -149,20 +149,20 @@ pub(crate) fn reply(
     match (tickets.ask(name, uid, role, have), have) {
         // Both agents run the launch of the start. The registry takes it
         // here: the call of the start can end before it returns.
-        (Answer::Reply(Reply::Keep), Some(taken)) if role == Role::Sandbox && taken != kept => {
-            registry.set_generation(name, taken).map_err(|err| {
+        (Answer::Reply(Reply::Keep(taken)), _) if role == Role::Sandbox && taken != kept => {
+            registry.set_generation(name, &taken).map_err(|err| {
                 tracing::error!(actor = name, %err, "the registry did not take the launch");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "the driver cannot write its registry",
                 )
             })?;
-            Ok(Reply::Keep)
+            Ok(Reply::Keep(taken))
         }
         (Answer::Reply(reply), _) => Ok(reply),
         // A wakeup that is no start of the driver: the container keeps the
         // launch of the last start.
-        (Answer::NoTicket, Some(have)) if have == kept => Ok(Reply::Keep),
+        (Answer::NoTicket, Some(have)) if have == kept => Ok(Reply::Keep(kept)),
         (Answer::NoTicket, _) => Err((StatusCode::NOT_FOUND, "no start of the actor is under way")),
         (Answer::OtherActor, _) => Err(OTHER_ACTOR),
         (Answer::Refused(why), _) => {
@@ -388,7 +388,7 @@ mod tests {
         );
         assert_eq!(
             fixture.ask(Role::Supervisor, Some("g2")).await,
-            Ok(Reply::Keep)
+            Ok(Reply::Keep("g2".to_string()))
         );
         assert_eq!(
             fixture.ask(Role::Sandbox, None).await,
@@ -402,7 +402,7 @@ mod tests {
         fixture.registry.set_generation("alice", "g2").unwrap();
         assert_eq!(
             fixture.ask(Role::Sandbox, Some("g2")).await,
-            Ok(Reply::Keep)
+            Ok(Reply::Keep("g2".to_string()))
         );
         let no_start = Err((
             StatusCode::NOT_FOUND,
@@ -442,14 +442,17 @@ mod tests {
         std::fs::rename(&away, entries).unwrap();
         assert_eq!(
             fixture.ask(Role::Sandbox, Some("g2")).await,
-            Ok(Reply::Keep)
+            Ok(Reply::Keep("g2".to_string()))
         );
         assert_eq!(kept(), "g2");
 
         // The call of the start ended, or the gateway dropped it.
         drop(start);
         for role in [Role::Supervisor, Role::Sandbox] {
-            assert_eq!(fixture.ask(role, Some("g2")).await, Ok(Reply::Keep));
+            assert_eq!(
+                fixture.ask(role, Some("g2")).await,
+                Ok(Reply::Keep("g2".to_string()))
+            );
         }
     }
 
