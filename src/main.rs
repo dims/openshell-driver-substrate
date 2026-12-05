@@ -84,6 +84,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(&args.log_level))
         .init();
+    // The kubelet's stop. The driver is PID 1 in its container, where a
+    // signal with no handler does nothing. The handler is there before the
+    // startup calls, so a signal during them stops the driver after them.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
     let worker_selector: std::collections::BTreeMap<String, String> = args
         .worker_selector
@@ -169,9 +173,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .register_encoded_file_descriptor_set(openshell_core::FILE_DESCRIPTOR_SET)
             .with_service_name("openshell.compute.v1.ComputeDriver")
     };
-    // The kubelet's stop. The driver is PID 1 in its container, where a
-    // signal with no handler does nothing.
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let watches = driver.clone();
     let stopping = async move {
         sigterm.recv().await;
