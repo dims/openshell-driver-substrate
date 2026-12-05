@@ -9,12 +9,8 @@ use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus};
-use std::time::Duration;
 
 pub type Pid = libc::pid_t;
-
-/// Between two looks for an ended process.
-const TICK: Duration = Duration::from_millis(200);
 
 /// Start `argv` with `env` added to the environment of this process. The
 /// key of the container stays with the agent.
@@ -28,36 +24,33 @@ pub fn start(argv: &[String], env: &BTreeMap<String, String>) -> io::Result<Pid>
         .envs(env)
         .spawn()?;
     let pid = Pid::try_from(child.id()).map_err(io::Error::other)?;
-    // `collect` waits for it, as for each other process.
+    // `wait` collects it, as each other process.
     drop(child);
     Ok(pid)
 }
 
-/// Collect each process that ended. The result is the status of `child`,
-/// when it is one of them.
-pub fn collect(child: Option<Pid>) -> Option<ExitStatus> {
-    let mut ended = None;
+/// Collect each process that ended.
+pub fn collect() {
+    // SAFETY: waitpid with no status. 0: no process ended. -1: this process
+    // has no child.
+    while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+}
+
+/// Collect each process at its end, until `child` is the one. Its status.
+pub fn wait(child: Pid) -> io::Result<ExitStatus> {
     loop {
         let mut status = 0;
         // SAFETY: waitpid writes one integer.
-        let pid = unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG) };
-        // 0: no process ended. -1: this process has no child.
-        if pid <= 0 {
-            return ended;
+        let pid = unsafe { libc::waitpid(-1, &raw mut status, 0) };
+        if pid == child {
+            return Ok(ExitStatus::from_raw(status));
         }
-        if Some(pid) == child {
-            ended = Some(ExitStatus::from_raw(status));
+        if pid < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
         }
-    }
-}
-
-/// Collect ended processes until `child` is one of them. Its status.
-pub fn wait(child: Pid) -> ExitStatus {
-    loop {
-        if let Some(status) = collect(Some(child)) {
-            return status;
-        }
-        std::thread::sleep(TICK);
     }
 }
 
@@ -90,30 +83,49 @@ mod tests {
         start(&argv, &BTreeMap::new()).unwrap()
     }
 
-    // One test: `collect` takes each child of the test process.
+    fn gone(pid: Pid) -> bool {
+        // SAFETY: kill with signal 0 only asks if the process is there.
+        unsafe { libc::kill(pid, 0) == -1 }
+    }
+
+    fn until_gone(pid: Pid) {
+        let begin = Instant::now();
+        while !gone(pid) && begin.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(POLL);
+        }
+    }
+
+    // One test: `wait` and `collect` take each child of the test process.
     #[test]
     fn a_child_starts_and_ends() {
-        assert_eq!(collect(None), None);
         start(&[], &BTreeMap::new()).unwrap_err();
         start(&["/no/such/program".to_string()], &BTreeMap::new()).unwrap_err();
 
         let env = BTreeMap::from([("CODE".to_string(), "7".to_string())]);
         let argv = ["/bin/sh", "-c", "exit $CODE"].map(str::to_string);
         let child = start(&argv, &env).unwrap();
-        assert_eq!(wait(child).code(), Some(7));
+        assert_eq!(wait(child).unwrap().code(), Some(7));
 
-        // Another process that ended is collected and is not the child.
+        // Another process that ends is collected and is not the child: the
+        // child ends only after it.
         let (other, child) = (shell("exit 3"), shell("exec sleep 600"));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                until_gone(other);
+                signal(child, libc::SIGKILL);
+            });
+            assert_eq!(wait(child).unwrap().signal(), Some(libc::SIGKILL));
+        });
+        assert!(gone(other), "collected");
+        // No child is left to wait for.
+        assert_eq!(wait(child).unwrap_err().raw_os_error(), Some(libc::ECHILD));
+
+        let ended = shell("exit 3");
         let begin = Instant::now();
-        while begin.elapsed() < Duration::from_millis(200) {
-            assert_eq!(collect(Some(child)), None);
+        while !gone(ended) && begin.elapsed() < Duration::from_secs(30) {
+            collect();
             std::thread::sleep(POLL);
         }
-        // SAFETY: kill with signal 0 only asks if the process is there.
-        assert_eq!(unsafe { libc::kill(other, 0) }, -1, "collected");
-
-        signal(child, libc::SIGKILL);
-        assert_eq!(wait(child).signal(), Some(libc::SIGKILL));
-        assert_eq!(collect(None), None);
+        assert!(gone(ended), "collected");
     }
 }

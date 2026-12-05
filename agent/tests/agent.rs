@@ -243,13 +243,15 @@ fn command(driver: &Driver, role: &str, probe_port: u16) -> Command {
 
 impl Agent {
     fn start(driver: &Driver, role: &str, more: &[&str]) -> Self {
-        let dir = tempfile::tempdir().unwrap();
         let probe_port = free_port();
-        let process = command(driver, role, probe_port)
-            .args(more)
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut command = command(driver, role, probe_port);
+        command.args(more);
+        Self::spawn(command, probe_port)
+    }
+
+    fn spawn(mut command: Command, probe_port: u16) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let process = command.process_group(0).spawn().unwrap();
         Self {
             process,
             probe_port,
@@ -399,6 +401,34 @@ fn the_probe_gets_200_while_the_child_of_the_part_runs() {
     // An agent takes one part in its life.
     assert!(driver.requests.recv_timeout(QUIET).is_err());
     assert_eq!(agent.child("2"), None);
+}
+
+// Linux gives no status of a child to a process that starts with the signal
+// ignored.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_whose_start_ignores_the_signal_of_a_child_gets_the_status_of_its_child() {
+    let driver = Driver::start(Holds::NoStart);
+    let probe_port = free_port();
+    let mut command = command(&driver, "supervisor", probe_port);
+    // SAFETY: signal is async-signal-safe and takes integers.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let agent = Agent::spawn(command, probe_port);
+    takes_its_part(&agent, &driver);
+    // SAFETY: kill takes two integers.
+    unsafe { libc::kill(agent.child("1").unwrap(), libc::SIGKILL) };
+    assert_eq!(
+        driver.report(),
+        Request::Failed {
+            generation: Some("1".to_string()),
+            text: "the child ended (signal: 9 (SIGKILL))".to_string(),
+        }
+    );
 }
 
 #[test]
