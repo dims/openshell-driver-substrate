@@ -357,7 +357,13 @@ impl SubstrateComputeDriver {
 }
 
 fn registry_error(actor: &str, e: &std::io::Error) -> Status {
-    Status::internal(format!("registry entry of {actor}: {e}"))
+    let text = format!("registry entry of {actor}: {e}");
+    // The registry refuses an actor name that is no file name.
+    if e.kind() == std::io::ErrorKind::InvalidInput {
+        Status::invalid_argument(text)
+    } else {
+        Status::internal(text)
+    }
 }
 
 fn state_of(actor: &ateapi::Actor) -> ateapi::ActorState {
