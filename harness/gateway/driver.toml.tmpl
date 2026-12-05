@@ -17,6 +17,9 @@ default = "${DEFAULT_IMAGE}"
 
 [size]
 default = { cpu = "2", memory = "1Gi" }
+# No check runs a larger sandbox on the harness pool, whose worker pods have
+# 2 CPUs and 2Gi.
+largest = { cpu = "2", memory = "1Gi" }
 
 [network]
 launch_listen = "0.0.0.0:${LAUNCH_PORT}"
