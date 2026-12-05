@@ -173,10 +173,8 @@ pub(crate) fn part(
         }
         Answer::NoTicket => Err((StatusCode::NOT_FOUND, "no start of the actor is under way")),
         Answer::OtherActor => Err(OTHER_ACTOR),
-        Answer::Refused(why) => {
-            tracing::warn!(actor = name, role = role.name(), why, "agent refused");
-            Err((StatusCode::CONFLICT, why))
-        }
+        // The report is in the log already, and an agent asks each second.
+        Answer::Refused(why) => Err((StatusCode::CONFLICT, why)),
     }
 }
 
