@@ -136,8 +136,8 @@ impl Endpoint {
     }
 }
 
-/// The reply to the agent of `role` in the actor `(name, uid)`, which runs
-/// generation `have`.
+/// The reply to the agent of `role` in the actor `(name, uid)`, which says
+/// that it runs generation `have`.
 pub(crate) fn reply(
     registry: &Registry,
     tickets: &Tickets,
@@ -147,8 +147,9 @@ pub(crate) fn reply(
 ) -> Result<Reply, Refusal> {
     let kept = registry.generation(name).ok_or(NO_SANDBOX)?;
     match (tickets.ask(name, uid, role, have), have) {
-        // Both agents run the launch of the start. The registry takes it
-        // here: the call of the start can end before it returns.
+        // Both agents said that they run the launch of the start. The
+        // registry takes it here: the call of the start can end before it
+        // returns.
         (Answer::Reply(Reply::Keep(taken)), _) if role == Role::Sandbox && taken != kept => {
             registry.set_generation(name, &taken).map_err(|err| {
                 tracing::error!(actor = name, %err, "the registry did not take the launch");

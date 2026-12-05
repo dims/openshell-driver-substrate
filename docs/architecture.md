@@ -341,9 +341,9 @@ Then both agents do the same thing (`agent/src/run.rs`):
   the probe of the sandbox container when `openshell-sandbox` is started.
 - `wait` means that the driver has nothing for this container yet. The agent
   stops its child and asks again after 200 ms.
-- `keep` means that the container runs what the driver holds. It names the
-  generation, and the agent takes it only when it runs that generation. Then
-  the gate opens for the probe request that waits.
+- `keep` answers a question which says that the container runs what the
+  driver holds. It names the generation, and the agent takes it only when it
+  runs that generation. Then the gate opens for the probe request that waits.
 - Between wakeups the agent collects ended processes, as process 1 does. When
   its child ends, it ends each other process of its container, removes the
   child's files and tells the driver which generation ended. The driver shows
@@ -488,7 +488,7 @@ The agents take a launch at a wakeup only, and `ResumeActor` does nothing on
 an actor that runs. So a `start` of a `RUNNING` actor suspends it first. After
 the calls of a start the driver checks that both agents said that they run
 the launch of this start, and the start fails when they did not. Only a
-launch that the agents run goes into the registry as the sandbox's
+launch that both agents said they run goes into the registry as the sandbox's
 generation. The endpoint writes it with the answer `keep` to the sandbox's
 agent (`reply` in `src/endpoint.rs`), so a start that the gateway drops
 after that answer keeps it.
@@ -735,7 +735,7 @@ sequenceDiagram
   SB->>SB: write the files, start openshell-sandbox, which checks the claim against /run/ate/actor-uid
   SB->>D: ask again
   D-->>SB: keep, and the generation goes to the registry: the sandbox's probe gets 200
-  Note over GW,D: ResumeActor returns. The driver checks that both agents run the launch, and drops the ticket
+  Note over GW,D: ResumeActor returns. The driver checks that both agents said that they run the launch, and drops the ticket
   SB->>SU: dial 169.254.17.2:17777, serve TLS, "Isolation boundary attached"
   SU->>GW: configuration report, Ready
 ```
@@ -783,9 +783,9 @@ with their credentials, and the workload. It is not a health check: Substrate
 reports an actor `RUNNING` whatever runs inside it. Two things cover that
 here. An agent tells the driver when its child ends, and the gateway shows
 Error. And a restore is a wakeup: the probe of a container passes only when
-the driver answers `keep`, which it does only for a container that runs the
-generation of the last start that the agents took. A container whose child
-was dead in the
+the driver answers `keep` with the generation that the container runs.
+Outside a start, the driver names only the generation of the last start that
+the agents took. A container whose child was dead in the
 snapshot runs no generation, so a Substrate-side resume of such an actor
 fails at the probe timeout, and a gateway `start` gives the container a new
 child. Read the worker pod's log after a start: `Runtime-initiated Sandbox

@@ -48,8 +48,8 @@ pub struct SubstrateComputeDriver {
     /// reads it.
     tickets: Arc<Tickets>,
     /// The gateway's name for each sandbox, its stop mark and the generation
-    /// that its agents run. The mark goes on before the checkpoint and off
-    /// before the next resume.
+    /// that its agents said they run. The mark goes on before the checkpoint
+    /// and off before the next resume.
     registry: Arc<registry::Registry>,
     /// One lock per actor around a stop, a start and the suspend of an actor
     /// resumed behind the gateway's stop, so they do not interleave.
