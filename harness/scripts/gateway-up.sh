@@ -143,12 +143,6 @@ kubectl -n "$ATESPACE" create configmap openshell-gateway-ca --from-file=ca.crt=
 kubectl get clustertrustbundle servicedns.podcert.ate.dev:identity:primary-bundle -o jsonpath='{.spec.trustBundle}' > "$DIR/ctb.crt"
 kubectl -n "$ATESPACE" create configmap ate-ca --from-file=ctb.crt="$DIR/ctb.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
-step "configuration"
-render "$REPO/harness/gateway/gateway.toml.tmpl" > "$DIR/gateway.toml"
-render "$REPO/harness/gateway/driver.toml.tmpl" > "$DIR/driver.toml"
-kubectl -n "$ATESPACE" create configmap openshell-gateway-config --from-file=gateway.toml="$DIR/gateway.toml" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-kubectl -n "$ATESPACE" create configmap openshell-driver-config --from-file=driver.toml="$DIR/driver.toml" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-
 step "access policy"
 MEMBER=user:system:serviceaccount:${ATESPACE}:openshell-driver
 current=$(kubectl-ate get access-policy -a "$ATESPACE" -o json 2>/dev/null)  # exits 0 with a sentence when there is none
@@ -162,7 +156,13 @@ else
   kubectl-ate create access-policy -a "$ATESPACE" -f "$DIR/access-policy.yaml" >/dev/null
 fi
 
-step "pod"
+step "configuration and pod"
+# The configuration last, with the restart: conformance.sh reads it as what
+# the driver runs with.
+render "$REPO/harness/gateway/gateway.toml.tmpl" > "$DIR/gateway.toml"
+render "$REPO/harness/gateway/driver.toml.tmpl" > "$DIR/driver.toml"
+kubectl -n "$ATESPACE" create configmap openshell-gateway-config --from-file=gateway.toml="$DIR/gateway.toml" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl -n "$ATESPACE" create configmap openshell-driver-config --from-file=driver.toml="$DIR/driver.toml" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 render "$REPO/harness/gateway/deployment.yaml.tmpl" | kubectl apply -f - >/dev/null
 kubectl -n "$ATESPACE" rollout restart deploy/openshell-gateway >/dev/null
 kubectl -n "$ATESPACE" rollout status deploy/openshell-gateway --timeout=300s >/dev/null ||
