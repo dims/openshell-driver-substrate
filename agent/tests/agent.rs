@@ -74,8 +74,8 @@ impl Driver {
                     continue;
                 };
                 let (actor, request) = Request::open(&body, &container.public(), &own)
-                    .expect("a request is in a box from the key of the container")
-                    .unwrap();
+                    .expect("a request is in a box from the key of the container");
+                let request = request.unwrap();
                 assert_eq!(actor, ACTOR, "a request names the actor of the agent");
                 let reply = match &request {
                     Request::Failed { .. } => None,

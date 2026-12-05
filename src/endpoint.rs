@@ -100,23 +100,23 @@ impl Endpoint {
                 let container = keys::agent(&self.key, role).public();
                 Request::open(&body, &container, &self.key).map(|request| (role, request))
             });
-        let Some((role, request)) = opened else {
+        let Some((role, (from, request))) = opened else {
             tracing::warn!(actor = name, "request in no box of an agent");
             return Err((
                 StatusCode::FORBIDDEN,
                 "the request is in no box of an agent of this driver",
             ));
         };
+        // The box of an agent of another actor, with this token on it.
+        if from != uid {
+            tracing::warn!(actor = name, "request of an agent of another actor");
+            return Err((
+                StatusCode::FORBIDDEN,
+                "the request is of an agent of another actor",
+            ));
+        }
         match request {
-            // The box of an agent of another actor, with this token on it.
-            Ok((from, _)) if from != uid => {
-                tracing::warn!(actor = name, "request of an agent of another actor");
-                Err((
-                    StatusCode::FORBIDDEN,
-                    "the request is of an agent of another actor",
-                ))
-            }
-            Ok((_, Request::Ask { have, key })) => {
+            Ok(Request::Ask { have, key }) => {
                 let (actor, have) = ((name, uid.as_str()), have.as_deref());
                 let reply = reply(&self.registry, &self.tickets, actor, role, have)?;
                 if let Reply::Run(manifest) = &reply {
@@ -129,7 +129,7 @@ impl Endpoint {
                 }
                 Ok(reply.seal(&uid, role, &key, &self.key))
             }
-            Ok((_, Request::Failed { generation, text })) => {
+            Ok(Request::Failed { generation, text }) => {
                 let text = format!("the {} container: {text}", role.name());
                 self.report(name, &uid, generation.as_deref(), &text)
                     .then(Vec::new)
@@ -397,7 +397,7 @@ mod tests {
         let supervisor = container_key(&fixture.key, Role::Supervisor);
         for request in [&question, &report] {
             for body in [
-                br#"{"version":5,"body":{"failed":{"generation":"g2","text":"no child"}}}"#
+                br#"{"version":6,"actor":"u1","body":{"failed":{"generation":"g2","text":"no child"}}}"#
                     .to_vec(),
                 request.seal("u1", &driver, &other),
                 // The box of an agent of another driver.
@@ -436,8 +436,13 @@ mod tests {
         // sends the request of an agent of actor `u2` again, with the token
         // of this one.
         let supervisor = container_key(&fixture.key, Role::Supervisor);
-        for request in [&question, &report] {
-            let sealed = request.seal("u2", &fixture.key.public(), &supervisor);
+        let driver = fixture.key.public();
+        for sealed in [
+            question.seal("u2", &driver, &supervisor),
+            report.seal("u2", &driver, &supervisor),
+            // A box of that agent that holds no request of this version.
+            Reply::Wait.seal("u2", Role::Supervisor, &driver, &supervisor),
+        ] {
             let (status, said) = fixture.post(Some(&token), sealed).await;
             assert_eq!(status, StatusCode::FORBIDDEN);
             assert_eq!(
