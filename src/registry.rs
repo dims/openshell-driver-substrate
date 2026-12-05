@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! What the driver keeps about each sandbox: the gateway's name for it,
-//! whether the gateway stopped it, and the generation of its last start.
+//! whether the gateway stopped it, and the generation that its agents run.
 //! One file for each actor, written through to the disk before a call
 //! returns, so a driver restart and a host crash keep them. No file holds a
 //! secret.
@@ -23,7 +23,8 @@ struct Entry {
     /// suspension is Substrate's own and is reported as a wait, so the
     /// gateway keeps the sandbox's credentials for the supervisor's return.
     stopped: bool,
-    /// The launch of the last start. Empty before the first one.
+    /// The launch of the last start that the agents took. Empty before the
+    /// first one.
     generation: String,
 }
 
@@ -72,8 +73,8 @@ impl Registry {
         self.update(actor, |entry| entry.generation = generation.to_string())
     }
 
-    /// The generation of the actor's last start, for an actor that the
-    /// registry holds.
+    /// The generation that the agents of the actor run, for an actor that
+    /// the registry holds.
     #[must_use]
     pub fn generation(&self, actor: &str) -> Option<String> {
         self.lock().get(actor).map(|entry| entry.generation.clone())

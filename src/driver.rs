@@ -47,7 +47,7 @@ pub struct SubstrateComputeDriver {
     /// reads it.
     tickets: Arc<Tickets>,
     /// The gateway's name for each sandbox, its stop mark and the generation
-    /// of its last start. The mark goes on before the checkpoint and off
+    /// that its agents run. The mark goes on before the checkpoint and off
     /// before the next resume.
     registry: Arc<registry::Registry>,
     /// One lock per actor around a stop, a start and the suspend of an actor
@@ -137,11 +137,7 @@ impl SubstrateComputeDriver {
     ) -> Result<(), Status> {
         let name = &actor.name;
         let uid = read.metadata.as_ref().map_or("", |m| m.uid.as_str());
-        // Before the resume: an agent that asks after the start keeps this
-        // generation.
-        self.registry
-            .set_generation(name, &launch.generation)
-            .map_err(|e| registry_error(name, &e))?;
+        let generation = launch.generation.clone();
         let start = self.tickets.put(name, uid, launch);
         self.send(actor, read, lifecycle::start(state_of(read)))
             .await
@@ -159,7 +155,11 @@ impl SubstrateComputeDriver {
                 "actor {name} runs, and its agents did not take the launch of this start"
             )));
         }
-        Ok(())
+        // Before the end of the ticket: an agent that asks after the start
+        // keeps this generation.
+        self.registry
+            .set_generation(name, &generation)
+            .map_err(|e| registry_error(name, &e))
     }
 
     /// The calls of `lifecycle::stop`. The mark goes on before the first of
