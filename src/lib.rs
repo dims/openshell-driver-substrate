@@ -701,6 +701,23 @@ fn validate_substrate_sandbox(
             "the substrate driver does not support template.platform_config",
         ));
     }
+    // Every bundle names this uid and gid. The image resolves a symbolic
+    // name, and the driver cannot read the image.
+    let identity = spec.workload_identity.as_ref();
+    for (field, selector) in [
+        ("run_as_user", identity.map_or("", |i| i.user.trim())),
+        ("run_as_group", identity.map_or("", |i| i.group.trim())),
+    ] {
+        if selector
+            .parse::<u32>()
+            .is_ok_and(|id| id != bundle::SANDBOX_UID)
+        {
+            return Err(Status::failed_precondition(format!(
+                "the substrate driver runs the workload as {0}:{0}; the policy's {field} is {selector}",
+                bundle::SANDBOX_UID
+            )));
+        }
+    }
     // The limits are the size of the micro-VM. An actor template has no
     // field for a request.
     if let Some(resources) = template.resources.as_ref() {
@@ -1344,7 +1361,7 @@ mod tests {
     fn validate_rejects_what_substrate_cannot_run() {
         use openshell_core::proto::compute::v1::{
             DriverResourceRequirements, DriverSandboxSpec, DriverSandboxTemplate,
-            GpuResourceRequirements, ResourceRequirements,
+            GpuResourceRequirements, ResourceRequirements, WorkloadIdentityRequest,
         };
         let config = SubstrateComputeConfig::default();
         let sandbox = |image: &str, edit: fn(&mut DriverSandboxSpec)| {
@@ -1362,6 +1379,18 @@ mod tests {
             }
         };
         assert!(validate_substrate_sandbox(&sandbox("img@sha256:abc", |_| {}), &config).is_ok());
+        // The gateway's default, and the uid of every bundle.
+        for selector in ["sandbox", "65532"] {
+            let mut sb = sandbox("img@sha256:abc", |_| {});
+            sb.spec.as_mut().unwrap().workload_identity = Some(WorkloadIdentityRequest {
+                user: selector.to_string(),
+                group: selector.to_string(),
+            });
+            assert!(
+                validate_substrate_sandbox(&sb, &config).is_ok(),
+                "{selector}"
+            );
+        }
         // Each refusal names what it refuses.
         for (what, sb) in [
             ("pinned by digest", sandbox("img:latest", |_| {})),
@@ -1390,6 +1419,24 @@ mod tests {
                 sandbox("img@sha256:abc", |s| {
                     s.template.as_mut().unwrap().platform_config = Some(prost_types::Struct {
                         fields: [("runtime_class_name".to_string(), Default::default())].into(),
+                    })
+                }),
+            ),
+            (
+                "run_as_user is 1000",
+                sandbox("img@sha256:abc", |s| {
+                    s.workload_identity = Some(WorkloadIdentityRequest {
+                        user: "1000".to_string(),
+                        group: "sandbox".to_string(),
+                    })
+                }),
+            ),
+            (
+                "run_as_group is 1000",
+                sandbox("img@sha256:abc", |s| {
+                    s.workload_identity = Some(WorkloadIdentityRequest {
+                        user: "65532".to_string(),
+                        group: "1000".to_string(),
                     })
                 }),
             ),

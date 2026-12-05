@@ -19,10 +19,11 @@ upstream and what to fix first here.
    `validate_sandbox_create`; its activation then fails the wakeup probe after
    30 s, because nothing in it answers `/healthz`.
 2. **The workload identity is fixed.** `src/bundle.rs` writes uid and gid
-   65532 into every bundle and never reads the spec's `workload_identity` or
-   the image's `USER`. A policy's `run_as_user` has no effect, and an image
-   with another user fails the sandbox's identity check inside the VM, after
-   `create` returned Ok.
+   65532 into every bundle and never reads the image's `USER`. A policy
+   whose `run_as_user` or `run_as_group` is another number is refused at
+   validate (`validate_substrate_sandbox` in `src/lib.rs`). A symbolic name
+   is not checked, and an image with another user fails the sandbox's
+   identity check inside the VM, after `create` returned Ok.
 3. **The supervisor container runs the operator's runtime image.** The
    fragment names `${RUNTIME_IMAGE}` for both containers and `synthesize`
    replaces only the `sandbox` container's image (`src/template.rs`);
