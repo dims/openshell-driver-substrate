@@ -91,11 +91,11 @@ chat() {  # name message: a reply, not the agent's error JSON
   jq -e '.reply' <<<"$out" >/dev/null || { cut -c1-200 <<<"$out"; return 1; }
   cut -c1-120 <<<"$out"
 }
-egress() {  # name url true|false: whether the agent reaches the url
+egress() {  # name url true|false: whether the agent reaches the url; the sandbox refuses a connection with EACCES
   local out
   out=$(agent "$1" egress "$2") || { echo "$out"; return 1; }
   cut -c1-200 <<<"$out"
-  jq -e --argjson want "$3" '.reached == $want' <<<"$out" >/dev/null
+  jq -e --argjson want "$3" '.reached == $want and ($want or (.error // "" | contains("[Errno 13]")))' <<<"$out" >/dev/null
 }
 actor_messages() {
   echo "#### actor container messages"
@@ -135,18 +135,21 @@ wait_phase alice Ready 180 || fail "alice did not reach Ready"
 echo "GATEWAY_SANDBOX_READY $(date -u +%H:%M:%SZ)"
 create bob || fail "create bob"
 wait_phase bob Ready 180 || fail "bob did not reach Ready"
-[ "$(worker_pod alice)" != "$(worker_pod bob)" ] || fail "alice and bob share a worker; a sandbox should take a whole one"
+pod_a=$(worker_pod alice) pod_b=$(worker_pod bob)
+[[ -n $pod_a && -n $pod_b && $pod_a != "$pod_b" ]] || fail "alice and bob do not have a worker each: '$pod_a' and '$pod_b'"
 
 step "exec and logs"
 os sandbox exec alice -- cat /etc/resolv.conf || fail exec
 # The supervisor's proxy terminates TLS only when the workload has its CA.
 # shellcheck disable=SC2016  # the sandbox's shell expands it
 os sandbox exec alice -- sh -c 'test -s "$SSL_CERT_FILE" && echo "CA bundle: $SSL_CERT_FILE"' || fail "the workload has no CA bundle of the supervisor's proxy"
-os logs alice -n 3 | cut -c1-160
+out=$(os logs alice -n 3) || fail logs
+[ -n "$out" ] || fail "the gateway has no log line of alice"
+cut -c1-160 <<<"$out"
 
 step "the agent is fresh, and its egress is an allow-list"
 expect_turns alice 0 || fail status
-egress alice https://example.com/ false || fail "example.com was reachable from the sandbox"
+egress alice https://example.com/ false || fail "the sandbox did not refuse the connection to example.com"
 [ -z "$WITH_MODEL" ] || egress alice "http://$MODEL_HOST:$MODEL_PORT/api/tags" true || fail "the model host was not reachable from the sandbox"
 chat alice "User foo reports their database is timing out. Answer in one line." || fail chat
 expect_turns alice 1 || fail status
@@ -187,7 +190,9 @@ chat alice "One more line, please." || fail chat; expect_turns alice 1 || fail s
 
 step "a Substrate-side suspend and resume: the gateway waits, the memory stays"
 kubectl-ate suspend actor -a "$ATESPACE" --mode sync "${ID[alice]}" >/dev/null 2>&1 || fail "kubectl-ate suspend"
-sleep 3; phase alice
+wait_actor alice ACTOR_STATE_SUSPENDED 30 || fail "the actor is not suspended"
+wait_phase alice Provisioning 30 || fail "the gateway does not wait for a sandbox that Substrate suspended"
+phase alice
 kubectl-ate resume actor -a "$ATESPACE" "${ID[alice]}" >/dev/null 2>&1 || fail "kubectl-ate resume"
 wait_phase alice Ready 90 || fail "the gateway did not return to Ready after the Substrate-side resume"
 expect_turns alice 1 || fail "memory lost across the Substrate suspend"
@@ -205,15 +210,25 @@ expect_turns bob 0 || fail "bob after alice's crash"
 os sandbox stop alice || fail "stop from Error"; wait_phase alice Stopped 60 || fail "stop phase after the crash"
 started='' err=''
 for ((i = 0; i < 45; i++)); do  # the replacement worker registers within seconds
-  if err=$(os sandbox start alice 2>&1); then started=1; break; fi; sleep 2
+  if err=$(os sandbox start alice </dev/null 2>&1); then started=1; break; fi
+  # The CLI breaks its error text into lines of 80 characters, with a bar before each.
+  flat=$(tr -s '\n ' ' ' <<<"${err//│/}")
+  [[ $flat == *'no worker has room'* ]] || fail "start after the crash: $err"
+  sleep 2
 done
-[ -n "$started" ] || fail "start after the crash kept failing: $err"
+[ -n "$started" ] || fail "no worker had room for the start after the crash: $err"
 wait_phase alice Ready 180 || fail "start phase after the crash"
 chat alice "Back from the dead?" || fail chat; expect_turns alice 1 || fail status
 kubectl-ate get workers 2>/dev/null
 
 step "delete"
-os sandbox delete alice || fail "delete alice"; os sandbox delete bob || fail "delete bob"; sleep 3
-os sandbox list; kubectl-ate get actors -a "$ATESPACE" 2>/dev/null
+os sandbox delete alice || fail "delete alice"; os sandbox delete bob || fail "delete bob"
+for ((i = 0; i < 60; i++)); do  # the gateway deletes the actor after its answer
+  left=$(kubectl-ate get actors -a "$ATESPACE") || fail "kubectl-ate get actors"
+  grep -q -e "${ID[alice]}" -e "${ID[bob]}" <<<"$left" || break
+  sleep 1
+done
+os sandbox list; echo "$left"
+[ "$i" -lt 60 ] || fail "an actor stays after the delete"
 actor_messages
 rc=0
