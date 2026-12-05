@@ -5,20 +5,23 @@ driver for [NVIDIA OpenShell](https://github.com/ai-openshell/openshell), plus t
 harness to reproduce a working run.
 
 OpenShell's per-request sandbox becomes a Substrate actor, so it can be
-snapshotted and resumed instead of cold-started. Stock OpenShell (`main` of
-2026-12-03, commit `a043bc5bb`) runs on Substrate's **micro-VM** sandbox class
-(`main` of the same day, commit `09501b6b5`), with no patch to either project.
-A stock `openshell-gateway` drives the driver over its
-socket: `openshell sandbox create` reaches `Ready` in a few seconds, and
-`exec`, `logs`, `stop`, `start` and `delete` work. The
-workload in [`examples/helpdesk`](examples/helpdesk) runs inside a real
-OpenShell sandbox, its egress is mediated by the supervisor, and its memory
-survives a Substrate suspend and resume. The lifecycle test passes ten times
-in a row on arm64 and on amd64.
+snapshotted and resumed. Stock OpenShell (`main` of 2026-12-03, commit
+`a043bc5bb`) runs on Substrate's **micro-VM** sandbox class (`main` of the
+same day, commit `09501b6b5`), with no patch to either project. The sandbox
+container runs the image that the request names, and the supervisor container
+runs OpenShell's supervisor image, both unchanged. A stock
+`openshell-gateway` drives the driver over its socket: `openshell sandbox
+create` reaches `Ready` in a few seconds, and `exec`, `logs`, `stop`, `start`
+and `delete` work. The workload in [`examples/helpdesk`](examples/helpdesk)
+runs inside a real OpenShell sandbox, its egress is mediated by the
+supervisor, and its memory survives a Substrate suspend and resume. The
+lifecycle test and 66 of OpenShell's conformance tests pass on arm64 and on
+amd64.
 
 A start through the gateway restarts the workload; only a Substrate-side
 suspend keeps its memory. The gateway refuses `openshell sandbox suspend`,
-because the driver has no suspend capability. See [Known gaps](#known-gaps).
+because the driver has no suspend capability. An image must not name a `USER`,
+and its workload runs as uid and gid 1000. See [Known gaps](#known-gaps).
 
 ---
 
@@ -46,7 +49,7 @@ flowchart TB
 
   subgraph vm["one actor, one micro-VM"]
     direction LR
-    sbx["sandbox<br/>openshell-sandbox"] -- "boundary, TLS" --> sup["supervisor<br/>openshell-supervisor"]
+    sbx["sandbox<br/>agent, openshell-sandbox"] -- "boundary, TLS" --> sup["supervisor<br/>agent, openshell-supervisor"]
   end
 
   cli --> gw
@@ -55,7 +58,7 @@ flowchart TB
   kate -- "suspend, resume" --> api
   api -- "restore, checkpoint" --> worker
   worker --> vm
-  vm -- "supervisor: GET /v1/launch" --> egress
+  vm -- "agents: POST /v1/agent" --> egress
   egress --> drv
   vm -- "supervisor session, exec" --> gw
 
@@ -70,48 +73,60 @@ Substrate's actor lifecycle:
 
 | OpenShell call | What the driver does |
 |---|---|
-| `create_sandbox` | `CreateActorTemplate` (reused by content hash), `CreateActor`, `CreateActorEgressPolicy`, store the bundle bound to the actor's uid, `ResumeActor` |
-| `start_sandbox` | store the bundle of the new generation, clear the stopped mark, `ResumeActor`; a suspend or a revert that is under way is finished first |
+| `create_sandbox` | `CreateActorTemplate` (reused by content hash), `CreateActor`, `CreateActorEgressPolicy`, then a start |
+| `start_sandbox` | clear the stopped mark, hold the launch of the new generation for the actor's agents, `ResumeActor`; an actor that runs is suspended first, and a suspend or a revert that is under way is finished first. The start fails, and the mark goes back, when the agents did not take the launch |
 | `stop_sandbox` | set the stopped mark, then `SuspendActor` with synchronous durability; `RevertActor` for a `CRASHED` or `REVERTING` actor |
-| `delete_sandbox` | name the sandbox to the watch loop, `DeleteActor`, drop the bundle and the mark |
+| `delete_sandbox` | name the sandbox to the watch loop, `DeleteActor`, drop what the driver holds for the actor |
 | `get_sandbox` / `list_sandboxes` | `GetActor` / `ListActors`, the actors of `oshl-` templates |
 | `watch_sandboxes` | polls `ListActors` every 2 s (Substrate has no watch RPC); suspends again a stopped actor Substrate resumed; reports a sandbox `delete_sandbox` named as deleted when no list holds it, also one that no poll saw |
 | `ensure_workspace` | `GetAtespace`, then `CreateAtespace` when it is missing |
 | `delete_workspace` | no-op: one atespace serves every workspace |
 
 One `ActorTemplate` is reused for every actor whose template comes out
-identical, because its name is a hash of the template itself. So only the first
-`create_sandbox` for a workload pays for a golden-snapshot build. Nothing that
-varies per sandbox goes into a template: a snapshot freezes process memory, so
-a per-sandbox value would come back identical in every actor restored from it.
-A template selects its workers by label (`substrate.worker_selector` in the
+identical, because its name is a hash of the template itself. Nothing that
+varies per sandbox goes into a template: the sandbox id, the gateway's tokens
+and the request's environment come to the actor with each start. A template
+selects its workers by label (`substrate.worker_selector` in the
 configuration file), and the pool those labels name decides the sandbox class.
 The driver builds the template in code (`src/shape.rs`): a `sandbox` container
-with the request's image, a `supervisor` container with the runtime image, two
-durable directories and the identity volume. Every container drops all
-capabilities, the template takes memory snapshots, and its limits are the
-sandbox template's `cpu_limit` and `memory_limit` (Kubernetes quantities), or
-the operator's default size. A limit above the operator's largest size is
-refused.
+with the request's image and a `supervisor` container with OpenShell's
+supervisor image. The first process of each is the agent of this repository
+(`agent/`), a static binary from an image volume. OpenShell's sandbox image is
+a second image volume of the sandbox container, and an identity volume gives
+that container the actor's uid. The supervisor container drops all
+capabilities. The sandbox container starts as root with `CHOWN`, `SETGID`,
+`SETPCAP` and `SETUID` only, and its agent drops to uid and gid 1000 with no
+capability before it starts anything. The template takes memory snapshots and
+has no golden snapshot, so each create boots its own micro-VM. Its limits are
+the sandbox template's `cpu_limit` and `memory_limit` (Kubernetes
+quantities), or the operator's default size. A limit above the operator's
+largest size is refused.
 
 The configuration file (`--config`, TOML) holds what an operator decides, as
 typed values that the driver checks at start (`src/config.rs`;
 `harness/gateway/driver.toml.tmpl` is an example): the atespace and the worker
-selector, the `Control` address and credentials, the images, the default and
-the largest size, the launch and gateway addresses, more hosts a workload may
+selector, the `Control` address and credentials, the images (the agent,
+OpenShell's supervisor and sandbox images, and the image of a spec that names
+none), the default and the largest size, the address of the agents' endpoint
+and the key of its replies, the gateway's address, more hosts a workload may
 reach, and the token settings. Every actor gets its egress rules from it
-before its first resume: the launch endpoint, the gateway and those hosts.
+before its first resume: the agents' endpoint, the gateway and those hosts.
 Each path in the file is absolute. A supervisor reaches the gateway over TLS
 at `network.gateway_host`, with that name on the gateway's certificate. With
 no `images.default`, a spec must name its image.
 
-A sandbox gets its credentials after the restore, not from the snapshot. The
-gateway mints a launch bundle per sandbox and per start; the driver keeps it
-on disk and serves it on `GET /v1/launch/<atespace>/<name>`. Inside the actor
-a launcher polls that URL, atenet-egress puts a Substrate-minted actor JWT on
-the request, and the driver answers only with that actor's bundle; the
-launcher then starts `openshell-supervisor` and `openshell-sandbox` on it,
-and the supervisor's session takes the sandbox to `Ready`. The
+A sandbox gets its credentials at each start, and no image or template holds
+one. The gateway mints the launch credentials per sandbox and per start. The
+driver makes from them what each container runs (`src/plan.rs`) and holds it
+in memory for the time of the start. At each wakeup of the actor, the agent of
+each container asks the driver what to run (`POST /v1/agent`). atenet-egress
+puts a Substrate-minted actor JWT on the request, the driver answers only for
+that actor, and it seals the answer to the key of the agent that asks. The
+agent writes the files and starts `openshell-supervisor` or
+`openshell-sandbox`. It answers Substrate's wakeup probe with 200 only when
+the driver says that the container runs the launch that the driver holds. So
+`ResumeActor` returns when both containers run it, and the supervisor's
+session takes the sandbox to `Ready`. The
 [Credentials](docs/architecture.md#credentials) section has the checks on
 both sides.
 
@@ -124,11 +139,12 @@ configuration. No OpenShell fork is involved; `openshell-core` is a plain git
 dependency pinned by rev.
 
 `src/`: `driver.rs` (the trait impl), `shape.rs` (the ActorTemplate, its name,
-the egress rules and what a spec may ask), `config.rs` (the configuration
-file), `substrate.rs` (the `Control` client), `watch.rs` (the poll loop),
-`registry.rs` (names and stop marks), `bundle.rs` (a bundle from the gateway's
-launch authentication), `launch.rs` (the bundle store and the launch
-endpoint), `main.rs` (the servers). The
+the egress rules and what a spec may ask), `plan.rs` (what each container
+runs for one launch), `tickets.rs` (the launch of each start under way, and
+what the agents reported), `endpoint.rs` (the endpoint of the agents),
+`config.rs` (the configuration file), `substrate.rs` (the `Control` client),
+`watch.rs` (the poll loop), `registry.rs` (names, stop marks and
+generations), `main.rs` (the servers). The
 [architecture](docs/architecture.md#openshell-driver-substrate-this-repository)
 lists every module.
 
@@ -136,16 +152,17 @@ lists every module.
 
 ```
 src/                  the driver
+wire/                 the messages between the driver and the agent
+agent/                the agent: the first process of both containers of an actor
 docs/                 architecture, shortcomings
-runtime/              the image every workload starts from: the OpenShell binaries and the launcher
-examples/helpdesk/    the example workload: a Python agent on the runtime image, and the optional model endpoint
+examples/helpdesk/    the example workload: a Python agent on a stock Python image, and the optional model endpoint
 harness/
   gateway/            the gateway and driver pod: Deployment, gateway.toml, driver.toml, access policy
   conformance/        the image and the list of unsupported tests for OpenShell's conformance tests
   manifests/          the WorkerPool
   scripts/prep-host.sh  packages, Docker, Go, kind, kubectl and Rust on Ubuntu 24.04
   scripts/kind-up.sh    Substrate on kind, the pool and the atespace
-  scripts/gateway-up.sh the stock gateway and this driver in the cluster, the openshell CLI
+  scripts/gateway-up.sh the stock gateway and this driver in the cluster, the images of an actor, the openshell CLI
   scripts/gateway-test.sh two sandboxes through the gateway, start to finish
   scripts/soak.sh       gateway-test.sh N times in a row
   scripts/conformance.sh OpenShell's conformance tests against the gateway
@@ -157,10 +174,24 @@ harness/
 ```sh
 export SUBSTRATE_DIR=<a clone of agent-substrate/substrate>
 cargo build --release
-cargo test --lib          # no cluster needed
+cargo test --workspace --lib    # the driver and wire; no cluster needed
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+The agent is a workspace of its own, with no dependency on OpenShell or on
+Substrate:
+
+```sh
+cargo test --manifest-path agent/Cargo.toml
+cargo fmt --manifest-path agent/Cargo.toml --all -- --check
+cargo clippy --manifest-path agent/Cargo.toml --all-targets -- -D warnings
+```
+
+Its tests start the binary against a driver that the test plays. One of them
+reads the kernel's table of listeners and runs on Linux only. One test of the
+root workspace builds the agent and runs it against the driver's endpoint
+(`src/endpoint.rs`).
 
 Needs rustc ≥ 1.95 (OpenShell's floor). The cluster tests are
 `harness/scripts/gateway-test.sh`, `soak.sh` and `conformance.sh` below.
@@ -177,11 +208,11 @@ echo <substrate commit> > substrate.rev
 ```
 
 Bumping the OpenShell pin in `Cargo.toml` is not a one-line change:
-`src/bundle.rs` builds `BoundaryConfig` and `SandboxRuntimeDescriptor` by
+`src/plan.rs` builds `BoundaryConfig` and `SandboxRuntimeDescriptor` by
 hand and reads the gateway's `SandboxLaunchAuthentication`, and those types
-move between releases. Budget that work with every bump. The harness scripts
-read their default `OPENSHELL_VERSION` from that line
-(`harness/scripts/pins.sh`).
+move between releases. `src/golden/launch.txt` shows what each container gets,
+so a bump shows there. The harness scripts read their default
+`OPENSHELL_VERSION` from that line (`harness/scripts/pins.sh`).
 
 ---
 
@@ -227,7 +258,7 @@ install log is `$WORK/logs/install.log`. Knobs: `WORK`, `SUBSTRATE_REF`,
 
 Substrate, OpenShell and kata run unmodified. One gap stays: micro-VM
 containers run without `no_new_privileges`, and `SecurityContext` has no field
-for it, so the launcher in `runtime/` sets it itself.
+for it, so the agent of the sandbox container sets it itself.
 
 ### 2. Build the example
 
@@ -235,21 +266,10 @@ for it, so the launcher in `runtime/` sets it itself.
 REGISTRY=localhost:5001 examples/helpdesk/build.sh
 ```
 
-This builds the runtime image first (`runtime/build.sh`: OpenShell's
-`sandbox` and `supervisor` images mirrored from `quay.io/ai-openshell`
-into the registry, python and the launcher; its digest goes to
-`out/runtime.env`), then the helpdesk image on top of it, and writes the
-digests to `out/helpdesk.env`. Only this platform's manifest is mirrored, so
-build on the architecture the cluster runs. Substrate's API requires image
-digests, and Docker's own `RepoDigests` name the upstream index for a
-mirrored tag, so the digests come from the registry. Knobs: `REGISTRY`
-(required), `OPENSHELL_VERSION`, `OPENSHELL_REGISTRY`.
-
-`OPENSHELL_VERSION` is an image tag: a release version, or the full commit
-hash of a main build, which is the default. A main build has images for both
-architectures, but its CLI is only in the rolling `dev` release until the
-next push to main. Save that tarball and `openshell-checksums-sha256.txt`
-when you take a pin, and name the directory in `OPENSHELL_CLI_DIR`.
+This builds the helpdesk image, a stock Python image plus `agent.py`, pushes
+it and writes its digest to `out/helpdesk.env`. Substrate's API requires image
+digests, and Docker's own `RepoDigests` name the upstream index for a mirrored
+tag, so the digest comes from the registry. Knob: `REGISTRY` (required).
 
 ### 3. The gateway and the driver
 
@@ -259,18 +279,28 @@ harness/scripts/gateway-up.sh
 
 This puts OpenShell's `openshell-gateway` image and this driver in one pod
 in the atespace, as OpenShell's own e2e runs an external driver: the driver
-serves `ComputeDriver` on a socket in a shared `emptyDir` and its launch
-endpoint on a port, with two Services, `openshell-gateway:17670` and
-`openshell-driver:17790`. It builds the driver image from this checkout,
-makes the gateway's TLS pair and Ed25519 JWT keys, renders
+serves `ComputeDriver` on a socket in a shared `emptyDir` and the endpoint of
+the agents on a port, with two Services, `openshell-gateway:17670` and
+`openshell-driver:17790`. It builds the driver image and the agent image from
+this checkout, mirrors OpenShell's `supervisor` and `sandbox` images from
+`quay.io/ai-openshell` into the registry, makes the gateway's TLS pair and
+Ed25519 JWT keys and the driver's key for its replies to the agents, renders
 `harness/gateway/*.tmpl` into ConfigMaps, labels the namespace for API access,
 gives the driver's ServiceAccount the `editor` role on the atespace, and
 installs the `openshell` CLI under `$WORK/bin`. It fails when the CLI on `PATH` is not
 `OPENSHELL_VERSION`. Rerun it after `build.sh` or a driver change:
 the pod restarts, its database, its credential key and the driver's state
-directory are on volumes, and the supervisors reconnect. Knobs: `WORK`, `REGISTRY`,
+directory are on volumes, and the supervisors reconnect. Only this platform's
+manifest of an OpenShell image is mirrored, so run it on the architecture the
+cluster runs. Knobs: `WORK`, `REGISTRY`,
 `ATESPACE`, `OPENSHELL_VERSION`, `OPENSHELL_REGISTRY`, `OPENSHELL_CLI_DIR`,
-`MODEL_HOST`, `MODEL_PORT`.
+`MODEL_HOST`, `MODEL_PORT`, `DEFAULT_IMAGE`.
+
+`OPENSHELL_VERSION` is an image tag: a release version, or the full commit
+hash of a main build, which is the default. A main build has images for both
+architectures, but its CLI is only in the rolling `dev` release until the
+next push to main. Save that tarball and `openshell-checksums-sha256.txt`
+when you take a pin, and name the directory in `OPENSHELL_CLI_DIR`.
 
 Then, with a port-forward to the gateway:
 
@@ -282,7 +312,7 @@ MODEL_HOST=ollama.ate-openshell-microvm.svc.cluster.local MODEL_PORT=11434 \
   harness/scripts/render.sh examples/helpdesk/data.yaml.tmpl > policy.yaml
 openshell sandbox create --name alice --from "$SANDBOX_IMAGE" --policy policy.yaml --detach \
   -- python3 /opt/helpdesk/agent.py
-openshell sandbox get alice            # Ready in 5 to 10 s; 15 to 30 s the first time, for the golden snapshot
+openshell sandbox get alice            # Ready in a few seconds: the micro-VM boots, then the two OpenShell processes start
 openshell sandbox exec alice -- python3 /opt/helpdesk/agent.py chat "my database is timing out"
 openshell sandbox exec alice -- python3 /opt/helpdesk/agent.py status      # turns: 1
 openshell logs alice
@@ -296,13 +326,16 @@ Without a model endpoint the agent answers on its own. For a real model,
 takes `--env OPENAI_BASE_URL=http://ollama.ate-openshell-microvm.svc.cluster.local:11434/v1 --env HELPDESK_MODEL=qwen2.5:1.5b`.
 The policy file matters: without one, the gateway's default Landlock rules do
 not cover `/opt/helpdesk` and the workload exits with `Permission denied`.
-The `--from` image must be built on the runtime image, as the helpdesk image
-is; [`runtime/README.md`](runtime/README.md) has the contract.
+
+The `--from` image needs no file of OpenShell or of this repository. It must
+not name a `USER`: the sandbox container starts as root, and the agent drops
+to uid and gid 1000 before it starts `openshell-sandbox`, which runs the
+workload as that identity in `/sandbox`. The image's `WORKDIR` is not used.
 
 ### 4. The lifecycle test
 
 ```sh
-harness/scripts/gateway-test.sh    # about three minutes
+harness/scripts/gateway-test.sh    # about one minute
 harness/scripts/soak.sh 10         # the same, ten times in a row
 ```
 
@@ -331,7 +364,7 @@ and a lifecycle run with it.
 ```sh
 REGISTRY=localhost:5001 harness/conformance/build.sh   # the image the tests start their sandboxes from
 harness/scripts/gateway-up.sh                          # again: that image is now the gateway's default image
-harness/scripts/conformance.sh                         # about ten minutes
+harness/scripts/conformance.sh                         # about seven minutes
 ```
 
 `conformance.sh` builds OpenShell's `openshell-conformance` program at the
@@ -347,8 +380,8 @@ last line is `CONFORMANCE_EXIT=<rc>`, and the report is
 
 One test holds four sandboxes at once and a worker runs one sandbox, so
 create the pool with `POOL_REPLICAS=5` in step 1. The image is Ubuntu 24.04
-with the content of OpenShell's own test image and the runtime layer, and
-its sandbox user has uid and gid 65532 (`harness/conformance/Dockerfile`).
+with the content of OpenShell's own test image, without its `USER` line, and
+its sandbox user has uid and gid 1000 (`harness/conformance/Dockerfile`).
 
 ---
 
@@ -361,9 +394,9 @@ gate ends the sandbox, and the worker pod log names it.
 
 | # | Gate | What it needs |
 |---|---|---|
-| 1 | non-root UID **and** GID | the image's `USER 65532:65532`, which Substrate honors |
-| 2 | all five capability sets empty | `capabilities.drop: ["ALL"]`; a non-root process holds none |
-| 3 | `no_new_privs == 1` | `launcher.py` runs `setpriv --no-new-privs`, which needs no privilege; Substrate has no field for it |
+| 1 | non-root UID **and** GID | the agent's drop to 1000:1000; the container starts as root, so the image names no `USER` |
+| 2 | all five capability sets empty | the agent empties the bounding set as root, and the other sets after it changed its identity |
+| 3 | `no_new_privs == 1` | the agent sets it; Substrate has no field for it |
 | 4 | same-UID task-memory probe | nothing; stock kata passes |
 | 5 | Landlock allow/deny, ABI ≥ 3 | a writable `/tmp`; Substrate mounts a tmpfs there, and the guest kernel has Landlock |
 | 6 | seccomp notification | nothing; stock kata passes |
@@ -376,46 +409,44 @@ peer whose address is the sandbox's own. The sandbox and supervisor containers
 share the actor's network namespace, so the channel runs the other way round:
 the supervisor listens on the actor's address, `169.254.17.2:17777`, the same
 in every Substrate actor, and the sandbox dials it over TLS
-(`RuntimeInitiatedTlsTcp`). The launcher waits for that listener before
-starting the sandbox. In the worker pod log, `Runtime-initiated Sandbox
-Protocol listener ready` is the supervisor and `Isolation boundary attached`
-is the pair.
+(`RuntimeInitiatedTlsTcp`). The driver gives the sandbox container its part of
+a launch only after the supervisor's agent saw that listener. In the worker
+pod log, `Runtime-initiated Sandbox Protocol listener ready` is the supervisor
+and `Isolation boundary attached` is the pair.
 
-### The launch endpoint
+### The agents
 
-The launcher's lines in the worker pod log say what it waits for: `launch
-endpoint unreachable` while the egress has no policy yet or the Service is
-not up, `launch endpoint answered 401` or `403` when the driver refused the
-actor JWT (the driver's log says why), and `generation <id> (epoch N)
-published` when the files are in place. The driver logs `bundle
-handed out` for each delivery. A supervisor that dies logs its reason just
-before `the supervisor exited`; the SSH relay's socket, for example, must sit
-on the container's own filesystem, because a durable dir takes no Unix
-socket. After `the supervisor exited` or `openshell-sandbox exited` the
-container is gone, nothing restarts it, and the actor stays `RUNNING` around
-it; delete the sandbox.
+Each agent writes to the worker pod log as `agent[supervisor]` or
+`agent[sandbox]`: `generation <id>: process <pid>` when it started a child,
+`generation <id> stops` when it ends one, the text of a question that failed
+(`the lookup of <host>`, `the request to <host>`, `<host> answered 401`,
+`403`, `404` or `409` with the driver's reason), and `the child ended
+(<status>)`. The driver logs `part of a launch handed out` for each part,
+`agent request with a token that is refused` with the reason, `agent refused`
+when a part went to another key or a container of the start has no child, and
+`a container has no child` with what an agent reported. In a start that
+fails, `agent refused` comes about one time a second.
+
+An agent that has no child reports it to the driver, and the gateway shows
+the sandbox as Error with that text. Nothing restarts the child before the
+next start: `stop`, then `start`. A start that fails carries the report in
+its error. The usual reports: `the container starts as uid <n>: the image
+must not name a USER`, `the child ended (<status>) before 169.254.17.2:17777
+listened` with the supervisor's own reason in the lines before it, and `the
+start of [...]: No such file or directory` for a path that the image lacks.
 
 ### DNS
 
 The sandbox answers the workload's DNS at `127.0.0.53` and its broker refuses
-any other nameserver. Substrate writes the actor gateway into `/etc/resolv.conf`
-in the rootfs base layer and keeps the actor's own edits, so the launcher
-replaces the file with `nameserver 127.0.0.53` on the first boot and the golden
-snapshot carries it; the image's `/etc` belongs to the sandbox user so no root
-is needed. The supervisor keeps its own container, because its policy DNS
-resolves upstream names through the container's resolver. The supervisor's
-policy DNS then resolves only the hosts the policy names; a refused name shows
-as `NET:REFUSE ... policy_dns_ineligible`.
-
-### Two transient conditions
-
-`kubectl-ate delete actor-template` returns `Aborted: another operation is in
-progress` while that template's golden warm-up runs. Retry after it finishes.
-
-The golden snapshot is taken when every container's wakeup probe answers
-200 (`/healthz` on the two launchers); a probe that never answers fails the
-golden actor after 30 s and the template records the error, so
-`create_sandbox` fails instead of snapshotting a dead container.
+any other nameserver. Substrate writes the actor gateway into
+`/etc/resolv.conf` of each container, so the agent of the sandbox container
+replaces the file with `nameserver 127.0.0.53` at each start of the container,
+while it is root. The agent itself asks Substrate's resolver at
+`169.254.17.1` for the driver's address. The supervisor keeps its own
+container, because its policy DNS resolves upstream names through the
+container's resolver. The supervisor's policy DNS then resolves only the hosts
+the policy names; a refused name shows as `NET:REFUSE ...
+policy_dns_ineligible`.
 
 ### Where the output is
 
@@ -435,10 +466,10 @@ sandbox and started the workload.
 ## Known gaps
 
 [`docs/shortcomings.md`](docs/shortcomings.md) lists what the driver, the
-launcher and the harness do not do, and which of it needs a change in
-OpenShell or Substrate. The two that matter most: a start through the
-gateway restarts the workload, and only an image built on the runtime image
-runs.
+agent and the harness do not do, and which of it needs a change in
+OpenShell or Substrate. The three that matter most: a start through the
+gateway restarts the workload, an image with a `USER` does not run, and each
+create is a cold boot.
 
 ## License
 
