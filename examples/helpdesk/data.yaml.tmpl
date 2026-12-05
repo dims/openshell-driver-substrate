@@ -18,8 +18,8 @@ landlock:
   compatibility: hard_requirement
 
 process:
-  run_as_user: "65532"
-  run_as_group: "65532"
+  run_as_user: "1000"
+  run_as_group: "1000"
 
 # Allow-list: the model host, and only from python. Everything else is denied.
 # The supervisor requires the binary; the path is the resolved executable.

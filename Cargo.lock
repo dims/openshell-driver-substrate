@@ -2234,6 +2234,7 @@ dependencies = [
  "axum",
  "clap",
  "jsonwebtoken",
+ "libc",
  "openshell-core",
  "openshell-isolation-interface",
  "openshell-sandbox-backend",

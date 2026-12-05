@@ -183,7 +183,7 @@ pub(crate) mod tests {
         jsonwebtoken::encode(&header, claims, key).unwrap()
     }
 
-    /// The claims of actor `ws/alice`, uid `u1`: the actor of `bundle()`.
+    /// The claims of actor `ws/alice`, uid `u1`.
     pub(crate) fn claims() -> Value {
         json!({
             "iss": ISSUER,

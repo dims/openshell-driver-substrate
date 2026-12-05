@@ -36,5 +36,5 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck -x harness/scripts/*.sh harness/conformance/*.sh runtime/*.sh examples/helpdesk/*.sh
-      - run: python3 -m py_compile runtime/*.py examples/helpdesk/*.py harness/scripts/*.py
+      - run: shellcheck -x harness/scripts/*.sh harness/conformance/*.sh examples/helpdesk/*.sh
+      - run: python3 -m py_compile examples/helpdesk/*.py harness/scripts/*.py

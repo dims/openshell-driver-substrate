@@ -4,7 +4,8 @@
 //! What the driver holds for the agents of each actor: the launch of a
 //! start that is under way, and why a container has no child. All of it is
 //! in memory. A start has an end, so a ticket needs no clock: the driver
-//! puts it before `ResumeActor` and ends it when the call returns.
+//! puts it before `ResumeActor`, and it ends when the driver's call returns
+//! or is cancelled.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -37,6 +38,25 @@ struct Ticket {
     supervisor_has: bool,
 }
 
+/// A start under way. Its ticket ends at the drop.
+#[must_use]
+pub struct Start<'a> {
+    tickets: &'a Tickets,
+    name: String,
+    generation: String,
+}
+
+impl Drop for Start<'_> {
+    fn drop(&mut self) {
+        if let Some(actor) = self.tickets.lock().get_mut(&self.name) {
+            // A later start of the actor has its own ticket.
+            actor
+                .ticket
+                .take_if(|ticket| ticket.launch.generation == self.generation);
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Answer {
     Reply(Reply),
@@ -52,8 +72,14 @@ impl Tickets {
         self.actors.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A start of the actor is under way with `launch`.
-    pub fn put(&self, name: &str, uid: &str, launch: Launch) {
+    /// A start of the actor is under way with `launch`, until the drop of
+    /// what this returns.
+    pub fn put(&self, name: &str, uid: &str, launch: Launch) -> Start<'_> {
+        let start = Start {
+            tickets: self,
+            name: name.to_string(),
+            generation: launch.generation.clone(),
+        };
         let actor = Actor {
             uid: uid.to_string(),
             ticket: Some(Ticket {
@@ -65,15 +91,7 @@ impl Tickets {
             failed: None,
         };
         self.lock().insert(name.to_string(), actor);
-    }
-
-    /// The start with `generation` is over.
-    pub fn end(&self, name: &str, generation: &str) {
-        if let Some(actor) = self.lock().get_mut(name) {
-            actor
-                .ticket
-                .take_if(|ticket| ticket.launch.generation == generation);
-        }
+        start
     }
 
     /// The actor is deleted.
@@ -191,7 +209,7 @@ pub(crate) mod tests {
     #[test]
     fn the_sandbox_gets_its_part_after_the_supervisor_runs_its_own() {
         let (tickets, supervisor, sandbox) = (Tickets::default(), key(), key());
-        tickets.put("a", "u1", launch("g2"));
+        let _start = tickets.put("a", "u1", launch("g2"));
         let ask = |role, have, key| tickets.ask("a", "u1", role, have, key);
 
         assert_eq!(ask(Role::Sandbox, Some("g1"), &sandbox), WAIT);
@@ -210,7 +228,7 @@ pub(crate) mod tests {
     #[test]
     fn a_part_goes_to_its_first_key_only() {
         let (tickets, first, second) = (Tickets::default(), key(), key());
-        tickets.put("a", "u1", launch("g1"));
+        let _start = tickets.put("a", "u1", launch("g1"));
         let ask = |role, have, key| tickets.ask("a", "u1", role, have, key);
         let refused = Answer::Refused("this part of the start went to another key");
 
@@ -230,7 +248,7 @@ pub(crate) mod tests {
     #[test]
     fn a_key_that_took_no_part_keeps_nothing() {
         let (tickets, key) = (Tickets::default(), key());
-        tickets.put("a", "u1", launch("g1"));
+        let _start = tickets.put("a", "u1", launch("g1"));
         assert_eq!(
             tickets.ask("a", "u1", Role::Supervisor, Some("g1"), &key),
             run("g1", "supervisor")
@@ -241,7 +259,7 @@ pub(crate) mod tests {
     #[test]
     fn a_start_with_a_failed_container_gives_no_part() {
         let (tickets, key) = (Tickets::default(), key());
-        tickets.put("a", "u1", launch("g1"));
+        let first = tickets.put("a", "u1", launch("g1"));
         assert_eq!(tickets.failed("a", "u1"), None);
         assert!(tickets.report("a", "u1", "the child ended".to_string()));
         assert!(tickets.report("a", "u1", "a later text".to_string()));
@@ -251,8 +269,10 @@ pub(crate) mod tests {
             Answer::Refused("a container of this start has no child")
         );
 
-        tickets.put("a", "u1", launch("g2"));
+        let _second = tickets.put("a", "u1", launch("g2"));
         assert_eq!(tickets.failed("a", "u1"), None);
+        // The end of the first start does not end the second one.
+        drop(first);
         assert_eq!(
             tickets.ask("a", "u1", Role::Supervisor, None, &key),
             run("g2", "supervisor")
@@ -262,7 +282,7 @@ pub(crate) mod tests {
     #[test]
     fn a_token_of_another_actor_of_the_name_gets_nothing() {
         let (tickets, key) = (Tickets::default(), key());
-        tickets.put("a", "u2", launch("g1"));
+        let _start = tickets.put("a", "u2", launch("g1"));
         assert_eq!(
             tickets.ask("a", "u1", Role::Supervisor, None, &key),
             Answer::OtherActor
@@ -272,7 +292,7 @@ pub(crate) mod tests {
         assert_eq!(tickets.failed("a", "u1"), None);
         assert!(tickets.report("a", "u2", "no child".to_string()));
         assert_eq!(tickets.failed("a", "u1"), None);
-        tickets.put("a", "u2", launch("g1"));
+        let _again = tickets.put("a", "u2", launch("g1"));
         // The other token took no part.
         assert_eq!(
             tickets.ask("a", "u2", Role::Supervisor, None, &key),
@@ -286,19 +306,16 @@ pub(crate) mod tests {
         let ask = || tickets.ask("a", "u1", Role::Supervisor, None, &key);
         assert_eq!(ask(), Answer::NoTicket);
 
-        tickets.put("a", "u1", launch("g2"));
-        // The end of an earlier start of the actor.
-        tickets.end("a", "g1");
+        let start = tickets.put("a", "u1", launch("g2"));
         assert_eq!(ask(), run("g2", "supervisor"));
-        tickets.end("a", "g2");
+        drop(start);
         assert_eq!(ask(), Answer::NoTicket);
     }
 
     #[test]
     fn a_report_stays_after_the_start_and_goes_with_the_actor() {
         let tickets = Tickets::default();
-        tickets.put("a", "u1", launch("g1"));
-        tickets.end("a", "g1");
+        drop(tickets.put("a", "u1", launch("g1")));
         assert!(tickets.report("a", "u1", "the child ended".to_string()));
         assert_eq!(tickets.failed("a", "u1").unwrap(), "the child ended");
         // The driver started again and holds nothing for the actor.

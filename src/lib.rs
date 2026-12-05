@@ -29,7 +29,6 @@ pub mod ateapi {
     tonic::include_proto!("substrate.ateapi.v1");
 }
 
-pub mod bundle;
 mod conditions;
 pub mod config;
 mod driver;
@@ -37,7 +36,6 @@ pub mod endpoint;
 #[cfg(test)]
 mod fake;
 pub mod jwt;
-pub mod launch;
 pub mod layout;
 mod lifecycle;
 pub mod limits;

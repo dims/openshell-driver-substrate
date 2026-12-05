@@ -4,13 +4,9 @@
 //! The driver's sequences against the fake Substrate: the calls a gateway
 //! request makes, their order, and what the driver keeps.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use openshell_core::jwt::{
-    CredentialEpoch, SandboxLaunchAuthentication, SecretJwt, SessionRotation,
-    SessionVerificationKey, SupervisorAuthBundle,
-};
 use openshell_core::proto::compute::v1::{
     CreateSandboxRequest, DeleteSandboxRequest, DriverSandbox, DriverSandboxSpec,
     DriverSandboxTemplate, EnsureWorkspaceRequest, GetSandboxRequest, ListSandboxesRequest,
@@ -22,14 +18,16 @@ use tonic::{Code, Request, Status};
 
 use crate::ateapi::{self, ActorState};
 use crate::config::{self, Config};
-use crate::fake::{CRASH_MESSAGE, FakeControl, Golden};
+use crate::fake::{CRASH_MESSAGE, FakeControl};
+use crate::plan::tests::launch_authentication;
+use crate::tickets::{Answer, Tickets};
 use crate::watch::{POLL_INTERVAL, WatchStream};
-use crate::{SubstrateComputeDriver, bundle, launch, registry, shape, substrate};
+use crate::{SubstrateComputeDriver, plan, registry, shape, substrate};
 
 struct Fixture {
     _dir: tempfile::TempDir,
     fake: Arc<FakeControl>,
-    store: Arc<launch::BundleStore>,
+    tickets: Arc<Tickets>,
     driver: SubstrateComputeDriver,
 }
 
@@ -39,56 +37,23 @@ fn config() -> Config {
 
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(launch::BundleStore::open(dir.path().join("bundles")).unwrap());
+    let tickets = Arc::new(Tickets::default());
     let registry = Arc::new(registry::Registry::open(dir.path().join("sandboxes")).unwrap());
     let fake = Arc::new(FakeControl::default());
     let driver = SubstrateComputeDriver::new(
         config(),
-        bundle::Gateway::default(),
+        plan::Gateway::default(),
+        shape::tests::key(),
         fake.clone(),
-        store.clone(),
+        tickets.clone(),
         registry,
     );
     Fixture {
         _dir: dir,
         fake,
-        store,
+        tickets,
         driver,
     }
-}
-
-/// What the gateway sends with a create or a start, as
-/// openshell-driver-docker's tests build it.
-fn launch_authentication(generation: &str) -> Vec<u8> {
-    serde_json::to_vec(&SandboxLaunchAuthentication {
-        supervisor: SupervisorAuthBundle {
-            session_id: openshell_core::SandboxSessionId::new(),
-            runtime_generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
-                generation,
-            )
-            .unwrap(),
-            session_rotation: SessionRotation::new(1).unwrap(),
-            auth_epoch: CredentialEpoch::new(1).unwrap(),
-            gateway_token: SecretJwt::parse("gateway.token.value").unwrap(),
-            gateway_expires_at: i64::MAX,
-            sandbox_token: SecretJwt::parse("sandbox.token.value").unwrap(),
-            sandbox_expires_at: i64::MAX,
-            ssh_host_private_key: None,
-            traces_otlp_headers: None,
-            ocsf_otlp_headers: None,
-            agent_otlp_headers: None,
-            otlp_tls: Vec::new(),
-            traces_otlp_tls: None,
-            ocsf_otlp_tls: None,
-            agent_otlp_tls: None,
-        },
-        gateway_id: "gateway-test".to_string(),
-        verification_keys: vec![SessionVerificationKey {
-            key_id: "test-key".to_string(),
-            public_key_pem: b"public-key".to_vec(),
-        }],
-    })
-    .unwrap()
 }
 
 fn sandbox(id: &str) -> DriverSandbox {
@@ -112,6 +77,7 @@ fn template_name() -> String {
     let config = config();
     shape::name(&shape::template(
         &config,
+        &shape::tests::key(),
         "img@sha256:abc",
         config.size.default,
     ))
@@ -177,8 +143,30 @@ impl Fixture {
         self.driver.registry.stopped().contains(id)
     }
 
+    /// The generation that the supervisor's agent of actor `id` gets while
+    /// the next `ResumeActor` runs, when a start is under way for it.
+    fn asks_in_the_next_resume(&self, id: &'static str) -> Arc<Mutex<Option<String>>> {
+        let (tickets, got) = (self.tickets.clone(), Arc::new(Mutex::new(None)));
+        let seen = got.clone();
+        self.fake.before("ResumeActor", move |_| {
+            *seen.lock().unwrap() = generation_of(&tickets, id);
+        });
+        got
+    }
+
     fn state(&self, id: &str) -> Option<ActorState> {
         self.fake.actor_state(id)
+    }
+}
+
+/// The generation of the part that the supervisor's agent of the first
+/// actor of `id` gets now.
+fn generation_of(tickets: &Tickets, id: &str) -> Option<String> {
+    let key = wire::SecretKey::generate().public();
+    match tickets.ask(id, "uid-1", wire::Role::Supervisor, None, &key) {
+        Answer::Reply(wire::Reply::Run(manifest)) => Some(manifest.generation),
+        Answer::NoTicket => None,
+        other => panic!("{other:?}"),
     }
 }
 
@@ -200,10 +188,10 @@ async fn next_sandbox(events: &mut WatchStream) -> DriverSandbox {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn create_waits_for_the_golden_snapshot_then_makes_the_actor_and_the_policy_and_resumes() {
+#[tokio::test]
+async fn create_makes_the_template_the_actor_and_the_policy_and_resumes_with_a_ticket() {
     let f = fixture();
-    f.fake.set_golden(Golden::ReadyAfter(1));
+    let asked = f.asks_in_the_next_resume("s1");
     f.create("s1").await.unwrap();
 
     let t = template_name();
@@ -211,8 +199,6 @@ async fn create_waits_for_the_golden_snapshot_then_makes_the_actor_and_the_polic
         f.fake.take_calls(),
         [
             format!("CreateActorTemplate {t}"),
-            format!("GetActorTemplate {t}"),
-            format!("GetActorTemplate {t}"),
             "CreateActor s1".to_string(),
             "GetActor s1".to_string(),
             "CreateActorEgressPolicy s1".to_string(),
@@ -220,12 +206,13 @@ async fn create_waits_for_the_golden_snapshot_then_makes_the_actor_and_the_polic
         ]
     );
     assert_eq!(f.state("s1"), Some(ActorState::Running));
-    let bundle = f.store.get("s1").await.unwrap();
-    assert_eq!(
-        (bundle.actor_uid.as_str(), bundle.generation.as_str()),
-        ("uid-1", "generation-1")
-    );
     assert!(!f.stopped("s1"));
+    // The agents get the launch during the resume only, and the registry
+    // keeps its generation.
+    let generation = asked.lock().unwrap().clone().unwrap();
+    assert!(generation.starts_with("generation-1-"), "{generation}");
+    assert_eq!(f.driver.registry.generation("s1"), Some(generation));
+    assert_eq!(generation_of(&f.tickets, "s1"), None);
 }
 
 #[tokio::test]
@@ -289,9 +276,10 @@ async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_acto
     let rules = shape::egress_rules(&config);
     let driver = SubstrateComputeDriver::new(
         config,
-        bundle::Gateway::default(),
+        plan::Gateway::default(),
+        shape::tests::key(),
         f.fake.clone(),
-        f.store.clone(),
+        f.tickets.clone(),
         f.driver.registry.clone(),
     );
     let request = CreateSandboxRequest {
@@ -303,7 +291,6 @@ async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_acto
         f.fake.take_calls(),
         [
             format!("CreateActorTemplate {t}"),
-            format!("GetActorTemplate {t}"),
             "CreateActor s1".to_string(),
             "GetActor s1".to_string(),
             "CreateActorEgressPolicy s1".to_string(),
@@ -323,39 +310,19 @@ async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_acto
 }
 
 #[tokio::test]
-async fn create_deletes_a_template_whose_golden_snapshot_failed() {
+async fn create_stops_at_a_template_that_substrate_refuses() {
     let f = fixture();
-    f.fake
-        .set_golden(Golden::Failed("ImagePull: no such image".to_string()));
+    f.fake.fail_next(
+        "CreateActorTemplate",
+        Status::invalid_argument("the image has no digest"),
+    );
     let err = f.create("s1").await.unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition);
-    assert!(err.message().contains("ImagePull: no such image"), "{err}");
-    let t = template_name();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(err.message().contains("the image has no digest"), "{err}");
     assert_eq!(
         f.fake.take_calls(),
-        [
-            format!("CreateActorTemplate {t}"),
-            format!("GetActorTemplate {t}"),
-            format!("DeleteActorTemplate {t}"),
-        ]
+        [format!("CreateActorTemplate {}", template_name())]
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn create_gives_up_on_the_golden_snapshot_after_the_timeout_and_keeps_the_template() {
-    let f = fixture();
-    f.fake.set_golden(Golden::Never);
-    let started = tokio::time::Instant::now();
-    let err = f.create("s1").await.unwrap_err();
-    assert_eq!(err.code(), Code::DeadlineExceeded);
-    let timeout = Duration::from_secs(config().substrate.template_ready_timeout_secs);
-    let waited = started.elapsed();
-    assert!(
-        waited > timeout && waited <= timeout + Duration::from_secs(2),
-        "{waited:?}"
-    );
-    assert!(f.fake.has_template(&template_name()));
-    assert_eq!(f.state("s1"), None);
 }
 
 #[tokio::test]
@@ -531,7 +498,7 @@ async fn stop_decides_again_and_start_fails_when_a_later_actor_has_the_name() {
     );
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
 
-    // The bundle of a start is bound to the actor it read.
+    // The ticket of a start is bound to the actor it read.
     f.fake.before("ResumeActor", again(ActorState::Suspended));
     let err = f.start("s1", "generation-2").await.unwrap_err();
     assert_eq!(err.code(), Code::Aborted);
@@ -541,20 +508,20 @@ async fn stop_decides_again_and_start_fails_when_a_later_actor_has_the_name() {
 }
 
 #[tokio::test]
-async fn start_stores_the_new_bundle_clears_the_mark_and_resumes() {
+async fn start_plans_a_new_launch_clears_the_mark_and_resumes() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
     f.fake.take_calls();
+    let asked = f.asks_in_the_next_resume("s1");
     f.start("s1", "generation-2").await.unwrap();
     assert_eq!(f.fake.take_calls(), ["GetActor s1", "ResumeActor s1"]);
     assert_eq!(f.state("s1"), Some(ActorState::Running));
     assert!(!f.stopped("s1"));
-    let bundle = f.store.get("s1").await.unwrap();
-    assert_eq!(
-        (bundle.actor_uid.as_str(), bundle.generation.as_str()),
-        ("uid-1", "generation-2")
-    );
+    let generation = asked.lock().unwrap().clone().unwrap();
+    assert!(generation.starts_with("generation-2-"), "{generation}");
+    assert_eq!(f.driver.registry.generation("s1"), Some(generation));
+    assert_eq!(generation_of(&f.tickets, "s1"), None);
 }
 
 #[tokio::test]
@@ -593,7 +560,7 @@ async fn start_finishes_a_suspend_or_a_revert_that_an_earlier_call_left_under_wa
 }
 
 #[tokio::test]
-async fn a_failed_start_puts_the_mark_back_and_keeps_the_new_bundle() {
+async fn a_failed_start_puts_the_mark_back_and_says_what_an_agent_reported() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
@@ -603,9 +570,73 @@ async fn a_failed_start_puts_the_mark_back_and_keeps_the_new_bundle() {
     );
     let err = f.start("s1", "generation-2").await.unwrap_err();
     assert_eq!(err.code(), Code::ResourceExhausted);
+    assert_eq!(err.message(), "no worker has room");
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
     assert!(f.stopped("s1"));
-    assert_eq!(f.store.get("s1").await.unwrap().generation, "generation-2");
+    assert_eq!(generation_of(&f.tickets, "s1"), None);
+
+    // The agent of the sandbox container has no child, and Substrate's
+    // probe then ends the resume.
+    let tickets = f.tickets.clone();
+    f.fake.before("ResumeActor", move |_| {
+        assert!(tickets.report("s1", "uid-1", "the sandbox container: no child".to_string()));
+    });
+    f.fake.fail_next(
+        "ResumeActor",
+        Status::deadline_exceeded("the wakeup probe got no 200"),
+    );
+    let err = f.start("s1", "generation-3").await.unwrap_err();
+    assert_eq!(err.code(), Code::DeadlineExceeded);
+    assert_eq!(
+        err.message(),
+        "the wakeup probe got no 200; an agent reported: the sandbox container: no child"
+    );
+    assert!(f.stopped("s1"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_that_the_gateway_cancels_ends_its_ticket() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    let asked = f.asks_in_the_next_resume("s1");
+    f.fake.hang_next_resume();
+    // The gateway's deadline drops the call.
+    tokio::time::timeout(Duration::from_secs(5), f.start("s1", "generation-2"))
+        .await
+        .unwrap_err();
+    assert!(asked.lock().unwrap().is_some());
+    assert_eq!(generation_of(&f.tickets, "s1"), None);
+}
+
+#[tokio::test]
+async fn a_running_sandbox_whose_agent_reports_no_child_is_not_ready_until_its_next_start() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    assert!(f.tickets.report(
+        "s1",
+        "uid-1",
+        "the supervisor container: the child ended".to_string()
+    ));
+    let get = || async {
+        let request = GetSandboxRequest {
+            sandbox_id: "s1".to_string(),
+            ..Default::default()
+        };
+        let got = f.driver.get_sandbox(Request::new(request)).await.unwrap();
+        got.into_inner().sandbox.unwrap()
+    };
+    let failed = get().await;
+    assert!(has(&failed, "Ready", "False"), "{failed:?}");
+    let message = &failed.status.as_ref().unwrap().conditions[0].message;
+    assert!(
+        message.contains("the supervisor container: the child ended"),
+        "{message}"
+    );
+
+    f.stop("s1").await.unwrap();
+    f.start("s1", "generation-2").await.unwrap();
+    assert!(has(&get().await, "Ready", "True"));
 }
 
 #[tokio::test]
@@ -640,10 +671,11 @@ async fn start_without_the_sandbox_or_its_launch_authentication_calls_nothing() 
 }
 
 #[tokio::test]
-async fn delete_removes_the_actor_the_bundle_and_the_mark() {
+async fn delete_removes_the_actor_the_report_and_the_mark() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
+    assert!(f.tickets.report("s1", "uid-1", "no child".to_string()));
     f.fake.take_calls();
     let mut deleting = f.driver.deleting.subscribe();
 
@@ -651,14 +683,15 @@ async fn delete_removes_the_actor_the_bundle_and_the_mark() {
     assert_eq!(f.fake.take_calls(), ["DeleteActor s1"]);
     assert_eq!(deleting.try_recv().unwrap(), "s1");
     assert_eq!(f.state("s1"), None);
-    assert!(f.store.get("s1").await.is_none());
+    assert_eq!(f.tickets.failed("s1", "uid-1"), None);
+    assert_eq!(f.driver.registry.generation("s1"), None);
     assert!(!f.stopped("s1"));
 
     assert!(!f.delete("s1").await.unwrap(), "the actor is gone");
 }
 
 #[tokio::test]
-async fn a_failed_delete_names_the_sandbox_to_the_watch_loops_and_keeps_the_bundle() {
+async fn a_failed_delete_names_the_sandbox_to_the_watch_loops_and_keeps_its_entry() {
     let f = fixture();
     f.create("s1").await.unwrap();
     let mut deleting = f.driver.deleting.subscribe();
@@ -667,11 +700,11 @@ async fn a_failed_delete_names_the_sandbox_to_the_watch_loops_and_keeps_the_bund
     let err = f.delete("s1").await.unwrap_err();
     assert_eq!(err.code(), Code::Unavailable);
     assert_eq!(deleting.try_recv().unwrap(), "s1");
-    assert!(f.store.get("s1").await.is_some());
+    assert!(f.driver.registry.generation("s1").is_some());
 }
 
 #[tokio::test]
-async fn reap_orphans_drops_the_bundle_and_the_name_of_an_actor_that_is_gone() {
+async fn reap_orphans_drops_the_entry_of_an_actor_that_is_gone() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.create("s2").await.unwrap();
@@ -693,13 +726,11 @@ async fn reap_orphans_drops_the_bundle_and_the_name_of_an_actor_that_is_gone() {
         .fail_next("ListActors", Status::unavailable("no connection"));
     f.driver.reap_orphans().await.unwrap_err();
     assert!(
-        f.store.get("s2").await.is_some(),
+        f.driver.registry.generation("s2").is_some(),
         "a failed list drops nothing"
     );
 
     assert_eq!(f.driver.reap_orphans().await.unwrap(), 1);
-    assert!(f.store.get("s1").await.is_some());
-    assert!(f.store.get("s2").await.is_none());
     let names = f.driver.registry.names();
     assert_eq!(names.keys().collect::<Vec<_>>(), ["s1"]);
 }

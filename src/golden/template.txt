@@ -10,19 +10,35 @@ ActorTemplate {
     containers: [
         Container {
             name: "sandbox",
-            image: "registry.example/sandbox@sha256:s",
+            image: "registry.example/image@sha256:i",
             command: [
-                "python3",
-                "/opt/openshell-substrate/launcher.py",
+                "/opt/openshell-substrate/agent",
                 "sandbox",
+                "--endpoint",
+                "openshell-driver.ate-openshell-microvm.svc.cluster.local:17790",
+                "--driver-key",
+                "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+                "--dns",
+                "169.254.17.1:53",
+                "--probe-port",
+                "17902",
+                "--uid",
+                "1000",
+                "--gid",
+                "1000",
+                "--resolver-file",
+                "/etc/resolv.conf",
+                "--nameserver",
+                "127.0.0.53",
+                "--private-dir",
+                "/.openshell/channel/sandbox",
+                "--public-dir",
+                "/run/openshell-supervisor-ca",
+                "--workdir",
+                "/sandbox",
             ],
             args: [],
-            env: [
-                EnvVar {
-                    name: "LAUNCH_URL",
-                    value: "http://openshell-driver.ate-openshell-microvm.svc.cluster.local:17790",
-                },
-            ],
+            env: [],
             wakeup_probe: Some(
                 WakeupProbe {
                     http_get: Some(
@@ -31,17 +47,17 @@ ActorTemplate {
                             port: 17902,
                         },
                     ),
-                    timeout_seconds: 30,
+                    timeout_seconds: 120,
                 },
             ),
             volume_mounts: [
                 VolumeMount {
-                    name: "socket-dir",
-                    mount_path: "/run/openshell",
+                    name: "agent",
+                    mount_path: "/opt/openshell-substrate",
                 },
                 VolumeMount {
-                    name: "supervisor-ca",
-                    mount_path: "/run/openshell-supervisor-ca",
+                    name: "runtime",
+                    mount_path: "/.openshell/runtime",
                 },
                 VolumeMount {
                     name: "identity",
@@ -52,7 +68,12 @@ ActorTemplate {
                 SecurityContext {
                     capabilities: Some(
                         Capabilities {
-                            add: [],
+                            add: [
+                                "CHOWN",
+                                "SETGID",
+                                "SETPCAP",
+                                "SETUID",
+                            ],
                             drop: [
                                 "ALL",
                             ],
@@ -64,19 +85,21 @@ ActorTemplate {
         },
         Container {
             name: "supervisor",
-            image: "registry.example/runtime@sha256:r",
+            image: "registry.example/supervisor@sha256:s",
             command: [
-                "python3",
-                "/opt/openshell-substrate/launcher.py",
+                "/opt/openshell-substrate/agent",
                 "supervisor",
+                "--endpoint",
+                "openshell-driver.ate-openshell-microvm.svc.cluster.local:17790",
+                "--driver-key",
+                "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+                "--dns",
+                "169.254.17.1:53",
+                "--probe-port",
+                "17901",
             ],
             args: [],
-            env: [
-                EnvVar {
-                    name: "LAUNCH_URL",
-                    value: "http://openshell-driver.ate-openshell-microvm.svc.cluster.local:17790",
-                },
-            ],
+            env: [],
             wakeup_probe: Some(
                 WakeupProbe {
                     http_get: Some(
@@ -85,17 +108,13 @@ ActorTemplate {
                             port: 17901,
                         },
                     ),
-                    timeout_seconds: 30,
+                    timeout_seconds: 120,
                 },
             ),
             volume_mounts: [
                 VolumeMount {
-                    name: "socket-dir",
-                    mount_path: "/run/openshell",
-                },
-                VolumeMount {
-                    name: "identity",
-                    mount_path: "/run/ate",
+                    name: "agent",
+                    mount_path: "/opt/openshell-substrate",
                 },
             ],
             security_context: Some(
@@ -115,22 +134,26 @@ ActorTemplate {
     ],
     volumes: [
         Volume {
-            name: "socket-dir",
-            durable_dir: Some(
-                DurableDirVolumeSource,
-            ),
+            name: "agent",
+            durable_dir: None,
             external: None,
             system_info: None,
-            image: None,
+            image: Some(
+                ImageVolumeSource {
+                    reference: "registry.example/agent@sha256:a",
+                },
+            ),
         },
         Volume {
-            name: "supervisor-ca",
-            durable_dir: Some(
-                DurableDirVolumeSource,
-            ),
+            name: "runtime",
+            durable_dir: None,
             external: None,
             system_info: None,
-            image: None,
+            image: Some(
+                ImageVolumeSource {
+                    reference: "registry.example/sandbox@sha256:b",
+                },
+            ),
         },
         Volume {
             name: "identity",
@@ -143,14 +166,6 @@ ActorTemplate {
                             actor_metadata: Some(
                                 ActorMetadataDataSource {
                                     items: [
-                                        ActorMetadataItem {
-                                            field: Name,
-                                            path: "actor-name",
-                                        },
-                                        ActorMetadataItem {
-                                            field: Atespace,
-                                            path: "atespace",
-                                        },
                                         ActorMetadataItem {
                                             field: Uid,
                                             path: "actor-uid",
@@ -170,7 +185,11 @@ ActorTemplate {
         SnapshotConfig {
             storage_location: "",
             preferred_fidelity: Memory,
-            golden_snapshot_config: None,
+            golden_snapshot_config: Some(
+                GoldenSnapshotConfig {
+                    mode: Disabled,
+                },
+            ),
         },
     ),
     resources: Some(

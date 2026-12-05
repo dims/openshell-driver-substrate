@@ -12,7 +12,9 @@ tls_server_name = "api.ate-system.svc"
 bearer_token_file = "/var/run/secrets/ate/token"
 
 [images]
-runtime = "${RUNTIME_IMAGE}"
+agent = "${AGENT_IMAGE}"
+supervisor = "${OPENSHELL_SUPERVISOR_IMAGE}"
+sandbox = "${OPENSHELL_SANDBOX_IMAGE}"
 default = "${DEFAULT_IMAGE}"
 
 [size]
@@ -25,6 +27,7 @@ largest = { cpu = "2", memory = "1Gi" }
 launch_listen = "0.0.0.0:${LAUNCH_PORT}"
 launch_host = "${LAUNCH_HOST}"
 launch_port = ${LAUNCH_PORT}
+launch_key_file = "/etc/openshell-driver-key/launch.key"
 gateway_host = "${GATEWAY_HOST}"
 gateway_port = ${GATEWAY_PORT}
 gateway_ca_file = "/etc/openshell-gateway-ca/ca.crt"

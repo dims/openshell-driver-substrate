@@ -1,0 +1,8 @@
+# The one image with the root of the repository as its context is the agent's
+# (agent/Dockerfile).
+*
+!agent/Cargo.toml
+!agent/Cargo.lock
+!agent/src
+!wire/Cargo.toml
+!wire/src

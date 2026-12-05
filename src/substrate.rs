@@ -46,10 +46,6 @@ impl From<ClientError> for Status {
 #[tonic::async_trait]
 pub trait ActorReader: Send + Sync {
     async fn get_atespace(&self, req: ateapi::GetAtespaceRequest) -> Result<(), Status>;
-    async fn get_actor_template(
-        &self,
-        req: ateapi::GetActorTemplateRequest,
-    ) -> Result<ateapi::ActorTemplate, Status>;
     async fn get_actor_egress_policy(
         &self,
         req: ateapi::GetActorEgressPolicyRequest,
@@ -68,10 +64,6 @@ pub trait ActorWriter: ActorReader {
     async fn create_actor_template(
         &self,
         req: ateapi::CreateActorTemplateRequest,
-    ) -> Result<(), Status>;
-    async fn delete_actor_template(
-        &self,
-        req: ateapi::DeleteActorTemplateRequest,
     ) -> Result<(), Status>;
     async fn create_actor(&self, req: ateapi::CreateActorRequest) -> Result<(), Status>;
     async fn create_actor_egress_policy(
@@ -323,19 +315,6 @@ impl ActorReader for ApiControl {
         Ok(())
     }
 
-    async fn get_actor_template(
-        &self,
-        req: ateapi::GetActorTemplateRequest,
-    ) -> Result<ateapi::ActorTemplate, Status> {
-        let mut client = self.client().await?;
-        within(
-            self.store_deadline,
-            "GetActorTemplate",
-            client.get_actor_template(req),
-        )
-        .await
-    }
-
     async fn get_actor_egress_policy(
         &self,
         req: ateapi::GetActorEgressPolicyRequest,
@@ -385,20 +364,6 @@ impl ActorWriter for ApiControl {
             self.store_deadline,
             "CreateActorTemplate",
             client.create_actor_template(req),
-        )
-        .await?;
-        Ok(())
-    }
-
-    async fn delete_actor_template(
-        &self,
-        req: ateapi::DeleteActorTemplateRequest,
-    ) -> Result<(), Status> {
-        let mut client = self.client().await?;
-        within(
-            self.store_deadline,
-            "DeleteActorTemplate",
-            client.delete_actor_template(req),
         )
         .await?;
         Ok(())

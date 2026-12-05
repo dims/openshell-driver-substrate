@@ -6,7 +6,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
 
 use openshell_core::proto::compute::v1::{
     AuthenticateSandboxRequest, AuthenticateSandboxResponse, CpuResourceCapabilities,
@@ -21,32 +20,35 @@ use openshell_core::proto::compute::v1::{
 };
 use tokio::sync::{Mutex, broadcast};
 use tonic::{Request, Response, Status};
+use wire::PublicKey;
 
 use crate::conditions::actor_to_driver_sandbox;
 use crate::config::Config;
+use crate::plan::{self, Launch};
 use crate::substrate::ActorWriter;
-use crate::{ateapi, bundle, launch, lifecycle, registry, shape, watch};
+use crate::tickets::Tickets;
+use crate::{ateapi, lifecycle, registry, shape, watch};
 
 /// How many deletes a watch loop can fall behind between two polls.
 const DELETING_CHANNEL_BUFFER: usize = 1024;
 
 const DRIVER_NAME: &str = "substrate";
 
-/// The time between two reads of a template whose golden snapshot is not
-/// there yet.
-const TEMPLATE_POLL_INTERVAL: Duration = Duration::from_secs(2);
-
 /// Driver entry point.
 #[derive(Clone)]
 pub struct SubstrateComputeDriver {
     config: Arc<Config>,
-    /// The gateway the supervisors dial, put into every bundle.
-    gateway: Arc<bundle::Gateway>,
+    /// The gateway the supervisors dial, put into every launch.
+    gateway: Arc<plan::Gateway>,
+    /// The key that the agents take a reply from. Each template names it.
+    key: PublicKey,
     control: Arc<dyn ActorWriter>,
-    /// Where the launch endpoint reads from.
-    bundles: Arc<launch::BundleStore>,
-    /// The gateway's name for each sandbox and its stop mark. The mark goes
-    /// on before the checkpoint and off before the next resume.
+    /// The launch of each start under way, where the endpoint of the agents
+    /// reads it.
+    tickets: Arc<Tickets>,
+    /// The gateway's name for each sandbox, its stop mark and the generation
+    /// of its last start. The mark goes on before the checkpoint and off
+    /// before the next resume.
     registry: Arc<registry::Registry>,
     /// One lock per actor around a stop, a start and the suspend of an actor
     /// resumed behind the gateway's stop, so they do not interleave.
@@ -71,16 +73,18 @@ impl SubstrateComputeDriver {
     #[must_use]
     pub fn new(
         config: Config,
-        gateway: bundle::Gateway,
+        gateway: plan::Gateway,
+        key: PublicKey,
         control: Arc<dyn ActorWriter>,
-        bundles: Arc<launch::BundleStore>,
+        tickets: Arc<Tickets>,
         registry: Arc<registry::Registry>,
     ) -> Self {
         Self {
             config: Arc::new(config),
             gateway: Arc::new(gateway),
+            key,
             control,
-            bundles,
+            tickets,
             registry,
             locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             deleting: broadcast::channel(DELETING_CHANNEL_BUFFER).0,
@@ -109,20 +113,45 @@ impl SubstrateComputeDriver {
             .map_err(|e| registry_error(name, &e))
     }
 
-    /// Store the bundle the launcher inside the actor fetches.
-    async fn store_bundle(
+    /// The launch of a start of `sandbox` in the actor as `read` has it.
+    fn plan(
         &self,
-        name: &str,
+        read: &ateapi::Actor,
         sandbox: &DriverSandbox,
         launch_authentication: &[u8],
-        actor_uid: &str,
+    ) -> Result<Launch, Status> {
+        let uid = read.metadata.as_ref().map_or("", |m| m.uid.as_str());
+        plan::launch(sandbox, launch_authentication, &self.gateway, uid)
+            .map_err(Status::failed_precondition)
+    }
+
+    /// The calls of `lifecycle::start` for the actor as `read` has it. The
+    /// agents of the actor get `launch` while the calls run: `ResumeActor`
+    /// returns when each agent runs its part. A failure carries what an
+    /// agent reported.
+    async fn start(
+        &self,
+        actor: &ateapi::ObjectRef,
+        read: &ateapi::Actor,
+        launch: Launch,
     ) -> Result<(), Status> {
-        let bundle = bundle::build(sandbox, launch_authentication, &self.gateway, actor_uid)
-            .map_err(Status::failed_precondition)?;
-        self.bundles
-            .put(name, bundle)
+        let name = &actor.name;
+        let uid = read.metadata.as_ref().map_or("", |m| m.uid.as_str());
+        // Before the resume: an agent that asks after the start keeps this
+        // generation.
+        self.registry
+            .set_generation(name, &launch.generation)
+            .map_err(|e| registry_error(name, &e))?;
+        let _start = self.tickets.put(name, uid, launch);
+        self.send(actor, read, lifecycle::start(state_of(read)))
             .await
-            .map_err(|e| Status::internal(format!("storing the bundle of {name}: {e}")))
+            .map_err(|status| match self.tickets.failed(name, uid) {
+                Some(report) => Status::new(
+                    status.code(),
+                    format!("{}; an agent reported: {report}", status.message()),
+                ),
+                None => status,
+            })
     }
 
     /// The calls of `lifecycle::stop`. The mark goes on before the first of
@@ -241,29 +270,13 @@ impl SubstrateComputeDriver {
         }
     }
 
-    /// Create `template` under `name` when it is not there, then wait for its
-    /// golden snapshot. With the same name and a healthy template, the calls
-    /// are `CreateActorTemplate` (`AlreadyExists`) and one `GetActorTemplate`.
+    /// Create `template` under `name` when it is not there.
     async fn ensure_template(
         &self,
         name: &str,
         mut template: ateapi::ActorTemplate,
     ) -> Result<(), Status> {
         let atespace = &self.config.substrate.atespace;
-        let template_ref = ateapi::ObjectRef {
-            atespace: atespace.clone(),
-            name: name.to_string(),
-        };
-        // The server's code stands: InvalidArgument and PermissionDenied are
-        // not transient.
-        let rpc_failed = |source: Status| {
-            Status::new(
-                source.code(),
-                format!(
-                    "Substrate RPC failed while managing ActorTemplate {atespace}/{name}: {source}"
-                ),
-            )
-        };
         template.metadata = Some(ateapi::ResourceMetadata {
             atespace: atespace.clone(),
             name: name.to_string(),
@@ -276,63 +289,23 @@ impl SubstrateComputeDriver {
             })
             .await
         {
-            Ok(()) => {}
-            // Same name means the same inputs, so the existing golden
-            // snapshot is valid for this sandbox too.
-            Err(status) if status.code() == tonic::Code::AlreadyExists => {}
-            Err(status) => return Err(rpc_failed(status)),
-        }
-
-        let timeout = Duration::from_secs(self.config.substrate.template_ready_timeout_secs);
-        let started = tokio::time::Instant::now();
-        loop {
-            let read = self
-                .control
-                .get_actor_template(ateapi::GetActorTemplateRequest {
-                    actor_template: Some(template_ref.clone()),
-                })
-                .await
-                .map_err(rpc_failed)?;
-            if let Some(golden) = read
-                .status
-                .as_ref()
-                .and_then(|s| s.golden_snapshot_status.as_ref())
-            {
-                if !golden.error_message.is_empty() {
-                    // Terminal. Delete the template so the next create
-                    // rebuilds the golden snapshot instead of finding this
-                    // failure again.
-                    if let Err(status) = self
-                        .control
-                        .delete_actor_template(ateapi::DeleteActorTemplateRequest {
-                            actor_template: Some(template_ref),
-                            options: None,
-                        })
-                        .await
-                    {
-                        tracing::warn!(%atespace, %name, %status, "failed template not deleted");
-                    }
-                    return Err(Status::failed_precondition(format!(
-                        "ActorTemplate {atespace}/{name} failed during golden-snapshot creation: {}",
-                        golden.error_message
-                    )));
-                }
-                if golden.golden_tag.is_some() {
-                    return Ok(());
-                }
-            }
-            if started.elapsed() > timeout {
-                return Err(Status::deadline_exceeded(format!(
-                    "timed out waiting for ActorTemplate {atespace}/{name} to reach Ready"
-                )));
-            }
-            tokio::time::sleep(TEMPLATE_POLL_INTERVAL).await;
+            Ok(()) => Ok(()),
+            // Same name means the same inputs.
+            Err(status) if status.code() == tonic::Code::AlreadyExists => Ok(()),
+            // The server's code stands: InvalidArgument and PermissionDenied
+            // are not transient.
+            Err(source) => Err(Status::new(
+                source.code(),
+                format!(
+                    "Substrate RPC failed while managing ActorTemplate {atespace}/{name}: {source}"
+                ),
+            )),
         }
     }
 
-    /// Drop the bundles and the registry entries of actors that no longer
-    /// exist: a delete the driver did not see through, or a cluster rebuilt
-    /// under the same state directory. The number of actors dropped.
+    /// Drop the registry entries of actors that no longer exist: a delete
+    /// the driver did not see through, or a cluster rebuilt under the same
+    /// state directory. The number of actors dropped.
     pub async fn reap_orphans(&self) -> Result<usize, Status> {
         let live: HashSet<String> =
             watch::driver_actors(&*self.control, &self.config.substrate.atespace)
@@ -340,18 +313,10 @@ impl SubstrateComputeDriver {
                 .into_iter()
                 .filter_map(|a| a.metadata.map(|m| m.name))
                 .collect();
-        let mut orphans: HashSet<String> = self
-            .bundles
+        let orphans = self
+            .registry
             .sweep(&live)
-            .await
-            .map_err(|e| Status::internal(format!("reaping bundles: {e}")))?
-            .into_iter()
-            .collect();
-        orphans.extend(
-            self.registry
-                .sweep(&live)
-                .map_err(|e| Status::internal(format!("reaping registry entries: {e}")))?,
-        );
+            .map_err(|e| Status::internal(format!("reaping registry entries: {e}")))?;
         Ok(orphans.len())
     }
 }
@@ -384,7 +349,7 @@ fn require_actor_name(sandbox_id: &str, sandbox_name: &str) -> Result<String, St
     }
 }
 
-/// A sandbox runs only on the bundle its gateway signs, so a create or start
+/// A sandbox runs only on the launch its gateway signs, so a create or start
 /// without launch authentication would wait in Provisioning until the
 /// gateway's deadline.
 fn require_launch_authentication(launch_authentication: &[u8]) -> Result<(), Status> {
@@ -503,6 +468,7 @@ impl ComputeDriver for SubstrateComputeDriver {
                 &actor,
                 &self.registry.names(),
                 &self.registry.stopped(),
+                &self.tickets,
             )),
         }))
     }
@@ -516,7 +482,7 @@ impl ComputeDriver for SubstrateComputeDriver {
         let stopped = self.registry.stopped();
         let sandboxes = actors
             .iter()
-            .map(|a| actor_to_driver_sandbox(a, &names, &stopped))
+            .map(|a| actor_to_driver_sandbox(a, &names, &stopped, &self.tickets))
             .collect();
         Ok(Response::new(ListSandboxesResponse { sandboxes }))
     }
@@ -539,7 +505,7 @@ impl ComputeDriver for SubstrateComputeDriver {
         require_launch_authentication(&launch_authentication)?;
         let atespace = self.config.substrate.atespace.clone();
 
-        let template = shape::template(&self.config, &request.image, request.size);
+        let template = shape::template(&self.config, &self.key, &request.image, request.size);
         let template_name = shape::name(&template);
         self.ensure_template(&template_name, template).await?;
 
@@ -594,11 +560,6 @@ impl ComputeDriver for SubstrateComputeDriver {
                 "actor {actor_name} exists with template {existing}, not {template_name}"
             )));
         }
-        let actor_uid = actor
-            .metadata
-            .as_ref()
-            .map(|m| m.uid.clone())
-            .unwrap_or_default();
         // Before the first resume: the egress caches a missing policy.
         let policy = |metadata| ateapi::EgressPolicy {
             metadata: Some(metadata),
@@ -634,11 +595,9 @@ impl ComputeDriver for SubstrateComputeDriver {
             }
             Err(status) => return Err(status),
         }
-        self.store_bundle(&actor_name, &sandbox, &launch_authentication, &actor_uid)
-            .await?;
+        let launch = self.plan(&actor, &sandbox, &launch_authentication)?;
         self.mark_stopped(&actor_name, false)?;
-        self.send(&actor_ref, &actor, lifecycle::start(state_of(&actor)))
-            .await?;
+        self.start(&actor_ref, &actor, launch).await?;
 
         Ok(Response::new(CreateSandboxResponse::default()))
     }
@@ -649,14 +608,13 @@ impl ComputeDriver for SubstrateComputeDriver {
     ) -> Result<Response<StartSandboxResponse>, Status> {
         let req = request.into_inner();
         let actor_name = require_actor_name(&req.sandbox_id, &req.name)?;
-        // A start brings a new generation's credentials; the launcher inside
-        // the actor picks them up after the restore. Without the spec there
-        // is no bundle to build.
-        let launch_authentication: &[u8] = match &req.sandbox {
-            Some(_) => &req.launch_authentication,
-            None => &[],
-        };
-        require_launch_authentication(launch_authentication)?;
+        // A start brings the credentials of a new generation, and the agents
+        // of the actor get them at the wakeup. Without the spec there is no
+        // launch to plan.
+        let sandbox = req.sandbox.as_ref().ok_or_else(|| {
+            Status::failed_precondition("the gateway sent no sandbox with the start")
+        })?;
+        require_launch_authentication(&req.launch_authentication)?;
         let lock = self.actor_lock(&actor_name);
         let _held = lock.lock().await;
         let actor_ref = ateapi::ObjectRef {
@@ -669,19 +627,12 @@ impl ComputeDriver for SubstrateComputeDriver {
                 actor: Some(actor_ref.clone()),
             })
             .await?;
-        if let Some(sandbox) = &req.sandbox {
-            let uid = read.metadata.as_ref().map_or("", |m| m.uid.as_str());
-            self.registry
-                .put(&actor_name, &sandbox.name)
-                .map_err(|e| registry_error(&actor_name, &e))?;
-            self.store_bundle(&actor_name, sandbox, launch_authentication, uid)
-                .await?;
-        }
+        self.registry
+            .put(&actor_name, &sandbox.name)
+            .map_err(|e| registry_error(&actor_name, &e))?;
+        let launch = self.plan(&read, sandbox, &req.launch_authentication)?;
         self.mark_stopped(&actor_name, false)?;
-        let started = self
-            .send(&actor_ref, &read, lifecycle::start(state_of(&read)))
-            .await;
-        if let Err(status) = started {
+        if let Err(status) = self.start(&actor_ref, &read, launch).await {
             self.mark_stopped(&actor_name, true)?;
             return Err(status);
         }
@@ -733,10 +684,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             Err(status) if status.code() == tonic::Code::NotFound => false,
             Err(other) => return Err(other),
         };
-        self.bundles
-            .remove(&actor_name)
-            .await
-            .map_err(|e| Status::internal(format!("bundle of {actor_name}: {e}")))?;
+        self.tickets.forget(&actor_name);
         self.registry
             .remove(&actor_name)
             .map_err(|e| registry_error(&actor_name, &e))?;
@@ -752,6 +700,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             self.control.clone(),
             self.config.substrate.atespace.clone(),
             self.registry.clone(),
+            self.tickets.clone(),
             // Here and not in the watch's task: a delete can end before the
             // task runs.
             self.deleting.subscribe(),
@@ -822,16 +771,16 @@ mod tests {
     /// directory lives as long as it.
     fn driver(config: Config) -> (tempfile::TempDir, SubstrateComputeDriver) {
         let dir = tempfile::tempdir().unwrap();
-        let store = launch::BundleStore::open(dir.path().join("bundles")).unwrap();
         let registry = registry::Registry::open(dir.path().join("sandboxes")).unwrap();
         let control = Arc::new(fake::FakeControl::default());
         (
             dir,
             SubstrateComputeDriver::new(
                 config,
-                bundle::Gateway::default(),
+                plan::Gateway::default(),
+                shape::tests::key(),
                 control,
-                Arc::new(store),
+                Arc::default(),
                 Arc::new(registry),
             ),
         )
