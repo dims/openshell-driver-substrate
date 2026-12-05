@@ -248,7 +248,12 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn token(&self, claims: &Value) -> String {
-            sign(&self.key, "k1", claims)
+            self.token_of_key("k1", claims)
+        }
+
+        /// A token that names another key of the IdP than `k1`.
+        pub(crate) fn token_of_key(&self, kid: &str, claims: &Value) -> String {
+            sign(&self.key, kid, claims)
         }
     }
 

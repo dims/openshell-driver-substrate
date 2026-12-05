@@ -65,7 +65,8 @@ impl Endpoint {
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or((StatusCode::UNAUTHORIZED, "the request has no bearer token"))?;
         let (actor, uid) = self.verifier.verify(token).await.map_err(|err| {
-            tracing::warn!(%err, "agent request with a token that is refused");
+            // The text has parts of the token: no line of its own in the log.
+            tracing::warn!(?err, "agent request with a token that is refused");
             (StatusCode::UNAUTHORIZED, "the token is refused")
         })?;
         let name = actor
@@ -143,6 +144,7 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command};
+    use std::sync::Mutex;
     use std::time::Instant;
 
     use axum::body::Bytes;
@@ -404,6 +406,44 @@ mod tests {
             .expect("the wait for a body has an end");
         assert_eq!(answer, StatusCode::REQUEST_TIMEOUT);
         assert_eq!(fixture.tickets.failed("alice", "u1"), None);
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_writes_one_line_of_the_log() {
+        let fixture = fixture().await;
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // With two subscribers in the process, tracing asks each of them
+        // about a log line, and not only the one of the thread that is first.
+        let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let token = fixture
+            .idp
+            .token_of_key("k2\nWARN a line of the sender", &claims());
+        let (status, _) = fixture.post(Some(&token), Vec::new()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("a line of the sender"), "{log}");
+        assert_eq!(log.lines().count(), 1, "{log}");
     }
 
     /// The agent binary of `agent/` in the supervisor role, in a process
