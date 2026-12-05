@@ -92,7 +92,7 @@ needs a change upstream and what to fix first here.
    workload's memory.
 2. **Each create is a cold boot.** The template has no golden snapshot
    (`src/shape.rs`): one would give every actor of the template the memory of
-   one agent, and its key. A create boots a micro-VM and starts both
+   one agent. A create boots a micro-VM and starts both
    OpenShell processes. The harness runs show `Ready` about two seconds after
    the create.
 3. **A start of an actor that runs costs a checkpoint and a restore, and can
@@ -240,59 +240,61 @@ needs a change upstream and what to fix first here.
 
 1. **The hop to the driver is plain HTTP** from atenet-egress to the driver's
    Service (`egress_rules` in `src/shape.rs`), so the actor JWT crosses the
-   cluster network in the clear. The reply does not: it is in a box for the
-   key of the agent that asked (`wire/src/lib.rs`). A reader of the hop can
-   use the token for its 600 s, from any pod: for a part of a start that is
-   under way (item 2), and for a false report, which shows the sandbox as
-   Error. A reply is not bound to its question, so one who can change the
-   traffic of the hop can give an agent an older reply of the driver to the
-   same key. Closing it takes two changes: the driver must serve TLS on the
-   endpoint (it serves only HTTP, `src/main.rs`), and the egress must trust an
-   in-cluster origin, which it does not today: an `https` rule re-originates
-   against the public roots only (`/etc/ssl/certs/ca-certificates.crt` in
-   Substrate's agentgateway egress config), so a servicedns or harness-CA
-   certificate would not verify. The second part is an upstream change.
-2. **A part of a launch goes to the first key that asks.** The token names
-   the actor, not the process, and nothing proves whose key a request carries
-   (`src/tickets.rs`). During a start, a caller with the actor's token and a
-   key of its own that asks before the real agent gets a part in its place:
-   the supervisor's gateway token and sandbox token, or the private key of
-   the boundary. The real agent then gets 409 (`agent refused` in the
-   driver's log), its probe never passes and the start fails, so the loss
-   shows, but the credentials of that generation are out. Such a caller is a
-   reader of the hop (item 1), or the workload that a start restores with
-   the snapshot, when its policy names the driver's host: the supervisor
-   then carries its request to the egress, which puts the actor's token on
-   it. The driver does not refuse such a policy. The helpdesk policy has no
-   such rule, and the connection fails with `EACCES`. On clusters with such
-   a rule, a workload that asked each 5 ms was first in one start of 16: the
-   driver sealed the supervisor's part to its key, and that start failed
-   after 120 s. In the other starts the supervisor's agent was first, and
-   the workload got 409 or no answer. The workload must ask before that
-   agent does, and it ends at the first `wait` of the sandbox's agent.
-   Nothing pins a part to the key of an earlier start: after a restore
-   without memory the agents are new processes with new keys, and Substrate
-   does not tell the driver which restore it makes. After a start the driver
-   holds no launch, so there is nothing to ask for.
+   cluster network in the clear. The reply does not: it is in a box for a key
+   of its question, in a box for the key of the agent's container
+   (`wire/src/lib.rs`). A reader of the hop can use the token for its 600 s,
+   from any pod: for a part of a start that is under way, which it cannot open
+   without the key of that container (item 2), and for a false report, which
+   shows the sandbox as Error. Closing it takes two changes: the driver must
+   serve TLS on the endpoint (it serves only HTTP, `src/main.rs`), and the
+   egress must trust an in-cluster origin, which it does not today: an `https`
+   rule re-originates against the public roots only
+   (`/etc/ssl/certs/ca-certificates.crt` in Substrate's agentgateway egress
+   config), so a servicedns or harness-CA certificate would not verify. The
+   second part is an upstream change.
+2. **A template holds the keys of its agents.** The driver makes a key for
+   each container from its own key (`src/keys.rs`) and puts it in the
+   environment of that container. A template is shared, and Substrate gives an
+   actor no value of its own, so the two keys are the same in each sandbox of
+   the driver. A key alone opens no reply and makes none: each reply is also
+   in a box for a key of its question, which only the one that asks has. So a
+   holder of a key gets a part of a launch only when it asks for one itself,
+   with the token of the actor and during a start. It has the token as a
+   reader of the hop (item 1), or as a workload whose policy names the
+   driver's host: the supervisor then carries its request to the egress, which
+   puts the actor's token on it. The driver does not refuse such a policy. The
+   holders of a key are each one with the `viewer` role on the atespace
+   (`GetActorTemplate`), Substrate's store, the worker nodes, and each
+   snapshot (item 3). In the actor the key is in the environment of process 1
+   of its container. The agent does not give it to its child, the workload
+   reads no environment of process 1 (item 4), and the supervisor's key is in
+   another container. A caller with the token and no key gets a box that it
+   cannot open. On clusters with such a policy rule, a workload that asked
+   each 5 ms got such a box in 8 starts of 10 and no answer in the other 2,
+   and each start ended `Ready`. The helpdesk policy has no such rule, and the
+   connection fails with `EACCES`.
 3. **Every per-actor snapshot carries the generation's credentials and the
    keys of both agents.** The supervisor's files sit on its container's
    `/tmp`, a tmpfs in guest memory; the TLS key of the boundary sits on the
    sandbox container's writable rootfs; each agent's key is in its memory. All
-   of it is in every checkpoint in the object store. A template holds none.
+   of it is in every checkpoint in the object store. A template holds the
+   keys of the agents (item 2) and no credential of a sandbox.
 4. **In the sandbox container the agent and the workload are one uid.** After
    its root phase the agent is uid 1000 with no capability, as the workload
    is. What keeps the workload from the agent, from `openshell-sandbox` and
    from the files in `/.openshell/channel/sandbox` is OpenShell's confinement
    of the workload: the Landlock ruleset built from the `--policy` the user
    passes, seccomp, and the brokered network. Under the helpdesk policy the
-   workload reads no environment, memory or descriptor of either process,
-   and neither that directory nor `/run/ate/actor-uid`. A policy that grants
-   `/.openshell` or `/` hands those files over. OpenShell refuses a signal
-   of the workload to `openshell-sandbox` and delivers one to the agent,
-   where the kernel drops it: the agent is process 1 of its container and
-   has no signal handler. A handler would let the workload drive the agent.
-   The supervisor's tokens are in another container. The agent and the
-   supervisor are not confined.
+   workload reads no environment, memory or descriptor of either process, and
+   neither that directory nor `/run/ate/actor-uid`. The kernel refuses the
+   read of the agent's environment for one more reason: the agent changed its
+   uid, and the guest has `fs.suid_dumpable` at 0, so the agent is not
+   dumpable. A policy that grants `/.openshell` or `/` hands those files over.
+   OpenShell refuses a signal of the workload to `openshell-sandbox` and
+   delivers one to the agent, where the kernel drops it: the agent is process
+   1 of its container and has no signal handler. A handler would let the
+   workload drive the agent. The supervisor's tokens are in another container.
+   The agent and the supervisor are not confined.
 5. **The probe ports are unauthenticated.** The two `/healthz` listeners
    (17901, 17902) answer anything atenet-router admits, and a process in the
    actor that can connect to them. The workload cannot under the helpdesk
@@ -307,10 +309,10 @@ needs a change upstream and what to fix first here.
    before any signature is checked, each 10 s at most, so any sender to the
    endpoint can cause one.
 7. **One driver key, no rotation.** `network.launch_key_file` holds the
-   secret half, and each template names the public half as an argument of the
-   agent. After a change of the key a new sandbox gets a new template, and
-   the agents of the older actors take no reply of the new key, so their next
-   start fails.
+   secret half. Each template names the public half as an argument of the
+   agent and holds the keys of the agents, which are made from it. After a
+   change of the key a new sandbox gets a new template, and the agents of the
+   older actors take no reply of the new key, so their next start fails.
 8. **The harness gateway is open.** `allow_unauthenticated_users = true`, no
    NetworkPolicy on the gateway or the driver's Service, the whole namespace
    labelled for API access, the CLI running with `--gateway-insecure` because
@@ -408,15 +410,15 @@ needs a change upstream and what to fix first here.
   memory gap is a suspend and resume contract that keeps the running workload
   and reattaches its supervisor at the new generation.
 - Substrate: no watch RPC, no labels on actors (ownership by name), templates
-  never garbage-collected, no `no_new_privileges` field and no user field in
-  a container, so the agent drops privileges itself and an image with a `USER`
-  cannot run, `Linux.Seccomp`,
-  `ApparmorProfile` and `Sysctl` not settable from a template, `Aborted` on
-  concurrent operations, wakeup probes that run on activation only and cannot
-  say that an activation failed, no word to the caller of a resume on whether
-  the restore keeps memory and no resume without it (Security 2), and an
-  egress that verifies an `https` origin against the public roots only, so no
-  in-cluster service can sit behind an `https` rule.
+  never garbage-collected, no `no_new_privileges` field and no user field in a
+  container, so the agent drops privileges itself and an image with a `USER`
+  cannot run, `Linux.Seccomp`, `ApparmorProfile` and `Sysctl` not settable
+  from a template, `Aborted` on concurrent operations, wakeup probes that run
+  on activation only and cannot say that an activation failed, no value of its
+  own for an actor and no template value that a `viewer` cannot read, so each
+  sandbox has the same agent keys and a reader of a template has them
+  (Security 2), and an egress that verifies an `https` origin against the
+  public roots only, so no in-cluster service can sit behind an `https` rule.
 
 ## What to fix first
 
@@ -424,7 +426,8 @@ needs a change upstream and what to fix first here.
    Substrate's container (What a gateway user loses, item 1).
 2. TLS on the hop from the egress to the driver, which needs an egress that
    trusts an in-cluster origin (Security 1).
-3. A part of a launch that only an agent of the actor can take
+3. Agent keys that are of one sandbox and that a reader of a template does
+   not get, which needs a secret value for each actor in Substrate
    (Security 2).
 4. A failed start that ends when the agent reports it, in place of the wait
    for the probe timeout (Lifecycle 9).

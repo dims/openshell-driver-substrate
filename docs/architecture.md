@@ -100,7 +100,7 @@ Three trust domains meet here:
 |---|---|---|
 | OpenShell gateway and this driver | one pod in the atespace (`harness/scripts/gateway-up.sh`), or the driver alone on a host | `ate-api-server` over TLS with a bearer token whose audience is `api.ate-system.svc`; the IdP's JWKS for the actor JWTs on the endpoint of the agents |
 | Substrate control plane and node agents | namespace `ate-system`, one atelet per node, one ateworker per worker pod | Kubernetes RBAC, image digests, the object store |
-| The guest | one micro-VM per actor | its own kernel and cloud-hypervisor; inside it, each agent trusts the driver's key in its arguments, the sandbox trusts only the gateway keys in its bootstrap and the actor uid Substrate writes under `/run/ate`, and the supervisor the gateway's CA from its files |
+| The guest | one micro-VM per actor | its own kernel and cloud-hypervisor; inside it, each agent trusts the driver's key in its arguments and opens a reply with the key in its container's environment and the key of its question, the sandbox trusts only the gateway keys in its bootstrap and the actor uid Substrate writes under `/run/ate`, and the supervisor the gateway's CA from its files |
 
 ## Components
 
@@ -136,6 +136,7 @@ The modules, each with one job. A module of rules does no I/O:
 | `layout` | Paths, ports and addresses inside the actor | Constants |
 | `limits` | Quantity strings to millicores and bytes; the size rule | Rules |
 | `shape` | The `ActorTemplate`, its hash name, the egress rules, and what a spec may ask | Rules |
+| `keys` | The key of the agent in each container of a template, from the driver's key | Rules |
 | `plan` | The launch of one generation: what the agent of each container writes and runs, from the gateway's launch authentication | Rules |
 | `conditions` | Actor state, and what an agent reported, to gateway conditions | Rules |
 | `lifecycle` | Which calls a start, a stop and a hold send, by actor state | Rules |
@@ -208,17 +209,28 @@ secret.
 What every actor of a workload has in common goes into the template, and
 nothing else: the request's image, the operator's values (the agent image,
 OpenShell's supervisor and sandbox images, the address of the agents'
-endpoint, the public half of the driver's key, the worker selector), and the
-resource limits (the sandbox template's `cpu_limit` and `memory_limit` as
-Kubernetes quantities, or the operator's default size). The template is
-encoded with prost, its metadata blanked, and hashed; the name is `oshl-` plus
-the first eight bytes of the SHA-256. Two sandboxes with the same inputs share
-one template. Any change to what the template contains gets a new one.
+endpoint, the public half of the driver's key, the worker selector), the key
+of each container's agent, and the resource limits (the sandbox template's
+`cpu_limit` and `memory_limit` as Kubernetes quantities, or the operator's
+default size). The template is encoded with prost, its metadata blanked, and
+hashed; the name is `oshl-` plus the first eight bytes of the SHA-256. Two
+sandboxes with the same inputs share one template. Any change to what the
+template contains gets a new one.
 
 Nothing of one sandbox is in a template. The sandbox id, the gateway-minted
 tokens and the request's environment come to the agents with the launch of
 each start; see [Credentials](#credentials). The golden file of the template
 shows what is in it (`src/golden/template.txt`).
+
+A template holds one secret: the key of the agent in each container, in the
+environment of the container's first process. The driver makes it from its
+own key (`src/keys.rs`: SHA-256 of a label, the container's name and the
+driver's key), so it keeps no state for it, and a driver that starts again
+makes the same template. A template is shared, and Substrate gives an actor
+no value of its own. So the two keys are the same in each sandbox of the
+driver, and they differ between the two containers. The key is in the
+environment because each process of a container can read the arguments of
+the first one. The agent does not give it to its child.
 
 The shape is code, and a change to a template field needs a driver build:
 
@@ -226,17 +238,18 @@ The shape is code, and a change to a template field needs a driver build:
 |---|---|
 | `sandbox` container | The request's image, unchanged. Its command is the agent with the role `sandbox`. It starts as root with `CHOWN`, `SETGID`, `SETPCAP` and `SETUID` and no other capability; the agent uses them for its root phase and drops them. |
 | `supervisor` container | OpenShell's supervisor image, unchanged (`images.supervisor`). Its command is the agent with the role `supervisor`. It drops all capabilities. |
+| Environment | One variable in each container, `OPENSHELL_SUBSTRATE_AGENT_KEY`: the key of that container's agent. |
 | `agent` volume | The agent image (`images.agent`): one static binary, at `/opt/openshell-substrate` in both containers. |
 | `runtime` volume | OpenShell's sandbox image (`images.sandbox`), at `/.openshell/runtime` in the sandbox container, for `openshell-sandbox`. |
 | `identity` volume | The actor's uid from Substrate, as `/run/ate/actor-uid` in the sandbox container. |
 | Wakeup probes | `GET /healthz` on port 17902 (sandbox) and 17901 (supervisor), which the agents answer. An activation has 120 s for both. |
-| Snapshots | Memory fidelity, and no golden snapshot: a golden snapshot would give every actor the memory of one agent, and its key. |
+| Snapshots | Memory fidelity, and no golden snapshot: a golden snapshot would give every actor the memory of one agent. |
 | Limits | The size of the micro-VM. |
 
 The agent's arguments are in the template too, so the agent holds no path and
-no address of its own: the driver's endpoint and key, Substrate's resolver in
-the actor, the probe port, and for the sandbox role the workload's uid and
-gid, the resolver file and the directories of the root phase
+no address of its own: the driver's endpoint and public key, Substrate's
+resolver in the actor, the probe port, and for the sandbox role the workload's
+uid and gid, the resolver file and the directories of the root phase
 (`src/layout.rs`). A worker selector names the pool that decides the sandbox
 class (micro-VM in the harness). Substrate mounts a tmpfs at `/tmp`, where the
 Landlock probe writes and where the supervisor's files are.
@@ -315,8 +328,10 @@ Then both agents do the same thing (`agent/src/run.rs`):
   asks again. After a question that failed, the agent asks again only at the
   next request.
 - A question is `POST /v1/agent` to the driver through the egress: the role,
-  the generation that the container runs, and the public key of the agent.
-  The answer is in a box from the driver's key to that key.
+  the generation that the container runs, and the public half of a key that
+  the agent makes for the question. The answer is in two boxes from the
+  driver's key: one to the key of the question, and around it one to the key
+  of that container, which the agent reads from its environment at its start.
 - `run` carries a manifest: files, an environment, a command, and for the
   supervisor an address that must listen. The agent stops its child, ends
   each other process of its container, removes the child's files, writes the
@@ -383,9 +398,9 @@ sequenceDiagram
   A->>SB: start the agent, role sandbox, as root
   SB->>SB: root phase: resolver file, three directories, drop to 1000:1000, no_new_privs
   Note over A,SB: the wakeup probes ask GET /healthz on 17901 and 17902 until each answers 200. Each request makes the agent ask the driver
-  SU->>D: ask: role supervisor, no generation, the agent's key
+  SU->>D: ask: role supervisor, no generation, a key for the question
   D-->>SU: run: the supervisor's manifest, in a box
-  SB->>D: ask: role sandbox, no generation, the agent's key
+  SB->>D: ask: role sandbox, no generation
   D-->>SB: wait
   SU->>SU: write the files, start openshell-supervisor
   Note over SU,SB: the supervisor listens on 169.254.17.2:17777, "Runtime-initiated Sandbox Protocol listener ready"
@@ -704,12 +719,12 @@ sequenceDiagram
   Note over GW,D: the launch: auth.json, runtime-descriptor.json and the gateway CA for the supervisor, bootstrap.json and a new TLS pair for the sandbox, the main-process spec, the actor uid as a resource claim. In memory, as the ticket of this start
   Note over D,EG: CreateActorEgressPolicy on the first create, then ResumeActor
   Note over SU,SB: the wakeup: Substrate asks the probes, and each request makes an agent ask the driver
-  SU->>EG: POST /v1/agent: ask, role supervisor, the generation it runs, its public key
+  SU->>EG: POST /v1/agent: ask, role supervisor, the generation it runs, a key for the question
   Note over EG,SU: plain HTTP to the host and port of network.launch_host
   EG->>D: the same request with Authorization: Bearer <actor JWT>
   Note over D,EG: the EgressPolicy rule replaces the header with the actor JWT, audience = the driver, 600 s
   Note over GW,EG: the driver verifies the JWT against the IdP's JWKS: signature, issuer, audience, expiry, sub = actor/<atespace>/<name>. The uid of the token must be the uid of the ticket
-  D-->>SU: run, with the supervisor's manifest, in a box from the driver's key to the agent's key
+  D-->>SU: run, with the supervisor's manifest, in boxes from the driver's key to the key of the question and to the key of the supervisor container
   SU->>SU: open the box, write the files with mode 0600, start openshell-supervisor
   SU->>GW: ConnectSupervisor through the egress (tlsPassthrough rule), "supervisor session: accepted"
   SU->>D: ask again when 169.254.17.2:17777 listens
@@ -727,13 +742,19 @@ sequenceDiagram
 Five things make this safe. The egress mints the actor JWT only for that
 actor's own request, so the driver knows which actor asks without a shared
 secret in any image. The driver hands out a launch only while a start of that
-actor is under way, only to a token with that actor's name and uid, each part
-to one key, and in a box that only that key opens: a reader of the plain HTTP
-hop sees the token and not the launch. The agent takes a reply from the
-driver's key only, which the template gives it, so nothing else on the path
-can tell it what to run. The launch is bound to the actor's uid: the endpoint
-refuses a token whose `actor.ate.dev` uid is not the ticket's, and the sandbox
-refuses a bootstrap whose `substrate.actor_uid` claim does not match
+actor is under way, only to a token with that actor's name and uid, and each
+part in two boxes: one that only the key of the question opens, in one that
+only the key of its container opens. The agent of the container has the
+container's key from its environment, and its child and the workload do not.
+So another process of the actor and a reader of the plain HTTP hop get the box
+and not the launch. A reader of the template has the container's key, and the
+holder of either key of a box can make the box. The key of the question is the
+agent's alone, and it makes a new one for each question. So the agent takes a
+reply from the driver's key only, which the template gives it, and only as the
+answer to the question that it sent: nothing else on the path can tell it what
+to run. The launch is bound to the actor's uid: the endpoint refuses a token
+whose `actor.ate.dev` uid is not the ticket's, and the sandbox refuses a
+bootstrap whose `substrate.actor_uid` claim does not match
 `/run/ate/actor-uid`, so material for an earlier actor of the same name is
 never accepted. And the driver keeps no credential of a sandbox on disk: its
 state directory has names, stop marks and generations only.
@@ -746,8 +767,8 @@ generation of the last start that the agents took (`src/endpoint.rs`), and
 The endpoint checks the token, the atespace and the registry before it reads
 the body of a request. It reads 64 KiB at most, for 10 s at most.
 
-The limits of this, the plain HTTP hop, the token on it, a part that goes to
-the first key that asks, one uid for the agent and the workload, and the
+The limits of this, the plain HTTP hop, the token on it, the keys of the
+agents in each template, one uid for the agent and the workload, and the
 credentials inside per-actor snapshots, are in
 [shortcomings.md](shortcomings.md).
 
