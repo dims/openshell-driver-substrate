@@ -164,13 +164,20 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// A port that nothing has now.
+/// A port where an agent can listen. The agent listens on each address, and
+/// macOS refuses that for a port that a socket of another user has. A
+/// listener on 127.0.0.1 gets such a port.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    loop {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        if TcpListener::bind(("0.0.0.0", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// The agent process, in a process group of its own with each child that
