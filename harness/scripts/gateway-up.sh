@@ -130,18 +130,7 @@ current=$(kubectl-ate get access-policy -a "$ATESPACE" -o json 2>/dev/null)  # e
 if [ "${current:0:1}" = "{" ]; then
   printf '%s' "$current" > "$DIR/access-policy.current.json"
   # An update replaces the policy and needs its uid and version; keep what is there.
-  python3 - "$DIR/access-policy.current.json" "$MEMBER" > "$DIR/access-policy.json" <<'MERGE'
-import json, sys
-policy, member = json.load(open(sys.argv[1])), sys.argv[2]
-bindings = policy.setdefault("bindings", [])
-editor = next((b for b in bindings if b.get("role") == "editor"), None)
-if editor is None:
-    editor = {"role": "editor", "members": []}
-    bindings.append(editor)
-if member not in editor.setdefault("members", []):
-    editor["members"].append(member)
-json.dump(policy, sys.stdout)
-MERGE
+  python3 "$REPO/harness/scripts/access-policy-add-editor.py" "$DIR/access-policy.current.json" "$MEMBER" > "$DIR/access-policy.json"
   kubectl-ate update access-policy -a "$ATESPACE" -f "$DIR/access-policy.json" >/dev/null
 else
   render "$REPO/harness/gateway/access-policy.yaml.tmpl" > "$DIR/access-policy.yaml"
