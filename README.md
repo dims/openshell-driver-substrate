@@ -10,14 +10,15 @@ snapshotted and resumed instead of cold-started. Stock OpenShell (`main` of
 (`main` of the same day, commit `09501b6b5`), with no patch to either project.
 A stock `openshell-gateway` drives the driver over its
 socket: `openshell sandbox create` reaches `Ready` in a few seconds, and
-`exec`, `logs`, `suspend`, `resume`, `stop`, `start` and `delete` work. The
+`exec`, `logs`, `stop`, `start` and `delete` work. The
 workload in [`examples/helpdesk`](examples/helpdesk) runs inside a real
 OpenShell sandbox, its egress is mediated by the supervisor, and its memory
 survives a Substrate suspend and resume. The lifecycle test passes ten times
 in a row on arm64 and on amd64.
 
-A resume through the gateway restarts the workload; only a Substrate-side
-suspend keeps its memory. See [Known gaps](#known-gaps).
+A start through the gateway restarts the workload; only a Substrate-side
+suspend keeps its memory. The gateway refuses `openshell sandbox suspend`,
+because the driver has no suspend capability. See [Known gaps](#known-gaps).
 
 ---
 
@@ -71,7 +72,7 @@ Substrate's actor lifecycle:
 |---|---|
 | `create_sandbox` | `CreateActorTemplate` (reused by content hash), `CreateActor`, `CreateActorEgressPolicy`, store the bundle bound to the actor's uid, `ResumeActor` |
 | `start_sandbox` | store the bundle of the new generation, clear the stopped mark, `ResumeActor` |
-| `stop_sandbox`, `suspend_sandbox` | set the stopped mark, then `SuspendActor` with synchronous durability; `RevertActor` for a `CRASHED` or `REVERTING` actor |
+| `stop_sandbox` | set the stopped mark, then `SuspendActor` with synchronous durability; `RevertActor` for a `CRASHED` or `REVERTING` actor |
 | `delete_sandbox` | name the sandbox to the watch loop, `DeleteActor`, drop the bundle and the mark |
 | `get_sandbox` / `list_sandboxes` | `GetActor` / `ListActors`, the actors of `oshl-` templates |
 | `watch_sandboxes` | polls `ListActors` every 2 s (Substrate has no watch RPC); suspends again a stopped actor Substrate resumed; reports a sandbox `delete_sandbox` named as deleted when no list holds it, also one that no poll saw |
@@ -276,9 +277,8 @@ openshell sandbox get alice            # Ready in 5 to 10 s; 15 to 30 s the firs
 openshell sandbox exec alice -- python3 /opt/helpdesk/agent.py chat "my database is timing out"
 openshell sandbox exec alice -- python3 /opt/helpdesk/agent.py status      # turns: 1
 openshell logs alice
-openshell sandbox suspend alice        # the actor is checkpointed and its worker freed
-openshell sandbox resume alice         # restored, new credentials, workload restarted
-openshell sandbox stop alice && openshell sandbox start alice
+openshell sandbox stop alice           # the actor is checkpointed and its worker freed
+openshell sandbox start alice          # restored, new credentials, workload restarted
 openshell sandbox delete alice
 ```
 
@@ -298,7 +298,7 @@ harness/scripts/soak.sh 10         # the same, ten times in a row
 ```
 
 `gateway-test.sh` drives two sandboxes through the gateway: create to Ready,
-exec and logs, the egress allow-list, a chat, suspend and resume, stop and
+exec and logs, the egress allow-list, a chat, a refused suspend, stop and
 start, a Substrate-side resume behind a stop, a gateway pod restart behind a
 stop, a Substrate-side suspend with the memory check, the death of one
 sandbox's worker with the gateway's recovery (`stop`, then `start`), delete;

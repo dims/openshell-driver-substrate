@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Two sandboxes through the stock gateway, start to finish. alice: create to
-# Ready, exec and logs, the agent's egress allow-list, a chat, suspend and
-# resume, stop and start, a Substrate-side resume behind a stop, a gateway pod
-# restart behind a stop, a Substrate-side suspend and resume with the
+# Ready, exec and logs, the agent's egress allow-list, a chat, a suspend that
+# the gateway refuses, stop and start, a Substrate-side resume behind a stop,
+# a gateway pod restart behind a stop, a Substrate-side suspend and resume with the
 # workload's memory kept, her worker's death (Error, then stop and start),
 # delete. bob: created after her from the same golden snapshot and untouched
 # until the end. The agent is reached with `openshell sandbox exec`. Needs
@@ -151,10 +151,12 @@ egress alice https://example.com/ false || fail "example.com was reachable from 
 chat alice "User foo reports their database is timing out. Answer in one line." || fail chat
 expect_turns alice 1 || fail status
 
-step "gateway suspend, then resume: the new generation restarts the workload"
-os sandbox suspend alice || fail suspend; wait_phase alice Suspended 60 || fail "suspend phase"
-os sandbox resume alice || fail resume; wait_phase alice Ready 120 || fail "resume phase"
-expect_turns alice 0 || fail status
+step "gateway suspend is refused: the driver has no suspend capability"
+out=$(os sandbox suspend alice) && fail "the gateway accepted a suspend"
+echo "$out"
+grep -q 'does not support sandbox suspend' <<<"$out" || fail "the refusal does not name the missing capability"
+[ "$(getj alice | jq -r '.phase // empty')" = "Ready" ] || fail "alice left Ready after the refused suspend"
+expect_turns alice 1 || fail status
 
 step "gateway stop, then start"
 os sandbox stop alice || fail stop; wait_phase alice Stopped 60 || fail "stop phase"

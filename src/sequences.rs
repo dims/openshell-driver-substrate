@@ -339,19 +339,21 @@ async fn a_crashed_actor_reports_substrates_reason() {
 }
 
 #[tokio::test]
-async fn suspend_is_the_sequence_of_a_stop() {
+async fn suspend_is_refused_and_touches_no_actor() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.fake.take_calls();
     let request = SuspendSandboxRequest {
         sandbox: "s1".to_string(),
     };
-    f.driver
+    let status = f
+        .driver
         .suspend_sandbox(Request::new(request))
         .await
-        .unwrap();
-    assert_eq!(f.fake.take_calls(), ["GetActor s1", "SuspendActor s1"]);
-    assert!(f.stopped("s1"));
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+    assert!(f.fake.take_calls().is_empty());
+    assert!(!f.stopped("s1"));
 }
 
 #[tokio::test]
