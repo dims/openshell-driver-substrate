@@ -50,7 +50,9 @@ upstream and what to fix first here.
    `openshell.compute.update-sandbox-configuration` the gateway refuses an
    update of image, command or environment. Without
    `openshell.compute.suspend-resume` it refuses a suspend: a resume would
-   restart the workload as a start does (Lifecycle 1).
+   restart the workload as a start does (Lifecycle 1). A record that an
+   earlier driver left Suspending or Suspended needs a `stop`, which the
+   gateway admits in both phases.
 7. **Two egress policies, two owners.** Every actor gets the rules of the
    driver's `egress_policy_file` (`src/lib.rs`, `create_sandbox`), written
    once under the name `default` and never updated. The sandbox policy's

@@ -167,7 +167,7 @@ is written against the gateway's phase rules and pinned by a table test:
 | Actor state | Conditions reported | Gateway phase |
 |---|---|---|
 | RUNNING, not stopped by the gateway | `Ready=True` (ContainerRunning) | Ready |
-| RESUMING, REVERTING, not stopped by the gateway | `Ready=False` (ContainerStarting) | Provisioning. The gateway writes Starting before it calls `start_sandbox`, so no condition has to move a Stopped record |
+| RESUMING, REVERTING, not stopped by the gateway | `Ready=False` (ContainerStarting) | Starting while a gateway `start` is under way, else Provisioning. The gateway writes Starting before it calls `start_sandbox`, so no condition has to move a Stopped record |
 | SUSPENDING, after the gateway's stop | `Suspended=False` (PodTerminating, the reason the gateway reads as a stop in flight) | Provisioning |
 | RUNNING, RESUMING, REVERTING, SUSPENDED, after the gateway's stop and before its next start | `Suspended=True`, `Ready=False` (ContainerStopped) | Stopped. A resume Substrate did on its own is undone within a watch tick |
 | SUSPENDING, SUSPENDED, by Substrate alone | `Ready=False` (DependenciesNotReady) | Provisioning: the gateway keeps the credentials, and the supervisor's return after a Substrate resume makes it Ready again |
@@ -559,10 +559,10 @@ A checkpoint pauses the VM, writes guest memory plus the rootfs upper layers
 and the durable dirs to the object store, and tears the VM down. The worker is
 free at once. A resume picks any free worker, possibly on a different pod,
 fetches the snapshot, and restores in about 330 ms. Process memory is exactly
-as it was: the agent's chat history and its `booted` timestamp included. When
-the gateway drives the resume, its new generation then replaces the
-supervisor and the sandbox inside the restored VM, and the workload starts
-again; see [Lifecycle](#lifecycle).
+as it was: the agent's chat history and its `booted` timestamp included.
+After a gateway `start`, the new generation then replaces the supervisor and
+the sandbox inside the restored VM, and the workload starts again; see
+[Lifecycle](#lifecycle).
 
 ### A host dies
 
@@ -601,8 +601,7 @@ this: the pool's grace period is an hour and ateworker waits for the guest
 workloads, so the actor stays `RUNNING` on a `DRAINING` worker. Recovery is
 `RevertActor` then a resume, which through the gateway is Error, `stop`,
 `start`; everything since the last snapshot is lost, and the new generation
-restarts the workload. A gateway that suspends idle sandboxes bounds that
-loss to the idle window.
+restarts the workload.
 
 ## Credentials
 
