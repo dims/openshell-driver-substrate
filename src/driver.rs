@@ -137,7 +137,6 @@ impl SubstrateComputeDriver {
     ) -> Result<(), Status> {
         let name = &actor.name;
         let uid = read.metadata.as_ref().map_or("", |m| m.uid.as_str());
-        let generation = launch.generation.clone();
         let start = self.tickets.put(name, uid, launch);
         self.send(actor, read, lifecycle::start(state_of(read)))
             .await
@@ -155,11 +154,7 @@ impl SubstrateComputeDriver {
                 "actor {name} runs, and its agents did not take the launch of this start"
             )));
         }
-        // Before the end of the ticket: an agent that asks after the start
-        // keeps this generation.
-        self.registry
-            .set_generation(name, &generation)
-            .map_err(|e| registry_error(name, &e))
+        Ok(())
     }
 
     /// The calls of `lifecycle::stop`. The mark goes on before the first of

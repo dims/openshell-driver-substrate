@@ -15,7 +15,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use wire::{Reply, Request, SecretKey};
+use wire::{PublicKey, Reply, Request, Role, SecretKey};
 
 use crate::jwt::ActorJwtVerifier;
 use crate::registry::Registry;
@@ -41,7 +41,12 @@ pub fn router(endpoint: Arc<Endpoint>) -> Router {
         .with_state(endpoint)
 }
 
-type Refusal = (StatusCode, &'static str);
+pub(crate) type Refusal = (StatusCode, &'static str);
+
+const NO_SANDBOX: Refusal = (
+    StatusCode::NOT_FOUND,
+    "the driver has no sandbox for the actor",
+);
 
 const OTHER_ACTOR: Refusal = (
     StatusCode::FORBIDDEN,
@@ -73,10 +78,9 @@ impl Endpoint {
             .strip_prefix(&self.atespace)
             .and_then(|name| name.strip_prefix('/'))
             .ok_or((StatusCode::FORBIDDEN, "the actor is in another atespace"))?;
-        let generation = self.registry.generation(name).ok_or((
-            StatusCode::NOT_FOUND,
-            "the driver has no sandbox for the actor",
-        ))?;
+        if self.registry.generation(name).is_none() {
+            return Err(NO_SANDBOX);
+        }
         // Only now: the driver reads nothing from another sender.
         let body = axum::body::to_bytes(body, BODY_LIMIT);
         let body = tokio::time::timeout(Duration::from_secs(10), body)
@@ -85,20 +89,8 @@ impl Endpoint {
             .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "the request is too long"))?;
         match Request::from_json(&body) {
             Ok(Request::Ask { role, have, key }) => {
-                let reply = match self.tickets.ask(name, &uid, role, have.as_deref(), &key) {
-                    Answer::Reply(reply) => reply,
-                    // A wakeup that is no start of the driver: the container
-                    // keeps the launch of the last start.
-                    Answer::NoTicket if have.as_deref() == Some(generation.as_str()) => Reply::Keep,
-                    Answer::NoTicket => {
-                        return Err((StatusCode::NOT_FOUND, "no start of the actor is under way"));
-                    }
-                    Answer::OtherActor => return Err(OTHER_ACTOR),
-                    Answer::Refused(why) => {
-                        tracing::warn!(actor = name, role = role.name(), why, "agent refused");
-                        return Err((StatusCode::CONFLICT, why));
-                    }
-                };
+                let (actor, have) = ((name, uid.as_str()), have.as_deref());
+                let reply = reply(&self.registry, &self.tickets, actor, role, have, &key)?;
                 if let Reply::Run(manifest) = &reply {
                     tracing::info!(
                         actor = name,
@@ -138,6 +130,43 @@ impl Endpoint {
     }
 }
 
+/// The reply to the agent of `role` in the actor `(name, uid)`, which runs
+/// generation `have` and opens a reply with `key`.
+pub(crate) fn reply(
+    registry: &Registry,
+    tickets: &Tickets,
+    (name, uid): (&str, &str),
+    role: Role,
+    have: Option<&str>,
+    key: &PublicKey,
+) -> Result<Reply, Refusal> {
+    let kept = registry.generation(name).ok_or(NO_SANDBOX)?;
+    match (tickets.ask(name, uid, role, have, key), have) {
+        // Both agents run the launch of the start. The registry takes it
+        // here: the call of the start can end before it returns.
+        (Answer::Reply(Reply::Keep), Some(taken)) if role == Role::Sandbox && taken != kept => {
+            registry.set_generation(name, taken).map_err(|err| {
+                tracing::error!(actor = name, %err, "the registry did not take the launch");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the driver cannot write its registry",
+                )
+            })?;
+            Ok(Reply::Keep)
+        }
+        (Answer::Reply(reply), _) => Ok(reply),
+        // A wakeup that is no start of the driver: the container keeps the
+        // launch of the last start.
+        (Answer::NoTicket, Some(have)) if have == kept => Ok(Reply::Keep),
+        (Answer::NoTicket, _) => Err((StatusCode::NOT_FOUND, "no start of the actor is under way")),
+        (Answer::OtherActor, _) => Err(OTHER_ACTOR),
+        (Answer::Refused(why), _) => {
+            tracing::warn!(actor = name, role = role.name(), why, "agent refused");
+            Err((StatusCode::CONFLICT, why))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
@@ -152,7 +181,7 @@ mod tests {
     use serde_json::json;
     use tower::ServiceExt;
     use tower::util::MapRequestLayer;
-    use wire::{Manifest, PublicKey, Role};
+    use wire::Manifest;
 
     use super::*;
     use crate::jwt::tests::{Idp, claims, with};
@@ -343,6 +372,48 @@ mod tests {
             no_start
         );
         assert_eq!(fixture.ask(Role::Sandbox, None, &agent).await, no_start);
+    }
+
+    #[tokio::test]
+    async fn the_registry_takes_the_launch_that_both_agents_run() {
+        let fixture = fixture().await;
+        fixture.registry.set_generation("alice", "g1").unwrap();
+        let start = fixture.tickets.put("alice", "u1", launch("g2"));
+        let (supervisor, sandbox) = (SecretKey::generate(), SecretKey::generate());
+        let kept = || fixture.registry.generation("alice").unwrap();
+
+        for have in [Some("g1"), Some("g2")] {
+            let _ = fixture.ask(Role::Supervisor, have, &supervisor).await;
+        }
+        assert_eq!(
+            fixture.ask(Role::Sandbox, Some("g1"), &sandbox).await,
+            Ok(Reply::Run(manifest("g2", "sandbox")))
+        );
+        assert_eq!(kept(), "g1");
+
+        // The registry cannot write: the agent does not open its gate.
+        let entries = fixture._dir.path();
+        let away = entries.with_extension("away");
+        std::fs::rename(entries, &away).unwrap();
+        assert_eq!(
+            fixture.ask(Role::Sandbox, Some("g2"), &sandbox).await,
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the driver cannot write its registry".to_string()
+            ))
+        );
+        std::fs::rename(&away, entries).unwrap();
+        assert_eq!(
+            fixture.ask(Role::Sandbox, Some("g2"), &sandbox).await,
+            Ok(Reply::Keep)
+        );
+        assert_eq!(kept(), "g2");
+
+        // The call of the start ended, or the gateway dropped it.
+        drop(start);
+        for (role, agent) in [(Role::Supervisor, &supervisor), (Role::Sandbox, &sandbox)] {
+            assert_eq!(fixture.ask(role, Some("g2"), agent).await, Ok(Reply::Keep));
+        }
     }
 
     #[tokio::test]

@@ -20,9 +20,10 @@ use crate::ateapi::{self, ActorState};
 use crate::config::{self, Config};
 use crate::fake::{CRASH_MESSAGE, FakeControl};
 use crate::plan::tests::launch_authentication;
+use crate::registry::Registry;
 use crate::tickets::{Answer, Tickets};
 use crate::watch::{POLL_INTERVAL, WatchStream};
-use crate::{SubstrateComputeDriver, plan, registry, shape, substrate};
+use crate::{SubstrateComputeDriver, endpoint, plan, shape, substrate};
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -41,13 +42,13 @@ fn config() -> Config {
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let tickets = Arc::new(Tickets::default());
-    let registry = Arc::new(registry::Registry::open(dir.path().join("sandboxes")).unwrap());
+    let registry = Arc::new(Registry::open(dir.path().join("sandboxes")).unwrap());
     let fake = Arc::new(FakeControl::default());
     let took = Arc::new(Mutex::new(Vec::new()));
     fake.at_wakeup({
-        let (tickets, took) = (tickets.clone(), took.clone());
+        let (registry, tickets, took) = (registry.clone(), tickets.clone(), took.clone());
         move |name, uid| {
-            if let Some(generation) = agents(&tickets, name, uid) {
+            if let Some(generation) = agents(&registry, &tickets, name, uid) {
                 took.lock().unwrap().push(format!("{name} {generation}"));
             }
         }
@@ -72,18 +73,19 @@ fn fixture() -> Fixture {
 /// What the two agents of an actor do at a wakeup, while a start is under
 /// way for it: each takes its part of the launch and says that it runs it.
 /// The generation of the launch.
-fn agents(tickets: &Tickets, name: &str, uid: &str) -> Option<String> {
+fn agents(registry: &Registry, tickets: &Tickets, name: &str, uid: &str) -> Option<String> {
     let key = wire::SecretKey::generate().public();
+    let ask = |role, have: Option<&str>| {
+        endpoint::reply(registry, tickets, (name, uid), role, have, &key)
+    };
     let mut generation = None;
     for role in [wire::Role::Supervisor, wire::Role::Sandbox] {
-        let Answer::Reply(wire::Reply::Run(manifest)) = tickets.ask(name, uid, role, None, &key)
-        else {
+        let Ok(wire::Reply::Run(manifest)) = ask(role, None) else {
             return None;
         };
-        let have = Some(manifest.generation.as_str());
         assert_eq!(
-            tickets.ask(name, uid, role, have, &key),
-            Answer::Reply(wire::Reply::Keep)
+            ask(role, Some(manifest.generation.as_str())),
+            Ok(wire::Reply::Keep)
         );
         generation = Some(manifest.generation);
     }
@@ -675,6 +677,19 @@ async fn a_start_that_the_gateway_cancels_ends_its_ticket() {
     assert!(got.lock().unwrap().is_some());
     assert_eq!(generation_of(&f.tickets, "s1"), None);
     assert_eq!(f.driver.registry.generation("s1"), before);
+
+    // The agents took the launch before the gateway dropped the call: they
+    // keep it at a later wakeup.
+    let (registry, tickets) = (f.driver.registry.clone(), f.tickets.clone());
+    f.fake.before("ResumeActor", move |_| {
+        agents(&registry, &tickets, "s1", "uid-1").unwrap();
+    });
+    f.fake.hang_next_resume();
+    tokio::time::timeout(Duration::from_secs(5), f.start("s1", "generation-3"))
+        .await
+        .unwrap_err();
+    let generation = f.driver.registry.generation("s1").unwrap();
+    assert!(generation.starts_with("generation-3-"), "{generation}");
 }
 
 #[tokio::test]
