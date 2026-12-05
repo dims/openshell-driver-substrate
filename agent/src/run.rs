@@ -15,8 +15,7 @@ use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use wire::{Manifest, Request, SecretKey};
@@ -31,6 +30,33 @@ const RETRY: Duration = Duration::from_secs(1);
 /// Between two reports of the same failure.
 const REPORT: Duration = Duration::from_secs(30);
 const LISTEN_POLL: Duration = Duration::from_millis(50);
+/// A probe request waits this long for the child. Substrate asks again 1 ms
+/// after an answer, so a 503 at once is 1000 requests a second.
+const HOLD: Duration = Duration::from_millis(100);
+
+/// The child of the part runs. The wakeup probe gets 200 while it is true.
+#[derive(Default)]
+struct Runs {
+    runs: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Runs {
+    fn set(&self, runs: bool) {
+        *self.runs.lock().unwrap_or_else(PoisonError::into_inner) = runs;
+        self.changed.notify_all();
+    }
+
+    /// True when the child runs now or within `HOLD`.
+    fn wait(&self) -> bool {
+        let runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        let (runs, _) = self
+            .changed
+            .wait_timeout_while(runs, HOLD, |runs| !*runs)
+            .unwrap_or_else(PoisonError::into_inner);
+        *runs
+    }
+}
 
 struct Agent {
     args: Args,
@@ -40,9 +66,7 @@ struct Agent {
     /// The uid of this actor. Each request names it, and the agent takes a
     /// reply for it only.
     actor: String,
-    /// The child of the part runs. The wakeup probe gets 200 while it is
-    /// true.
-    runs: Arc<AtomicBool>,
+    runs: Arc<Runs>,
 }
 
 /// Run the agent. It returns only when it cannot start.
@@ -65,13 +89,10 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let runs = Arc::new(AtomicBool::new(false));
+    let runs = Arc::new(Runs::default());
     probe::serve(listener, {
         let runs = runs.clone();
-        move |_path| {
-            let runs = runs.load(Ordering::SeqCst);
-            (if runs { 200 } else { 503 }, String::new())
-        }
+        move |_path| (if runs.wait() { 200 } else { 503 }, String::new())
     });
     let agent = Agent {
         args,
@@ -136,9 +157,9 @@ impl Agent {
         };
         let text = match self.start(&manifest) {
             Ok(child) => {
-                self.runs.store(true, Ordering::SeqCst);
+                self.runs.set(true);
                 let status = child::wait(child);
-                self.runs.store(false, Ordering::SeqCst);
+                self.runs.set(false);
                 // The processes that the child left go too.
                 child::sweep();
                 format!("the child ended ({status})")

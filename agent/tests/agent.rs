@@ -365,7 +365,10 @@ fn the_probe_gets_200_while_the_child_of_the_part_runs() {
         panic!("the second request is a question");
     };
     assert_ne!(again, key, "each question has its own key");
+    // The answer waits for a child: Substrate asks again 1 ms after it.
+    let begin = Instant::now();
     assert_eq!(agent.probe(), Some(503));
+    assert!(begin.elapsed() >= Duration::from_millis(100));
 
     driver.hold(Holds::Part(agent.manifest("1")));
     agent.wake();
