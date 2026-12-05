@@ -167,7 +167,7 @@ is written against the gateway's phase rules and pinned by a table test:
 | Actor state | Conditions reported | Gateway phase |
 |---|---|---|
 | RUNNING, not stopped by the gateway | `Ready=True` (ContainerRunning) | Ready |
-| RESUMING, REVERTING, not stopped by the gateway | `Bootstrapping=True`, `Ready=False` (ContainerStarting) | Provisioning; `Bootstrapping=True` is what lets a Stopped sandbox start |
+| RESUMING, REVERTING, not stopped by the gateway | `Ready=False` (ContainerStarting) | Provisioning. The gateway writes Starting before it calls `start_sandbox`, so no condition has to move a Stopped record |
 | SUSPENDING, after the gateway's stop | `Suspended=False` (PodTerminating, the reason the gateway reads as a stop in flight) | Provisioning |
 | RUNNING, RESUMING, REVERTING, SUSPENDED, after the gateway's stop and before its next start | `Suspended=True`, `Ready=False` (ContainerStopped) | Stopped. A resume Substrate did on its own is undone within a watch tick |
 | SUSPENDING, SUSPENDED, by Substrate alone | `Ready=False` (DependenciesNotReady) | Provisioning: the gateway keeps the credentials, and the supervisor's return after a Substrate resume makes it Ready again |
@@ -367,7 +367,7 @@ stateDiagram-v2
   end note
   note left of RESUMING
     gateway phase Provisioning
-    Bootstrapping=True, Ready=False (ContainerStarting)
+    Ready=False (ContainerStarting)
   end note
   note right of CRASHED
     gateway phase Error

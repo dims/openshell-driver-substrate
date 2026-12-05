@@ -503,8 +503,8 @@ fn condition(r#type: &str, status: &str, reason: &str, message: &str) -> DriverC
 /// Ready. `Suspended=True` without `Ready=True` is Stopped. `Ready=False`
 /// is a sticky Error unless its reason is on the gateway's transient
 /// allowlist, so in-flight states carry a transient reason or no `Ready`
-/// condition at all. `Bootstrapping=True` lets a Stopped sandbox start
-/// again. A crashed actor is a deliberate Error: it needs `RevertActor`.
+/// condition at all. A crashed actor is a deliberate Error: it needs
+/// `RevertActor`.
 /// Its message carries `crash`, Substrate's reason, when there is one.
 ///
 /// A stop retires the sandbox's credentials on the gateway. While
@@ -561,29 +561,18 @@ fn actor_state_conditions(
             "DependenciesNotReady",
             "actor is checkpointed by Substrate; it is back when Substrate resumes it",
         )],
-        Resuming => vec![
-            condition(
-                "Bootstrapping",
-                "True",
-                "Resuming",
-                "actor is being restored",
-            ),
-            condition("Ready", "False", REASON_STARTING, "actor is being restored"),
-        ],
-        Reverting => vec![
-            condition(
-                "Bootstrapping",
-                "True",
-                "Reverting",
-                "actor is reverting to its snapshot",
-            ),
-            condition(
-                "Ready",
-                "False",
-                REASON_STARTING,
-                "actor is reverting to its snapshot",
-            ),
-        ],
+        Resuming => vec![condition(
+            "Ready",
+            "False",
+            REASON_STARTING,
+            "actor is being restored",
+        )],
+        Reverting => vec![condition(
+            "Ready",
+            "False",
+            REASON_STARTING,
+            "actor is reverting to its snapshot",
+        )],
         Crashed => vec![condition(
             "Ready",
             "False",
@@ -1436,11 +1425,9 @@ mod tests {
                         "{state:?}"
                     );
                 }
+                // Nothing here may move a record the gateway holds Stopped.
                 Resuming | Reverting => {
-                    assert!(
-                        has("Bootstrapping", "True") && !has("Suspended", "True"),
-                        "{state:?}"
-                    );
+                    assert!(reason(REASON_STARTING) && conds.len() == 1, "{state:?}");
                 }
                 Crashed => assert!(reason(CONDITION_EXITED)),
                 Deleting | Unspecified => {
