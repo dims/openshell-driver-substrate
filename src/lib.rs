@@ -1363,6 +1363,7 @@ mod tests {
             DriverResourceRequirements, DriverSandboxSpec, DriverSandboxTemplate,
             GpuResourceRequirements, ResourceRequirements, WorkloadIdentityRequest,
         };
+        use tonic::Code;
         let config = SubstrateComputeConfig::default();
         let sandbox = |image: &str, edit: fn(&mut DriverSandboxSpec)| {
             let mut spec = DriverSandboxSpec {
@@ -1392,9 +1393,14 @@ mod tests {
             );
         }
         // Each refusal names what it refuses.
-        for (what, sb) in [
-            ("pinned by digest", sandbox("img:latest", |_| {})),
+        for (code, what, sb) in [
             (
+                Code::InvalidArgument,
+                "pinned by digest",
+                sandbox("img:latest", |_| {}),
+            ),
+            (
+                Code::FailedPrecondition,
                 "GPUs",
                 sandbox("img@sha256:abc", |s| {
                     s.resource_requirements = Some(ResourceRequirements {
@@ -1403,18 +1409,21 @@ mod tests {
                 }),
             ),
             (
+                Code::FailedPrecondition,
                 "user namespace",
                 sandbox("img@sha256:abc", |s| {
                     s.template.as_mut().unwrap().user_namespaces = Some(true)
                 }),
             ),
             (
+                Code::FailedPrecondition,
                 "template.agent_socket_path",
                 sandbox("img@sha256:abc", |s| {
                     s.template.as_mut().unwrap().agent_socket_path = "/run/agent.sock".to_string()
                 }),
             ),
             (
+                Code::FailedPrecondition,
                 "template.platform_config",
                 sandbox("img@sha256:abc", |s| {
                     s.template.as_mut().unwrap().platform_config = Some(prost_types::Struct {
@@ -1423,6 +1432,7 @@ mod tests {
                 }),
             ),
             (
+                Code::FailedPrecondition,
                 "run_as_user is 1000",
                 sandbox("img@sha256:abc", |s| {
                     s.workload_identity = Some(WorkloadIdentityRequest {
@@ -1432,6 +1442,7 @@ mod tests {
                 }),
             ),
             (
+                Code::FailedPrecondition,
                 "run_as_group is 1000",
                 sandbox("img@sha256:abc", |s| {
                     s.workload_identity = Some(WorkloadIdentityRequest {
@@ -1441,6 +1452,7 @@ mod tests {
                 }),
             ),
             (
+                Code::FailedPrecondition,
                 "resources.requests.cpu",
                 sandbox("img@sha256:abc", |s| {
                     s.template.as_mut().unwrap().resources = Some(DriverResourceRequirements {
@@ -1451,6 +1463,7 @@ mod tests {
                 }),
             ),
             (
+                Code::FailedPrecondition,
                 "resources.requests.memory",
                 sandbox("img@sha256:abc", |s| {
                     s.template.as_mut().unwrap().resources = Some(DriverResourceRequirements {
@@ -1461,6 +1474,7 @@ mod tests {
             ),
         ] {
             let status = validate_substrate_sandbox(&sb, &config).unwrap_err();
+            assert_eq!(status.code(), code, "{what}: {status}");
             assert!(status.message().contains(what), "{what}: {status}");
         }
     }
