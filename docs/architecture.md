@@ -504,9 +504,10 @@ resume from the Substrate side of a stopped sandbox boots the micro-VM, and
 its agents get no launch: the driver answers 404 while no start of the actor
 is under way. Substrate ends that resume when its wakeup probes time out,
 120 s later, and the actor is `CRASHED`. The gateway shows Stopped the whole
-time, and its next `start` reverts the actor and boots it. Known from the
-code, not tested: a gateway `start` while such a resume is in flight gets
-`ABORTED` from Substrate, which holds a lease on the actor for the resume.
+time, and its next `start` reverts the actor and boots it. A gateway `start`
+while such a resume is in flight gets `ABORTED` from Substrate, which holds
+a lease on the actor for the resume. The gateway then shows Starting, and
+Error when the resume ends. A `stop` and a `start` boot the sandbox.
 
 ## Sequences
 
