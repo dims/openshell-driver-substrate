@@ -51,8 +51,7 @@ fn signal(pid: Pid, signal: libc::c_int) {
     unsafe { libc::kill(pid, signal) };
 }
 
-/// End `child`: SIGTERM, and SIGKILL after `grace`. Then process 1 ends each
-/// other process of its container, so nothing of the child stays.
+/// End `child`: SIGTERM, and SIGKILL after `grace`.
 pub fn stop(child: Pid, grace: Duration) {
     signal(child, libc::SIGTERM);
     let limit = Instant::now() + grace;
@@ -65,6 +64,11 @@ pub fn stop(child: Pid, grace: Duration) {
         }
         std::thread::sleep(POLL);
     }
+}
+
+/// Process 1 ends each other process of its container, so nothing of a
+/// child that is gone stays.
+pub fn sweep() {
     if std::process::id() == 1 {
         signal(-1, libc::SIGKILL);
         // SAFETY: waitpid with no status. It blocks until a child ends and
