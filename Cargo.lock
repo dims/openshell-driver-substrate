@@ -2142,6 +2142,7 @@ dependencies = [
  "prost-reflect",
  "prost-types",
  "protoc-bin-vendored",
+ "rcgen",
  "reqwest",
  "serde",
  "serde_json",
@@ -2156,6 +2157,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tonic-reflection",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]

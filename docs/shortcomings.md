@@ -305,10 +305,10 @@ upstream and what to fix first here.
    driver's sequences against an in-memory Substrate, `src/fake.rs`), fmt,
    clippy, shellcheck and `py_compile`
    (`.github/workflows/ci.yml`).
-2. **Untested in the unit tests:** the launch handler (401, 403, 204, 200,
-   the generation and uid checks), `ActorJwtVerifier`, the per-actor lock,
-   and all of `launcher.py`. The sequence tests build bundles through
-   `src/bundle.rs` but read only the generation and the uid.
+2. **Untested in the unit tests:** the verifier's later fetches of the key
+   set (for an unknown key after 10 s, for any key after 300 s), the
+   per-actor lock, and all of `launcher.py`. The sequence tests build
+   bundles through `src/bundle.rs` but read only the generation and the uid.
 3. **The gateway path runs only by hand.** `harness/scripts/gateway-test.sh`
    drives two sandboxes start to finish, a resume behind a stop, a gateway
    pod restart and a worker's death included, and `harness/scripts/soak.sh`
