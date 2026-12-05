@@ -10,8 +10,9 @@
 //! another holder of the actor's token cannot read the answer. Each reader of
 //! a template has that key, and the holder of either key of a box can make
 //! it. So the inner box is to a key that the agent makes for the question:
-//! the agent takes an answer from the driver only, and to that question
-//! only.
+//! the agent takes an answer from the driver only, and only one that the
+//! driver made for that key. The question is in no box, and it can change on
+//! its way to the driver.
 
 use std::collections::BTreeMap;
 use std::fmt;
