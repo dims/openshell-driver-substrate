@@ -172,10 +172,11 @@ upstream and what to fix first here.
    atespace every 2 s and diffs; cost grows with the atespace, a change
    reaches the gateway up to 2 s plus one list later, and a `ListActors` that
    keeps failing is a warning in the log and silence to the gateway.
-5. **No deadlines on Control RPCs.** `control_client` holds the channel lock
-   across the dial and sets no connect or request timeout; `ensure_ready`'s
-   polls are unbounded inside its loop. A hung `ate-api-server` pins every
-   driver RPC, the watch task and every gateway lifecycle call.
+5. **No deadlines on Control RPCs.** `ApiControl::client` (`src/control.rs`)
+   holds the channel lock across the dial and sets no connect or request
+   timeout; `ensure_ready`'s polls are unbounded inside its loop. A hung
+   `ate-api-server` pins every driver RPC, the watch task and every gateway
+   lifecycle call.
 6. **Long polls fan out.** One open connection per running sandbox, renewed
    every 20 s; every bundle write wakes every poller; the golden actor of
    every template polls too. A launcher restored in the middle of a poll can
@@ -302,12 +303,14 @@ upstream and what to fix first here.
 
 ## Tests
 
-1. **CI runs no cluster.** `cargo test --lib` (29 pure tests), fmt, clippy,
-   the proto diff, shellcheck and `py_compile` (`.github/workflows/ci.yml`).
-2. **Untested in the unit tests:** `src/bundle.rs`, the launch handler
-   (401, 403, 204, 200, the generation and uid checks), `ActorJwtVerifier`,
-   the watch loop around its diff, `suspend_again` and the per-actor lock, `checkpoint`'s
-   revert of a crashed actor, the create sequence, and all of `launcher.py`.
+1. **CI runs no cluster.** `cargo test --lib` (45 tests; `src/sequences.rs`
+   runs the driver's sequences against an in-memory Substrate,
+   `src/fake.rs`), fmt, clippy, shellcheck and `py_compile`
+   (`.github/workflows/ci.yml`).
+2. **Untested in the unit tests:** the launch handler (401, 403, 204, 200,
+   the generation and uid checks), `ActorJwtVerifier`, the per-actor lock,
+   and all of `launcher.py`. The sequence tests build bundles through
+   `src/bundle.rs` but read only the generation and the uid.
 3. **The gateway path runs only by hand.** `harness/scripts/gateway-test.sh`
    drives two sandboxes start to finish, a resume behind a stop, a gateway
    pod restart and a worker's death included, and `harness/scripts/soak.sh`

@@ -13,7 +13,6 @@
 //! wiring it in is gateway configuration, not a source change.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,42 +31,9 @@ use openshell_core::proto::compute::v1::{
 };
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_stream::{Stream, wrappers::ReceiverStream};
-use tonic::metadata::MetadataValue;
-use tonic::service::{Interceptor, interceptor::InterceptedService};
-use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status};
 
-/// Tonic interceptor that injects `Authorization: Bearer <jwt>` on every
-/// outbound RPC. A `None` token makes the interceptor a no-op, so the same
-/// type covers both the authenticated and the plaintext-dev path.
-#[derive(Clone)]
-pub struct AuthInterceptor {
-    bearer: Option<Arc<String>>,
-}
-
-impl std::fmt::Debug for AuthInterceptor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuthInterceptor")
-            .field("bearer", &self.bearer.as_ref().map(|_| "<redacted>"))
-            .finish()
-    }
-}
-
-impl Interceptor for AuthInterceptor {
-    fn call(&mut self, mut req: Request<()>) -> Result<Request<()>, Status> {
-        if let Some(token) = self.bearer.as_deref() {
-            let header: MetadataValue<_> = format!("Bearer {token}")
-                .parse()
-                .map_err(|_| Status::internal("bearer token is not a valid HTTP header"))?;
-            req.metadata_mut().insert("authorization", header);
-        }
-        Ok(req)
-    }
-}
-
-/// Concrete client type used by every `ateapi.Control` call site.
-pub type ControlClient =
-    ateapi::control_client::ControlClient<InterceptedService<Channel, AuthInterceptor>>;
+pub use control::{ApiConfig, ApiControl, Control};
 
 /// Poll interval for the synthetic `watch_sandboxes` stream. `ateapi.Control`
 /// has no streaming watch RPC, so the driver materialises one by diffing
@@ -106,8 +72,13 @@ pub mod ateapi {
 
 pub mod bundle;
 pub mod configfile;
+pub mod control;
+#[cfg(test)]
+mod fake;
 pub mod fragment;
 pub mod launch;
+#[cfg(test)]
+mod sequences;
 pub mod template;
 
 const DRIVER_NAME: &str = "substrate";
@@ -116,9 +87,6 @@ const DRIVER_NAME: &str = "substrate";
 /// flags / env vars in `main.rs`.
 #[derive(Debug, Clone)]
 pub struct SubstrateComputeConfig {
-    /// gRPC endpoint of Substrate's `ate-api-server` (e.g.
-    /// `127.0.0.1:8080` when port-forwarded).
-    pub api_endpoint: String,
     /// Substrate atespace every Actor and ActorTemplate is created in.
     /// A single shared atespace is enough for a first-class driver: the
     /// `ComputeDriver` trait only carries workspace identity on
@@ -135,22 +103,6 @@ pub struct SubstrateComputeConfig {
     /// How long to wait for a synthesized `ActorTemplate` to reach a
     /// golden snapshot before giving up.
     pub template_ready_timeout_secs: u64,
-    /// Path to the CA bundle used to verify `ate-api-server`'s
-    /// certificate. Set to dial `https://`; unset dials plaintext
-    /// (development only).
-    pub api_tls_ca_path: Option<std::path::PathBuf>,
-    /// Optional mTLS client certificate. Pair with `api_client_key_path`.
-    pub api_client_cert_path: Option<std::path::PathBuf>,
-    /// Optional mTLS client private key.
-    pub api_client_key_path: Option<std::path::PathBuf>,
-    /// Optional TLS server-name override for the `ate-api-server`
-    /// certificate. Derived from `api_endpoint`'s host when unset.
-    pub api_tls_server_name: Option<String>,
-    /// Path to a bearer token file (e.g. a projected Kubernetes
-    /// ServiceAccount token), read each time a client is built, so rotated
-    /// tokens are picked up without a driver restart. Unset disables
-    /// bearer auth.
-    pub api_bearer_token_path: Option<std::path::PathBuf>,
     /// The ActorTemplate fragment from the configuration file: the
     /// containers, volumes, resources and snapshot config every sandbox
     /// gets.
@@ -167,7 +119,6 @@ pub struct SubstrateComputeConfig {
 impl Default for SubstrateComputeConfig {
     fn default() -> Self {
         Self {
-            api_endpoint: String::from("127.0.0.1:8080"),
             atespace: String::from("default"),
             worker_selector: BTreeMap::from([(
                 String::from("workload"),
@@ -176,11 +127,6 @@ impl Default for SubstrateComputeConfig {
             default_cpu_millicores: 1000,
             default_memory_bytes: 1 << 30,
             template_ready_timeout_secs: 180,
-            api_tls_ca_path: None,
-            api_client_cert_path: None,
-            api_client_key_path: None,
-            api_tls_server_name: None,
-            api_bearer_token_path: None,
             template_fragment: template::Fragment::default(),
             egress_rules: Vec::new(),
             gateway: launch::Gateway::default(),
@@ -242,13 +188,11 @@ impl From<SubstrateDriverError> for Status {
     }
 }
 
-/// Driver entry point. Holds the resolved config and a lazily-connected
-/// `ateapi.Control` client (tonic's `Channel` is cheap to clone and
-/// multiplexes RPCs, so it is dialed once and reused).
+/// Driver entry point.
 #[derive(Clone)]
 pub struct SubstrateComputeDriver {
     config: Arc<SubstrateComputeConfig>,
-    channel: Arc<Mutex<Option<Channel>>>,
+    control: Arc<dyn Control>,
     /// Where the launch endpoint reads from.
     bundles: Arc<launch::BundleStore>,
     /// The actors the gateway stopped or suspended, marked before the
@@ -276,10 +220,14 @@ impl std::fmt::Debug for SubstrateComputeDriver {
 
 impl SubstrateComputeDriver {
     #[must_use]
-    pub fn new(config: SubstrateComputeConfig, bundles: Arc<launch::BundleStore>) -> Self {
+    pub fn new(
+        config: SubstrateComputeConfig,
+        control: Arc<dyn Control>,
+        bundles: Arc<launch::BundleStore>,
+    ) -> Self {
         Self {
             config: Arc::new(config),
-            channel: Arc::new(Mutex::new(None)),
+            control,
             stopped: Arc::new(std::sync::Mutex::new(bundles.stopped().clone())),
             bundles,
             locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -344,153 +292,6 @@ impl SubstrateComputeDriver {
             .map_err(|e| Status::internal(format!("storing the bundle of {name}: {e}")))
     }
 
-    /// Dial (or reuse) the `ate-api-server` channel and return a fresh
-    /// `Control` client. Callers get a new client handle per call because
-    /// tonic clients hold an exclusive `&mut` to the channel during an
-    /// RPC; cloning the channel itself is cheap.
-    pub async fn control_client(&self) -> Result<ControlClient, SubstrateDriverError> {
-        let auth = self.load_auth_interceptor().await?;
-
-        {
-            let guard = self.channel.lock().await;
-            if let Some(ch) = guard.as_ref() {
-                return Ok(ateapi::control_client::ControlClient::with_interceptor(
-                    ch.clone(),
-                    auth,
-                ));
-            }
-        }
-
-        let mut guard = self.channel.lock().await;
-        if let Some(ch) = guard.as_ref() {
-            return Ok(ateapi::control_client::ControlClient::with_interceptor(
-                ch.clone(),
-                auth,
-            ));
-        }
-
-        let endpoint_str = self.config.api_endpoint.clone();
-        let tls = self.load_tls_config().await?;
-        let scheme = if tls.is_some() { "https" } else { "http" };
-        let endpoint = format!("{scheme}://{endpoint_str}");
-        let mut ep = Endpoint::from_shared(endpoint).map_err(|source| {
-            SubstrateDriverError::InvalidEndpoint {
-                endpoint: endpoint_str.clone(),
-                source,
-            }
-        })?;
-        if let Some(tls_cfg) = tls {
-            ep = ep
-                .tls_config(tls_cfg)
-                .map_err(|source| SubstrateDriverError::Connect {
-                    endpoint: endpoint_str.clone(),
-                    source,
-                })?;
-        }
-        let channel = ep
-            .connect()
-            .await
-            .map_err(|source| SubstrateDriverError::Connect {
-                endpoint: endpoint_str,
-                source,
-            })?;
-
-        let client = ateapi::control_client::ControlClient::with_interceptor(channel.clone(), auth);
-        *guard = Some(channel);
-        Ok(client)
-    }
-
-    async fn load_auth_interceptor(&self) -> Result<AuthInterceptor, SubstrateDriverError> {
-        let Some(path) = self.config.api_bearer_token_path.as_ref() else {
-            return Ok(AuthInterceptor { bearer: None });
-        };
-        let raw = tokio::fs::read_to_string(path).await.map_err(|source| {
-            SubstrateDriverError::CredentialFile {
-                path: path.display().to_string(),
-                source,
-            }
-        })?;
-        // Kubernetes projected SA tokens carry a trailing newline that
-        // bearer-token validators reject; strip it once here.
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(SubstrateDriverError::CredentialFile {
-                path: path.display().to_string(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "bearer token file is empty",
-                ),
-            });
-        }
-        Ok(AuthInterceptor {
-            bearer: Some(Arc::new(trimmed.to_string())),
-        })
-    }
-
-    async fn load_tls_config(
-        &self,
-    ) -> Result<Option<tonic::transport::ClientTlsConfig>, SubstrateDriverError> {
-        let cfg = &self.config;
-        let Some(ca_path) = cfg.api_tls_ca_path.as_ref() else {
-            if cfg.api_client_cert_path.is_some()
-                || cfg.api_client_key_path.is_some()
-                || cfg.api_tls_server_name.is_some()
-            {
-                return Err(SubstrateDriverError::CredentialFile {
-                    path: String::from("api_tls_ca_path"),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "a client certificate or a TLS server name needs api_tls_ca_path; without it the driver dials plaintext",
-                    ),
-                });
-            }
-            return Ok(None);
-        };
-        let ca_pem = tokio::fs::read(ca_path).await.map_err(|source| {
-            SubstrateDriverError::CredentialFile {
-                path: ca_path.display().to_string(),
-                source,
-            }
-        })?;
-        let mut tls = tonic::transport::ClientTlsConfig::new()
-            .ca_certificate(tonic::transport::Certificate::from_pem(ca_pem));
-
-        match (
-            cfg.api_client_cert_path.as_ref(),
-            cfg.api_client_key_path.as_ref(),
-        ) {
-            (Some(cert), Some(key)) => {
-                let cert_pem = tokio::fs::read(cert).await.map_err(|source| {
-                    SubstrateDriverError::CredentialFile {
-                        path: cert.display().to_string(),
-                        source,
-                    }
-                })?;
-                let key_pem = tokio::fs::read(key).await.map_err(|source| {
-                    SubstrateDriverError::CredentialFile {
-                        path: key.display().to_string(),
-                        source,
-                    }
-                })?;
-                tls = tls.identity(tonic::transport::Identity::from_pem(cert_pem, key_pem));
-            }
-            (Some(_), None) | (None, Some(_)) => {
-                return Err(SubstrateDriverError::CredentialFile {
-                    path: String::from("api_client_cert_path + api_client_key_path"),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "both mTLS client cert and key must be set together",
-                    ),
-                });
-            }
-            (None, None) => {}
-        }
-        if let Some(name) = cfg.api_tls_server_name.as_deref() {
-            tls = tls.domain_name(name);
-        }
-        Ok(Some(tls))
-    }
-
     /// Stop and suspend both end with the actor SUSPENDED and its snapshot
     /// in durable storage. A CRASHED actor cannot be checkpointed; RevertActor
     /// puts it back at its last snapshot instead, which is the gateway's
@@ -499,30 +300,29 @@ impl SubstrateComputeDriver {
     async fn checkpoint(&self, actor_name: String) -> Result<(), Status> {
         let lock = self.actor_lock(&actor_name);
         let _held = lock.lock().await;
-        let mut client = self.control_client().await?;
         let actor = ateapi::ObjectRef {
             atespace: self.config.atespace.clone(),
             name: actor_name,
         };
-        let state = client
+        let state = self
+            .control
             .get_actor(ateapi::GetActorRequest {
                 actor: Some(actor.clone()),
             })
             .await?
-            .into_inner()
             .status
             .unwrap_or_default()
             .state();
         self.mark_stopped(&actor.name, true)?;
         if state == ateapi::ActorState::Crashed {
-            client
+            self.control
                 .revert_actor(ateapi::RevertActorRequest {
                     actor: Some(actor.clone()),
                     ..Default::default()
                 })
                 .await?;
         } else {
-            client
+            self.control
                 .suspend_actor(ateapi::SuspendActorRequest {
                     actor: Some(actor.clone()),
                     options: Some(ateapi::SuspendOptions {
@@ -544,27 +344,24 @@ impl SubstrateComputeDriver {
         if !self.stopped_set().contains(&name) {
             return;
         }
-        let Ok(mut client) = self.control_client().await else {
-            return;
-        };
         let actor = ateapi::ObjectRef {
             atespace: self.config.atespace.clone(),
             name: name.clone(),
         };
-        let running = client
+        let running = self
+            .control
             .get_actor(ateapi::GetActorRequest {
                 actor: Some(actor.clone()),
             })
             .await
-            .map(|a| {
-                a.into_inner().status.unwrap_or_default().state() == ateapi::ActorState::Running
-            })
+            .map(|a| a.status.unwrap_or_default().state() == ateapi::ActorState::Running)
             .unwrap_or(false);
         if !running {
             return;
         }
         tracing::info!(%name, "actor resumed behind the gateway's stop; suspending it again");
-        if let Err(status) = client
+        if let Err(status) = self
+            .control
             .suspend_actor(ateapi::SuspendActorRequest {
                 actor: Some(actor),
                 options: Some(ateapi::SuspendOptions {
@@ -581,8 +378,7 @@ impl SubstrateComputeDriver {
     /// Drop the bundles and marks of actors that no longer exist: a delete the
     /// driver did not see through, or a cluster rebuilt under the same store.
     pub async fn reap_orphan_bundles(&self) -> Result<usize, Status> {
-        let mut client = self.control_client().await?;
-        let live: HashSet<String> = list_driver_actors(&mut client, &self.config.atespace)
+        let live: HashSet<String> = list_driver_actors(&*self.control, &self.config.atespace)
             .await?
             .into_iter()
             .filter_map(|a| a.metadata.map(|m| m.name))
@@ -780,12 +576,8 @@ fn actor_state_conditions(
 }
 
 /// The uid of the actor as Substrate has it now.
-async fn actor_uid(
-    client: &mut ControlClient,
-    atespace: &str,
-    name: &str,
-) -> Result<String, Status> {
-    Ok(client
+async fn actor_uid(control: &dyn Control, atespace: &str, name: &str) -> Result<String, Status> {
+    Ok(control
         .get_actor(ateapi::GetActorRequest {
             actor: Some(ateapi::ObjectRef {
                 atespace: atespace.to_string(),
@@ -793,7 +585,6 @@ async fn actor_uid(
             }),
         })
         .await?
-        .into_inner()
         .metadata
         .map(|m| m.uid)
         .unwrap_or_default())
@@ -909,33 +700,18 @@ async fn sleep_or_closed<T>(tx: &mpsc::Sender<T>) -> bool {
     }
 }
 
-type ListPage<'a> =
-    Pin<Box<dyn Future<Output = Result<ateapi::ListActorsResponse, Status>> + Send + 'a>>;
-
-/// The one `ateapi.Control` call the page walk needs, so the walk can be
-/// tested without a server.
-trait ListActors {
-    fn list_actors_page(&mut self, req: ateapi::ListActorsRequest) -> ListPage<'_>;
-}
-
-impl ListActors for ControlClient {
-    fn list_actors_page(&mut self, req: ateapi::ListActorsRequest) -> ListPage<'_> {
-        Box::pin(async move { self.list_actors(req).await.map(Response::into_inner) })
-    }
-}
-
 /// Every actor in one atespace. `ListActors` pages at the server's cap and
 /// may return an empty page with a continuation token, so it is walked to
 /// the end.
 async fn list_atespace_actors(
-    client: &mut impl ListActors,
+    control: &dyn Control,
     atespace: &str,
 ) -> Result<Vec<ateapi::Actor>, Status> {
     let mut actors = Vec::new();
     let mut page_token = String::new();
     loop {
-        let resp = client
-            .list_actors_page(ateapi::ListActorsRequest {
+        let resp = control
+            .list_actors(ateapi::ListActorsRequest {
                 atespace: atespace.to_string(),
                 options: Some(ateapi::ListOptions {
                     page_size: LIST_PAGE_SIZE,
@@ -955,10 +731,10 @@ async fn list_atespace_actors(
 /// a golden snapshot takes, the reconciler's golden actor too. The gateway
 /// drops an id it does not know.
 async fn list_driver_actors(
-    client: &mut impl ListActors,
+    control: &dyn Control,
     atespace: &str,
 ) -> Result<Vec<ateapi::Actor>, Status> {
-    let mut actors = list_atespace_actors(client, atespace).await?;
+    let mut actors = list_atespace_actors(control, atespace).await?;
     actors.retain(|a| {
         a.actor_template
             .as_ref()
@@ -1051,8 +827,8 @@ impl ComputeDriver for SubstrateComputeDriver {
     ) -> Result<Response<GetSandboxResponse>, Status> {
         let req = request.into_inner();
         let actor_name = require_actor_name(&req.sandbox_id, &req.name)?;
-        let mut client = self.control_client().await?;
-        let actor = client
+        let actor = self
+            .control
             .get_actor(ateapi::GetActorRequest {
                 actor: Some(ateapi::ObjectRef {
                     atespace: self.config.atespace.clone(),
@@ -1066,8 +842,7 @@ impl ComputeDriver for SubstrateComputeDriver {
                 } else {
                     status
                 }
-            })?
-            .into_inner();
+            })?;
 
         Ok(Response::new(GetSandboxResponse {
             sandbox: Some(actor_to_driver_sandbox(
@@ -1082,8 +857,7 @@ impl ComputeDriver for SubstrateComputeDriver {
         &self,
         _request: Request<ListSandboxesRequest>,
     ) -> Result<Response<ListSandboxesResponse>, Status> {
-        let mut client = self.control_client().await?;
-        let actors = list_driver_actors(&mut client, &self.config.atespace).await?;
+        let actors = list_driver_actors(&*self.control, &self.config.atespace).await?;
         let names = self.names().await;
         let stopped = self.stopped_set();
         let sandboxes = actors
@@ -1114,22 +888,16 @@ impl ComputeDriver for SubstrateComputeDriver {
         let template_name =
             template::name_for(&sandbox, &self.config).map_err(SubstrateDriverError::from)?;
 
-        let mut client = self.control_client().await?;
-        template::ensure_ready(
-            &mut client,
-            &template_name,
-            &atespace,
-            &sandbox,
-            &self.config,
-        )
-        .await
-        .map_err(SubstrateDriverError::from)?;
+        let control = &*self.control;
+        template::ensure_ready(control, &template_name, &atespace, &sandbox, &self.config)
+            .await
+            .map_err(SubstrateDriverError::from)?;
 
         let actor_ref = ateapi::ObjectRef {
             atespace: atespace.clone(),
             name: actor_name.clone(),
         };
-        match client
+        match control
             .create_actor(ateapi::CreateActorRequest {
                 actor: Some(ateapi::Actor {
                     metadata: Some(ateapi::ResourceMetadata {
@@ -1146,17 +914,16 @@ impl ComputeDriver for SubstrateComputeDriver {
             })
             .await
         {
-            Ok(_) => {}
+            Ok(()) => {}
             // A retried create finds its actor already there, and resuming it
             // is still the right next step. An actor of another template is
             // somebody else's.
             Err(status) if status.code() == tonic::Code::AlreadyExists => {
-                let actor = client
+                let actor = control
                     .get_actor(ateapi::GetActorRequest {
                         actor: Some(actor_ref.clone()),
                     })
-                    .await?
-                    .into_inner();
+                    .await?;
                 let existing = actor.actor_template.map(|t| t.name).unwrap_or_default();
                 if existing != template_name {
                     return Err(Status::already_exists(format!(
@@ -1166,10 +933,10 @@ impl ComputeDriver for SubstrateComputeDriver {
             }
             Err(status) => return Err(status),
         }
-        let actor_uid = actor_uid(&mut client, &atespace, &actor_name).await?;
+        let actor_uid = actor_uid(control, &atespace, &actor_name).await?;
         // Before the first resume: the egress caches a missing policy.
         if !self.config.egress_rules.is_empty() {
-            match client
+            match control
                 .create_actor_egress_policy(ateapi::CreateActorEgressPolicyRequest {
                     actor: Some(actor_ref.clone()),
                     egress_policy: Some(ateapi::EgressPolicy {
@@ -1183,7 +950,7 @@ impl ComputeDriver for SubstrateComputeDriver {
                 })
                 .await
             {
-                Ok(_) => {}
+                Ok(()) => {}
                 Err(status) if status.code() == tonic::Code::AlreadyExists => {}
                 Err(status) => return Err(status),
             }
@@ -1191,7 +958,7 @@ impl ComputeDriver for SubstrateComputeDriver {
         self.store_bundle(&actor_name, &sandbox, &launch_authentication, &actor_uid)
             .await?;
         self.mark_stopped(&actor_name, false)?;
-        client
+        control
             .resume_actor(ateapi::ResumeActorRequest {
                 actor: Some(actor_ref),
                 ..Default::default()
@@ -1217,14 +984,14 @@ impl ComputeDriver for SubstrateComputeDriver {
         require_launch_authentication(launch_authentication)?;
         let lock = self.actor_lock(&actor_name);
         let _held = lock.lock().await;
-        let mut client = self.control_client().await?;
         if let Some(sandbox) = &req.sandbox {
-            let uid = actor_uid(&mut client, &self.config.atespace, &actor_name).await?;
+            let uid = actor_uid(&*self.control, &self.config.atespace, &actor_name).await?;
             self.store_bundle(&actor_name, sandbox, launch_authentication, &uid)
                 .await?;
         }
         self.mark_stopped(&actor_name, false)?;
-        let resumed = client
+        let resumed = self
+            .control
             .resume_actor(ateapi::ResumeActorRequest {
                 actor: Some(ateapi::ObjectRef {
                     atespace: self.config.atespace.clone(),
@@ -1268,10 +1035,10 @@ impl ComputeDriver for SubstrateComputeDriver {
         // Before the delete, so the poll that finds the actor gone already
         // knows the sandbox. No watch loop is an error to ignore.
         let _ = self.deleting.send(actor_name.clone());
-        let mut client = self.control_client().await?;
         // Substrate deletes a running or a suspended actor alike. The
         // template stays: other actors may share it.
-        let result = client
+        let result = self
+            .control
             .delete_actor(ateapi::DeleteActorRequest {
                 actor: Some(ateapi::ObjectRef {
                     atespace: self.config.atespace.clone(),
@@ -1281,7 +1048,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             })
             .await;
         let deleted = match result {
-            Ok(_) => true,
+            Ok(()) => true,
             Err(status) if status.code() == tonic::Code::NotFound => false,
             Err(other) => return Err(other),
         };
@@ -1303,30 +1070,16 @@ impl ComputeDriver for SubstrateComputeDriver {
         let driver = self.clone();
         tokio::spawn(async move {
             let atespace = driver.config.atespace.clone();
-            let mut client: Option<ControlClient> = None;
             let mut prior: HashMap<String, DriverSandbox> = HashMap::new();
             let mut deleting = driver.deleting.subscribe();
             loop {
                 if tx.is_closed() {
                     return;
                 }
-                // Dialed once, and again after a failed poll. A rebuilt client
-                // also picks up a rotated bearer token.
-                let c = match client.as_mut() {
-                    Some(c) => c,
-                    None => match driver.control_client().await {
-                        Ok(c) => client.insert(c),
-                        Err(err) => {
-                            let _ = tx.send(Err(Status::from(err))).await;
-                            return;
-                        }
-                    },
-                };
-                let actors = match list_driver_actors(c, &atespace).await {
+                let actors = match list_driver_actors(&*driver.control, &atespace).await {
                     Ok(actors) => actors,
                     Err(status) => {
                         tracing::warn!(?status, "ListActors poll failed; retrying");
-                        client = None;
                         if sleep_or_closed(&tx).await {
                             return;
                         }
@@ -1389,9 +1142,9 @@ impl ComputeDriver for SubstrateComputeDriver {
         &self,
         _request: Request<EnsureWorkspaceRequest>,
     ) -> Result<Response<EnsureWorkspaceResponse>, Status> {
-        let mut client = self.control_client().await?;
         // A token granted on the atespace alone may not create one; look first.
-        match client
+        match self
+            .control
             .get_atespace(ateapi::GetAtespaceRequest {
                 atespace: Some(ateapi::ObjectRef {
                     name: self.config.atespace.clone(),
@@ -1400,11 +1153,12 @@ impl ComputeDriver for SubstrateComputeDriver {
             })
             .await
         {
-            Ok(_) => return Ok(Response::new(EnsureWorkspaceResponse {})),
+            Ok(()) => return Ok(Response::new(EnsureWorkspaceResponse {})),
             Err(status) if status.code() == tonic::Code::NotFound => {}
             Err(status) => return Err(status),
         }
-        match client
+        match self
+            .control
             .create_atespace(ateapi::CreateAtespaceRequest {
                 atespace: Some(ateapi::Atespace {
                     metadata: Some(ateapi::ResourceMetadata {
@@ -1415,7 +1169,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             })
             .await
         {
-            Ok(_) => {}
+            Ok(()) => {}
             Err(status) if status.code() == tonic::Code::AlreadyExists => {}
             Err(status) => return Err(status),
         }
@@ -1435,95 +1189,16 @@ impl ComputeDriver for SubstrateComputeDriver {
 mod tests {
     use super::*;
 
-    /// A driver on an empty bundle store; the directory lives as long as it.
+    /// A driver on an empty bundle store and a fake Substrate; the directory
+    /// lives as long as it.
     fn driver(config: SubstrateComputeConfig) -> (tempfile::TempDir, SubstrateComputeDriver) {
         let dir = tempfile::tempdir().unwrap();
         let store = launch::BundleStore::open(dir.path().to_path_buf()).unwrap();
-        (dir, SubstrateComputeDriver::new(config, Arc::new(store)))
-    }
-
-    #[tokio::test]
-    async fn load_tls_config_none_when_unconfigured() {
-        let (_dir, driver) = driver(SubstrateComputeConfig::default());
-        assert!(driver.load_tls_config().await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn auth_interceptor_none_when_no_token_path() {
-        let (_dir, driver) = driver(SubstrateComputeConfig::default());
-        let interceptor = driver.load_auth_interceptor().await.unwrap();
-        assert!(interceptor.bearer.is_none());
-    }
-
-    #[tokio::test]
-    async fn auth_interceptor_reads_and_trims_token_from_file() {
-        use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
-        let token_path = dir.path().join("token");
-        let mut f = std::fs::File::create(&token_path).unwrap();
-        writeln!(f, "eyJhbGciOiJSUzI1NiJ9.payload.sig").unwrap();
-        let (_dir, driver) = driver(SubstrateComputeConfig {
-            api_bearer_token_path: Some(token_path),
-            ..Default::default()
-        });
-        let interceptor = driver.load_auth_interceptor().await.unwrap();
-        let token = interceptor.bearer.as_deref().unwrap();
-        assert_eq!(token, "eyJhbGciOiJSUzI1NiJ9.payload.sig");
-    }
-
-    #[tokio::test]
-    async fn auth_interceptor_rejects_empty_token_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let token_path = dir.path().join("token");
-        std::fs::write(&token_path, "   \n  \n").unwrap();
-        let (_dir, driver) = driver(SubstrateComputeConfig {
-            api_bearer_token_path: Some(token_path),
-            ..Default::default()
-        });
-        let err = driver.load_auth_interceptor().await.unwrap_err();
-        assert!(matches!(err, SubstrateDriverError::CredentialFile { .. }));
-    }
-
-    #[test]
-    fn auth_interceptor_injects_bearer_header() {
-        let mut interceptor = AuthInterceptor {
-            bearer: Some(Arc::new("xyz".to_string())),
-        };
-        let req = interceptor.call(Request::new(())).unwrap();
-        let value = req
-            .metadata()
-            .get("authorization")
-            .expect("authorization header present");
-        assert_eq!(value.to_str().unwrap(), "Bearer xyz");
-    }
-
-    #[test]
-    fn auth_interceptor_noop_when_token_absent() {
-        let mut interceptor = AuthInterceptor { bearer: None };
-        let req = interceptor.call(Request::new(())).unwrap();
-        assert!(req.metadata().get("authorization").is_none());
-    }
-
-    #[tokio::test]
-    async fn load_tls_config_rejects_tls_settings_without_a_ca() {
-        let (_dir, driver) = driver(SubstrateComputeConfig {
-            api_tls_server_name: Some("api.ate-system.svc".to_string()),
-            ..Default::default()
-        });
-        let err = driver.load_tls_config().await.unwrap_err();
-        assert!(matches!(err, SubstrateDriverError::CredentialFile { .. }));
-    }
-
-    #[tokio::test]
-    async fn load_tls_config_rejects_half_mtls_pair() {
-        let (_dir, driver) = driver(SubstrateComputeConfig {
-            api_tls_ca_path: Some("/nonexistent/ca.pem".into()),
-            api_client_cert_path: Some("/nonexistent/cert.pem".into()),
-            api_client_key_path: None,
-            ..Default::default()
-        });
-        let err = driver.load_tls_config().await.unwrap_err();
-        assert!(matches!(err, SubstrateDriverError::CredentialFile { .. }));
+        let control = Arc::new(fake::FakeControl::default());
+        (
+            dir,
+            SubstrateComputeDriver::new(config, control, Arc::new(store)),
+        )
     }
 
     #[test]
@@ -1717,24 +1392,6 @@ mod tests {
         }
     }
 
-    struct Pages {
-        pages: std::collections::VecDeque<ateapi::ListActorsResponse>,
-        seen: Vec<(String, i32, String)>,
-    }
-
-    impl ListActors for Pages {
-        fn list_actors_page(&mut self, req: ateapi::ListActorsRequest) -> ListPage<'_> {
-            let options = req.options.unwrap_or_default();
-            self.seen
-                .push((req.atespace, options.page_size, options.page_token));
-            let page = self
-                .pages
-                .pop_front()
-                .expect("more pages requested than exist");
-            Box::pin(async move { Ok(page) })
-        }
-    }
-
     #[test]
     fn watch_events_report_a_deleted_sandbox_no_poll_saw() {
         let listed = actor_to_driver_sandbox(&actor("listed"), &HashMap::new(), &HashSet::new());
@@ -1762,25 +1419,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_sandbox_names_the_sandbox_to_the_watch_loops() {
-        // Nothing listens on this port: the delete fails after the watch
-        // loops were told.
-        let (_dir, driver) = driver(SubstrateComputeConfig {
-            api_endpoint: "127.0.0.1:1".to_string(),
-            ..Default::default()
-        });
-        let mut deleting = driver.deleting.subscribe();
-        let result = driver
-            .delete_sandbox(Request::new(DeleteSandboxRequest {
-                sandbox_id: "s1".to_string(),
-                ..Default::default()
-            }))
-            .await;
-        assert!(result.is_err());
-        assert_eq!(deleting.try_recv().unwrap(), "s1");
-    }
-
-    #[tokio::test]
     async fn reap_orphans_removes_bundles_and_marks_of_missing_actors() {
         let dir = tempfile::tempdir().unwrap();
         let store = launch::BundleStore::open(dir.path().to_path_buf()).unwrap();
@@ -1795,43 +1433,5 @@ mod tests {
         assert!(store.get("kept").await.is_some() && store.get("gone").await.is_none());
         let reopened = launch::BundleStore::open(dir.path().to_path_buf()).unwrap();
         assert_eq!(reopened.stopped(), &HashSet::from(["kept".to_string()]));
-    }
-
-    #[tokio::test]
-    async fn list_atespace_actors_walks_every_page_and_scopes_the_atespace() {
-        let mut pages = Pages {
-            pages: vec![
-                ateapi::ListActorsResponse {
-                    actors: vec![actor("a")],
-                    next_page_token: "p2".to_string(),
-                },
-                // An empty page with a continuation token is legal.
-                ateapi::ListActorsResponse {
-                    actors: vec![],
-                    next_page_token: "p3".to_string(),
-                },
-                ateapi::ListActorsResponse {
-                    actors: vec![actor("b")],
-                    next_page_token: String::new(),
-                },
-            ]
-            .into(),
-            seen: Vec::new(),
-        };
-        let actors = list_atespace_actors(&mut pages, "ws").await.unwrap();
-
-        let names: Vec<&str> = actors
-            .iter()
-            .map(|a| a.metadata.as_ref().unwrap().name.as_str())
-            .collect();
-        assert_eq!(names, ["a", "b"]);
-        assert_eq!(
-            pages.seen,
-            [
-                ("ws".to_string(), LIST_PAGE_SIZE, String::new()),
-                ("ws".to_string(), LIST_PAGE_SIZE, "p2".to_string()),
-                ("ws".to_string(), LIST_PAGE_SIZE, "p3".to_string()),
-            ]
-        );
     }
 }

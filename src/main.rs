@@ -13,7 +13,7 @@ use std::sync::Arc;
 use clap::Parser;
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
 use openshell_driver_substrate::{
-    SubstrateComputeConfig, SubstrateComputeDriver, configfile, launch,
+    ApiConfig, ApiControl, SubstrateComputeConfig, SubstrateComputeDriver, configfile, launch,
 };
 
 #[derive(Parser)]
@@ -64,8 +64,8 @@ struct Args {
     #[arg(long, env = "SUBSTRATE_API_TLS_SERVER_NAME")]
     api_tls_server_name: Option<String>,
 
-    /// Bearer token file (e.g. a projected ServiceAccount token),
-    /// re-read on every reconnect.
+    /// Bearer token file (e.g. a projected ServiceAccount token), read for
+    /// every call.
     #[arg(long, env = "SUBSTRATE_API_BEARER_TOKEN_PATH")]
     api_bearer_token_path: Option<PathBuf>,
 
@@ -116,23 +116,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let launch_listener = tokio::net::TcpListener::bind(&loaded.launch.listen).await?;
     tracing::info!(listen = %loaded.launch.listen, "serving the launch endpoint");
 
+    let control = ApiControl::new(ApiConfig {
+        endpoint: args.api_endpoint,
+        tls_ca_path: args.api_tls_ca,
+        client_cert_path: args.api_tls_cert,
+        client_key_path: args.api_tls_key,
+        tls_server_name: args.api_tls_server_name,
+        bearer_token_path: args.api_bearer_token_path,
+    });
     let driver = SubstrateComputeDriver::new(
         SubstrateComputeConfig {
-            api_endpoint: args.api_endpoint,
             atespace: args.atespace,
             worker_selector,
             template_ready_timeout_secs: args.template_ready_timeout_secs,
-            api_tls_ca_path: args.api_tls_ca,
-            api_client_cert_path: args.api_tls_cert,
-            api_client_key_path: args.api_tls_key,
-            api_tls_server_name: args.api_tls_server_name,
-            api_bearer_token_path: args.api_bearer_token_path,
             template_fragment: loaded.template_fragment,
             egress_rules: loaded.egress_rules,
             gateway: loaded.gateway,
             default_image: loaded.default_image,
             ..Default::default()
         },
+        Arc::new(control),
         store,
     );
     match driver.reap_orphan_bundles().await {
