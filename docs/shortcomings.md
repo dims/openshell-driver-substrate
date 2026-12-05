@@ -37,10 +37,11 @@ upstream and what to fix first here.
 4. **No GPUs, no user namespaces.** `validate_substrate_sandbox` in
    `src/lib.rs` rejects both. Substrate's `Control` API has no GPU field to
    map a request to.
-5. **Spec fields dropped without a word:** the template's `labels`,
-   `agent_socket_path` and `platform_config` (the docker driver rejects the
-   last two), the spec's `sandbox_token`, `isolation_backend`, `tty` and
-   `await_main_process_attachment`. Resource requests are ignored and the
+5. **Spec fields dropped without a word:** the template's `labels`, the
+   spec's `sandbox_token`, `isolation_backend`, `tty` and
+   `await_main_process_attachment`. The template's `agent_socket_path` and
+   `platform_config` are refused by name, as the docker driver does.
+   Resource requests are ignored and the
    limits size the whole micro-VM, not a container.
 6. **No `openshell sandbox update`, `suspend` or `resume`.** The driver
    advertises no capability beside the compute contract. Without
