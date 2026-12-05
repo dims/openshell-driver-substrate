@@ -39,6 +39,14 @@ pub trait Control: Send + Sync {
         &self,
         req: ateapi::CreateActorEgressPolicyRequest,
     ) -> Result<(), Status>;
+    async fn get_actor_egress_policy(
+        &self,
+        req: ateapi::GetActorEgressPolicyRequest,
+    ) -> Result<ateapi::EgressPolicy, Status>;
+    async fn update_actor_egress_policy(
+        &self,
+        req: ateapi::UpdateActorEgressPolicyRequest,
+    ) -> Result<(), Status>;
     async fn get_actor(&self, req: ateapi::GetActorRequest) -> Result<ateapi::Actor, Status>;
     async fn list_actors(
         &self,
@@ -328,6 +336,33 @@ impl Control for ApiControl {
             self.store_deadline,
             "CreateActorEgressPolicy",
             client.create_actor_egress_policy(req),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn get_actor_egress_policy(
+        &self,
+        req: ateapi::GetActorEgressPolicyRequest,
+    ) -> Result<ateapi::EgressPolicy, Status> {
+        let mut client = self.client().await?;
+        within(
+            self.store_deadline,
+            "GetActorEgressPolicy",
+            client.get_actor_egress_policy(req),
+        )
+        .await
+    }
+
+    async fn update_actor_egress_policy(
+        &self,
+        req: ateapi::UpdateActorEgressPolicyRequest,
+    ) -> Result<(), Status> {
+        let mut client = self.client().await?;
+        within(
+            self.store_deadline,
+            "UpdateActorEgressPolicy",
+            client.update_actor_egress_policy(req),
         )
         .await?;
         Ok(())

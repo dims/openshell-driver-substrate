@@ -965,22 +965,38 @@ impl ComputeDriver for SubstrateComputeDriver {
         let actor_uid = actor_uid(control, &atespace, &actor_name).await?;
         // Before the first resume: the egress caches a missing policy.
         if !self.config.egress_rules.is_empty() {
+            let policy = |metadata| ateapi::EgressPolicy {
+                metadata: Some(metadata),
+                rules: self.config.egress_rules.clone(),
+            };
             match control
                 .create_actor_egress_policy(ateapi::CreateActorEgressPolicyRequest {
                     actor: Some(actor_ref.clone()),
-                    egress_policy: Some(ateapi::EgressPolicy {
-                        metadata: Some(ateapi::ResourceMetadata {
-                            atespace: atespace.clone(),
-                            name: "default".to_string(),
-                            ..Default::default()
-                        }),
-                        rules: self.config.egress_rules.clone(),
-                    }),
+                    egress_policy: Some(policy(ateapi::ResourceMetadata {
+                        atespace: atespace.clone(),
+                        name: "default".to_string(),
+                        ..Default::default()
+                    })),
                 })
                 .await
             {
                 Ok(()) => {}
-                Err(status) if status.code() == tonic::Code::AlreadyExists => {}
+                // A retried create: the policy of the first try gets the
+                // rules of this one. An update needs the uid and the version.
+                Err(status) if status.code() == tonic::Code::AlreadyExists => {
+                    let existing = control
+                        .get_actor_egress_policy(ateapi::GetActorEgressPolicyRequest {
+                            actor: Some(actor_ref.clone()),
+                            name: "default".to_string(),
+                        })
+                        .await?;
+                    control
+                        .update_actor_egress_policy(ateapi::UpdateActorEgressPolicyRequest {
+                            actor: Some(actor_ref.clone()),
+                            egress_policy: Some(policy(existing.metadata.unwrap_or_default())),
+                        })
+                        .await?;
+                }
                 Err(status) => return Err(status),
             }
         }

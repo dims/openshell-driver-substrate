@@ -221,11 +221,23 @@ async fn create_waits_for_the_golden_snapshot_then_makes_the_actor_and_the_polic
 }
 
 #[tokio::test]
-async fn create_again_resumes_its_actor_and_refuses_the_actor_of_another_template() {
+async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_actor_of_another_template()
+ {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.fake.take_calls();
-    f.create("s1").await.unwrap();
+
+    // The operator changed the egress rules between the two creates.
+    let rules = vec![ateapi::EgressRule::default(); 2];
+    let config = SubstrateComputeConfig {
+        egress_rules: rules.clone(),
+        ..config()
+    };
+    let driver = SubstrateComputeDriver::new(config, f.fake.clone(), f.store.clone());
+    let request = CreateSandboxRequest {
+        sandbox: Some(sandbox("s1")),
+    };
+    driver.create_sandbox(Request::new(request)).await.unwrap();
     let t = template_name();
     assert_eq!(
         f.fake.take_calls(),
@@ -236,9 +248,12 @@ async fn create_again_resumes_its_actor_and_refuses_the_actor_of_another_templat
             "GetActor s1".to_string(),
             "GetActor s1".to_string(),
             "CreateActorEgressPolicy s1".to_string(),
+            "GetActorEgressPolicy s1".to_string(),
+            "UpdateActorEgressPolicy s1".to_string(),
             "ResumeActor s1".to_string(),
         ]
     );
+    assert_eq!(f.fake.policy_rules("s1"), Some(rules));
 
     f.fake
         .add_actor("s2", "oshl-another", ActorState::Suspended);
