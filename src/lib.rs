@@ -701,12 +701,20 @@ fn validate_substrate_sandbox(
             "the substrate driver does not support template.platform_config",
         ));
     }
-    // Every bundle names this uid and gid. The image resolves a symbolic
-    // name, and the driver cannot read the image.
+    // Every bundle names this uid and gid, and the sandbox runs the workload
+    // as them whatever the policy says. The gateway takes workload_identity
+    // from the sandbox's own policy and then puts the effective policy in
+    // the spec, so a global policy shows only there.
     let identity = spec.workload_identity.as_ref();
+    let process = spec.policy.as_ref().and_then(|p| p.process.as_ref());
     for (field, selector) in [
         ("run_as_user", identity.map_or("", |i| i.user.trim())),
         ("run_as_group", identity.map_or("", |i| i.group.trim())),
+        ("run_as_user", process.map_or("", |p| p.run_as_user.trim())),
+        (
+            "run_as_group",
+            process.map_or("", |p| p.run_as_group.trim()),
+        ),
     ] {
         if selector
             .parse::<u32>()
@@ -1363,6 +1371,7 @@ mod tests {
             DriverResourceRequirements, DriverSandboxSpec, DriverSandboxTemplate,
             GpuResourceRequirements, ResourceRequirements, WorkloadIdentityRequest,
         };
+        use openshell_core::proto::sandbox::v1::{ProcessPolicy, SandboxPolicy};
         use tonic::Code;
         let config = SubstrateComputeConfig::default();
         let sandbox = |image: &str, edit: fn(&mut DriverSandboxSpec)| {
@@ -1380,7 +1389,7 @@ mod tests {
             }
         };
         assert!(validate_substrate_sandbox(&sandbox("img@sha256:abc", |_| {}), &config).is_ok());
-        // The gateway's default, and the uid of every bundle.
+        // The one name the gateway accepts, and the uid of every bundle.
         for selector in ["sandbox", "65532"] {
             let mut sb = sandbox("img@sha256:abc", |_| {});
             sb.spec.as_mut().unwrap().workload_identity = Some(WorkloadIdentityRequest {
@@ -1448,6 +1457,33 @@ mod tests {
                     s.workload_identity = Some(WorkloadIdentityRequest {
                         user: "65532".to_string(),
                         group: "1000".to_string(),
+                    })
+                }),
+            ),
+            // A global policy is in the spec's policy only.
+            (
+                Code::FailedPrecondition,
+                "run_as_user is 1000",
+                sandbox("img@sha256:abc", |s| {
+                    s.policy = Some(SandboxPolicy {
+                        process: Some(ProcessPolicy {
+                            run_as_user: "1000".to_string(),
+                            run_as_group: String::new(),
+                        }),
+                        ..Default::default()
+                    })
+                }),
+            ),
+            (
+                Code::FailedPrecondition,
+                "run_as_group is 1000",
+                sandbox("img@sha256:abc", |s| {
+                    s.policy = Some(SandboxPolicy {
+                        process: Some(ProcessPolicy {
+                            run_as_user: "sandbox".to_string(),
+                            run_as_group: "1000".to_string(),
+                        }),
+                        ..Default::default()
                     })
                 }),
             ),
