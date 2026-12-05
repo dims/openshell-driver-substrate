@@ -24,6 +24,9 @@ enum Holds {
     Generation(Manifest),
     /// Nothing yet.
     Wait,
+    /// No start is under way, and the agent has not the generation of the
+    /// last one: 404.
+    NoStart,
 }
 
 struct Driver {
@@ -51,28 +54,36 @@ impl Driver {
                     continue;
                 };
                 let request = Request::from_json(&body).unwrap();
-                let body = match &request {
-                    Request::Failed { .. } => Vec::new(),
-                    Request::Ask { have, key, .. } => {
-                        let reply = match now.lock().unwrap().clone() {
-                            Holds::Wait => Reply::Wait,
-                            Holds::Generation(manifest) => {
-                                if have.as_ref() == Some(&manifest.generation) {
-                                    Reply::Keep
-                                } else {
-                                    Reply::Run(manifest)
-                                }
-                            }
-                        };
+                let reply = match &request {
+                    Request::Failed { .. } => None,
+                    Request::Ask { have, .. } => match now.lock().unwrap().clone() {
+                        Holds::Wait => Some(Reply::Wait),
+                        Holds::Generation(manifest) => {
+                            Some(if have.as_ref() == Some(&manifest.generation) {
+                                Reply::Keep
+                            } else {
+                                Reply::Run(manifest)
+                            })
+                        }
+                        Holds::NoStart => None,
+                    },
+                };
+                let (status, body) = match (&request, reply) {
+                    (Request::Ask { key, .. }, Some(reply)) => {
                         let from = if *forged.lock().unwrap() {
                             SecretKey::generate()
                         } else {
                             own.clone()
                         };
-                        wire::seal(&reply, key, &from)
+                        ("200 OK", wire::seal(&reply, key, &from))
                     }
+                    (Request::Ask { .. }, None) => ("404 Not Found", Vec::new()),
+                    (Request::Failed { .. }, _) => ("200 OK", Vec::new()),
                 };
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
                 stream.write_all(head.as_bytes()).unwrap();
                 stream.write_all(&body).unwrap();
                 // The test is over when nothing takes the request.
@@ -193,6 +204,19 @@ impl Agent {
     /// Ask as Substrate does at a wakeup: until the first 200.
     fn wake(&self) {
         until("the probe gets 200", || self.probe() == Some(200));
+    }
+
+    /// The next request to the driver in a wakeup that gets no 200.
+    fn waking(&self, driver: &Driver) -> Request {
+        let begin = Instant::now();
+        loop {
+            if let Ok(request) = driver.requests.try_recv() {
+                return request;
+            }
+            assert!(begin.elapsed() < LIMIT, "the agent sends a request");
+            assert_ne!(self.probe(), Some(200));
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn manifest(&self, generation: &str) -> Manifest {
@@ -375,14 +399,16 @@ fn a_child_that_ends_in_a_wakeup_is_reported_before_the_next_question() {
 
     // A wakeup that does not end: the agent opens no reply.
     *driver.forges.lock().unwrap() = true;
-    assert_eq!(agent.probe(), Some(503));
-    until("the agent asks in the wakeup", || {
-        driver.next_have().as_deref() == Some("1")
-    });
+    while driver.requests.try_recv().is_ok() {}
+    let have = |request| match request {
+        Request::Ask { have, .. } => have,
+        other => panic!("{other:?} is no question"),
+    };
+    assert_eq!(have(agent.waking(&driver)).as_deref(), Some("1"));
     // SAFETY: kill takes two integers.
     unsafe { libc::kill(child, libc::SIGKILL) };
     let after = loop {
-        match driver.next() {
+        match agent.waking(&driver) {
             Request::Ask { have: Some(_), .. } => {}
             other => break other,
         }
@@ -395,6 +421,34 @@ fn a_child_that_ends_in_a_wakeup_is_reported_before_the_next_question() {
             text: "the child ended (signal: 9 (SIGKILL))".to_string(),
         }
     );
+    assert_eq!(have(agent.waking(&driver)), None);
+}
+
+#[test]
+fn a_question_that_fails_waits_for_the_next_request() {
+    let driver = Driver::start(Holds::Wait);
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    driver.hold(Holds::Generation(agent.manifest("1")));
+    agent.wake();
+    let child = agent.running("1");
+    // SAFETY: kill takes two integers.
+    unsafe { libc::kill(child, libc::SIGKILL) };
+    until("the report comes", || {
+        matches!(driver.next(), Request::Failed { .. })
+    });
+
+    // One request that no wakeup sent, and the driver refuses the question.
+    driver.hold(Holds::NoStart);
+    assert_eq!(agent.probe(), Some(503));
+    assert_eq!(driver.next_have(), None);
+    // The agent asks again each second when the question stays.
+    assert!(
+        driver
+            .requests
+            .recv_timeout(Duration::from_millis(2500))
+            .is_err()
+    );
+    assert_eq!(agent.probe(), Some(503));
     assert_eq!(driver.next_have(), None);
 }
 
@@ -453,9 +507,11 @@ fn a_reply_from_another_key_opens_no_gate() {
     *driver.forges.lock().unwrap() = true;
     driver.hold(Holds::Generation(agent.manifest("1")));
     while driver.requests.try_recv().is_ok() {}
-    // Two more questions: the agent opened no reply.
-    assert_eq!(driver.next_have(), None);
-    assert_eq!(driver.next_have(), None);
+    // Two more questions of the wakeup: the agent opened no reply.
+    for _ in 0..2 {
+        let question = agent.waking(&driver);
+        assert!(matches!(question, Request::Ask { have: None, .. }));
+    }
     assert_eq!(agent.probe(), Some(503));
     assert_eq!(agent.child("1"), None);
     assert_eq!(read(&agent.token()), None);
