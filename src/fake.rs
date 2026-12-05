@@ -457,8 +457,8 @@ impl Control for FakeControl {
         // workflow_revert.go:129
         check_guards(actor, &options.uid, options.version)?;
         match state_of(actor) {
-            // workflow_revert.go:39-42
-            ActorState::Running | ActorState::Crashed => {
+            // workflow_revert.go:39-42, and 154-158 for a revert under way
+            ActorState::Running | ActorState::Crashed | ActorState::Reverting => {
                 set_state(actor, ActorState::Suspended);
                 Ok(())
             }

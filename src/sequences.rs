@@ -382,6 +382,17 @@ async fn stop_tries_once_more_after_aborted_and_a_failed_stop_leaves_the_mark() 
 }
 
 #[tokio::test]
+async fn stop_finishes_a_revert_that_an_earlier_call_left_under_way() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.fake.set_actor_state("s1", ActorState::Reverting);
+    f.fake.take_calls();
+    f.stop("s1").await.unwrap();
+    assert_eq!(f.fake.take_calls(), ["GetActor s1", "RevertActor s1"]);
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+}
+
+#[tokio::test]
 async fn stop_does_not_revert_an_actor_that_runs_again_after_the_read() {
     let f = fixture();
     f.create("s1").await.unwrap();
