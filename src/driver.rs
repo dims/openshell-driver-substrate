@@ -41,7 +41,7 @@ const TEMPLATE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub struct SubstrateComputeDriver {
     config: Arc<Config>,
     /// The gateway the supervisors dial, put into every bundle.
-    gateway: Arc<launch::Gateway>,
+    gateway: Arc<bundle::Gateway>,
     control: Arc<dyn ActorWriter>,
     /// Where the launch endpoint reads from.
     bundles: Arc<launch::BundleStore>,
@@ -71,7 +71,7 @@ impl SubstrateComputeDriver {
     #[must_use]
     pub fn new(
         config: Config,
-        gateway: launch::Gateway,
+        gateway: bundle::Gateway,
         control: Arc<dyn ActorWriter>,
         bundles: Arc<launch::BundleStore>,
         registry: Arc<registry::Registry>,
@@ -823,7 +823,7 @@ mod tests {
             dir,
             SubstrateComputeDriver::new(
                 config,
-                launch::Gateway::default(),
+                bundle::Gateway::default(),
                 control,
                 Arc::new(store),
                 Arc::new(registry),
