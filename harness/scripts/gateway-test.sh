@@ -175,8 +175,13 @@ chat alice "Say hi in three words." || fail chat; expect_turns alice 1 || fail s
 step "a Substrate-side resume behind a stop: no agent gets a launch, the gateway stays Stopped"
 os sandbox stop alice || fail stop; wait_phase alice Stopped 60 || fail "stop phase"
 # Substrate ends the resume when its wakeup probe gives up, after 2 minutes.
-out=$(kubectl-ate resume actor -a "$ATESPACE" "${ID[alice]}" 2>&1) && fail "a resume that the gateway did not ask for started the sandbox"
-grep -q 'wakeup probe' <<<"$out" || fail "the resume failed for another reason: $out"
+kubectl-ate resume actor -a "$ATESPACE" "${ID[alice]}" > "$TMP/resume.out" 2>&1 & RESUME=$!
+while kill -0 "$RESUME" 2>/dev/null; do
+  [ "$(getj alice | jq -r '.phase // empty')" = "Stopped" ] || fail "the gateway left Stopped during a resume it did not ask for"
+  sleep 2
+done
+wait "$RESUME" && fail "a resume that the gateway did not ask for started the sandbox"
+grep -q 'wakeup probe' "$TMP/resume.out" || fail "the resume failed for another reason: $(cat "$TMP/resume.out")"
 wait_actor alice ACTOR_STATE_CRASHED 30 || fail "the actor is not crashed after the resume"
 # The gateway gets the crash from the driver, and its phase stays Stopped.
 for ((i = 0; i < 15; i++)); do
