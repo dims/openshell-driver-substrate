@@ -958,24 +958,25 @@ impl ComputeDriver for SubstrateComputeDriver {
         {
             Ok(()) => {}
             // A retried create finds its actor already there, and resuming it
-            // is still the right next step. An actor of another template is
-            // somebody else's.
-            Err(status) if status.code() == tonic::Code::AlreadyExists => {
-                let actor = control
-                    .get_actor(ateapi::GetActorRequest {
-                        actor: Some(actor_ref.clone()),
-                    })
-                    .await?;
-                let existing = actor.actor_template.map(|t| t.name).unwrap_or_default();
-                if existing != template_name {
-                    return Err(Status::already_exists(format!(
-                        "actor {actor_name} exists with template {existing}, not {template_name}"
-                    )));
-                }
-            }
+            // is still the right next step.
+            Err(status) if status.code() == tonic::Code::AlreadyExists => {}
             Err(status) => return Err(status),
         }
-        let actor_uid = actor_uid(control, &atespace, &actor_name).await?;
+        // One read gives the template and the uid, so the resume is guarded
+        // to the actor whose template was checked. An actor of another
+        // template is somebody else's.
+        let actor = control
+            .get_actor(ateapi::GetActorRequest {
+                actor: Some(actor_ref.clone()),
+            })
+            .await?;
+        let existing = actor.actor_template.map(|t| t.name).unwrap_or_default();
+        if existing != template_name {
+            return Err(Status::already_exists(format!(
+                "actor {actor_name} exists with template {existing}, not {template_name}"
+            )));
+        }
+        let actor_uid = actor.metadata.map(|m| m.uid).unwrap_or_default();
         // Before the first resume: the egress caches a missing policy.
         if !self.config.egress_rules.is_empty() {
             let policy = |metadata| ateapi::EgressPolicy {
