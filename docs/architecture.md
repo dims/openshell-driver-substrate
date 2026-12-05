@@ -119,24 +119,41 @@ reach the supervisor's first report and 300 s after it to reach Ready
 
 ### openshell-driver-substrate, this repository
 
-`src/main.rs` parses flags (or `SUBSTRATE_*` and `OPENSHELL_*` environment
-variables), loads the configuration file (`--config`: the ActorTemplate
-fragment, the egress rules, the `[launch]` endpoint and the `[gateway]` the
-supervisors dial; `src/configfile.rs`, protojson YAML decoded in
-`src/fragment.rs`), binds the socket, serves `ComputeDriverServer` with
+`src/main.rs` takes `--bind-socket`, `--config` and `--log-level`, reads the
+configuration file (one TOML file of typed values, `src/config.rs`) and exits
+on its first error, binds the socket, serves `ComputeDriverServer` with
 reflection, and the launch endpoint. On SIGTERM the driver takes no new
 connection on the socket, ends its watch streams, lets the calls in flight
 finish and exits. The deadlines of their `Control` calls bound that wait, and
 the kubelet ends it at the pod's grace period. The launch endpoint stops with
 the process; a launcher polls again.
 
-`src/lib.rs` implements the trait:
+The modules, each with one job. A module of rules imports no module with
+effects:
+
+| Module | Job | Kind |
+|---|---|---|
+| `config` | Parse and check the configuration file | Rules |
+| `layout` | Paths, ports and addresses inside the actor | Constants |
+| `limits` | Quantity strings to millicores and bytes; the size rule | Rules |
+| `shape` | The `ActorTemplate`, its hash name, the egress rules, and what a spec may ask | Rules |
+| `conditions` | Actor state to gateway conditions | Rules |
+| `lifecycle` | Which calls a start, a stop and a hold send, by actor state | Rules |
+| `jwt` | A token against a key set | Rules |
+| `bundle` | A launch bundle from the gateway's launch authentication | Rules |
+| `substrate` | The `Control` client: `ActorReader` and `ActorWriter` | Effects |
+| `registry` | The name and the stop mark of each sandbox, on disk | Effects |
+| `launch` | The bundle store and the launch endpoint | Effects |
+| `driver` | The `ComputeDriver` service | Effects |
+| `watch` | The poll loop; it holds `ActorReader` only | Effects |
+
+`src/driver.rs` implements the trait:
 
 | ComputeDriver call | What the driver does |
 |---|---|
 | `get_capabilities` | Checks the gateway's extension metadata, names itself `substrate` and advertises no capability beside the compute contract, so the gateway refuses `openshell sandbox suspend` and `resume`; `gateway_manages_lifecycle`, `supports_sandbox_authentication` and `driver_reports_runtime_readiness` are false; CPU and memory limits are supported, GPUs are not. |
-| `validate_sandbox_create` | Requires `spec.template.image` with an `@sha256:` digest (ate-api-server rejects an unpinned image; the check saves a round trip) and resource limits that parse as Kubernetes quantities; rejects GPU requests, `user_namespaces`, `agent_socket_path`, `platform_config`, resource requests and a policy whose `run_as_user` or `run_as_group` is a number other than 65532, each by name. |
-| `create_sandbox` | Names the template, `ensure_ready` (below), the sandbox's name into the registry (before the actor exists: the gateway takes the name from every snapshot), `CreateActor` (an `AlreadyExists` for an actor of the same template is a retried create and is fine), one `GetActor` for the actor's template and uid, `CreateActorEgressPolicy` with the configured rules (before the first resume: the egress caches a missing policy; on a retried create, `GetActorEgressPolicy` and `UpdateActorEgressPolicy` put the configured rules into the policy that exists), the bundle from `spec.launch_authentication`, bound to the actor's uid, into the store, `ResumeActor` with that uid as its guard. Refused without launch authentication. |
+| `validate_sandbox_create` | Requires `spec.template.image` with an `@sha256:` digest (ate-api-server rejects an unpinned image; the check saves a round trip) and resource limits that parse as Kubernetes quantities and are not above the operator's largest size; rejects GPU requests, `user_namespaces`, `agent_socket_path`, `platform_config`, resource requests and a policy whose `run_as_user` or `run_as_group` is a number other than 65532, each by name. |
+| `create_sandbox` | Names the template, `ensure_template` (below), the sandbox's name into the registry (before the actor exists: the gateway takes the name from every snapshot), `CreateActor` (an `AlreadyExists` for an actor of the same template is a retried create and is fine), one `GetActor` for the actor's template and uid, `CreateActorEgressPolicy` with the configured rules (before the first resume: the egress caches a missing policy; on a retried create, `GetActorEgressPolicy` and `UpdateActorEgressPolicy` put the configured rules into the policy that exists), the bundle from `spec.launch_authentication`, bound to the actor's uid, into the store, `ResumeActor` with that uid as its guard. Refused without launch authentication. |
 | `start_sandbox` | `GetActor` for the uid, the name into the registry again, the bundle of the new generation into the store, the stopped mark cleared, `ResumeActor` with that uid as its guard, which is a no-op on an actor Substrate already resumed. A `SUSPENDING` actor gets `SuspendActor` first and a `REVERTING` one `RevertActor`: each finishes what an earlier call left under way. `Aborted` when the name has a later actor. |
 | `stop_sandbox` | `GetActor`, the stopped mark set in the registry, then `SuspendActor` with synchronous durability: checkpoint, upload, free the worker, keep the snapshot. A `CRASHED` actor gets `RevertActor` instead, back to its last snapshot, and so does a `REVERTING` one, whose revert an earlier call left under way. Each write carries the uid that the read saw, and the revert the version too, so a revert cannot discard the state of an actor that runs again. After `Aborted` the driver reads and decides one more time. |
 | `suspend_sandbox` | Unimplemented. |
@@ -154,12 +171,13 @@ Substrate's own client does. A connection that does not answer in 10 s is
 closed, and the next call connects again.
 Each call has a deadline, 30 s when it reads or writes ate-api-server's
 store and 6 minutes for a resume, a suspend, a revert and a delete, and ends
-with `DeadlineExceeded` when it passes (`src/control.rs`). An interceptor adds
+with `DeadlineExceeded` when it passes (`src/substrate.rs`). An interceptor adds
 `Authorization: Bearer` from a token file read for every call, so a
 rotated projected token needs no restart. TLS is on when a CA bundle is
 configured; a client certificate is optional and must come as a pair. A stop,
 a start and the suspend of a resumed actor take one lock per actor. At
-startup the driver drops the bundles of actors that no longer exist.
+startup the driver drops the bundles and the registry entries of actors that
+no longer exist.
 
 Conditions are the driver's only voice to the gateway, so `actor_state_conditions`
 is written against the gateway's phase rules and pinned by a table test:
@@ -179,17 +197,17 @@ It lives with the sandbox's name in the registry (`src/registry.rs`): one file
 for each actor under `state_dir/sandboxes`, synced to the disk before the call
 goes on, so a stop cut short, a driver restart and a host crash keep it.
 
-### Template synthesis, `src/template.rs`
+### Template synthesis, `src/shape.rs`
 
 Everything the golden snapshot depends on goes into the template, and nothing
-else: the fragment, the image, the worker selector, and the resource limits
-(the sandbox template's `cpu_limit` and `memory_limit` as Kubernetes
-quantities, the fragment's, or the driver's defaults). The request's
-environment stays out: the bundle carries it to the workload. The template
-is encoded with prost, its metadata blanked, and hashed; the name is `oshl-`
-plus the first eight bytes of the SHA-256. Two sandboxes with the same inputs
-share one template and one golden snapshot. Any change to what the template
-contains gets a new one.
+else: the image, the operator's values (the runtime image, the launch address,
+the worker selector), and the resource limits (the sandbox template's
+`cpu_limit` and `memory_limit` as Kubernetes quantities, or the operator's
+default size). The request's environment stays out: the bundle carries it to
+the workload. The template is encoded with prost, its metadata blanked, and
+hashed; the name is `oshl-` plus the first eight bytes of the SHA-256. Two
+sandboxes with the same inputs share one template and one golden snapshot. Any
+change to what the template contains gets a new one.
 
 Nothing per sandbox may be in a template. A snapshot freezes process memory,
 so a per-sandbox value baked into it would come back identical in every actor
@@ -197,21 +215,21 @@ restored from it. The sandbox id and the gateway-minted token are left out for
 that reason, and a test asserts it. The per-sandbox part arrives after the
 restore; see [Credentials](#credentials).
 
-The shape comes from the configuration file's fragment: its containers, the
-one named `sandbox` with the request's image, and its volumes, snapshot
-settings and limits when it sets them. A fragment may not name the template,
-pick the pool or add a capability, and must have a `sandbox` container. The
-harness fragment is two containers (sandbox, supervisor), two durable dirs
-and the identity volume. Every container drops all capabilities
+The shape is code: two containers (`sandbox` with the request's image,
+`supervisor` with the runtime image), two durable dirs and the identity
+volume. `src/golden/template.txt` pins it, and a change to a template field
+needs a driver build. Every container drops all capabilities
 (`openshell-sandbox` refuses to run with any capability in its bounding set),
 the template takes memory snapshots, and a worker selector names the pool
 that decides the sandbox class (micro-VM in the harness). Substrate mounts a
 tmpfs at `/tmp`, where the Landlock probe writes.
 
-`ensure_ready` creates the template, tolerates `AlreadyExists`, then polls
-`GetActorTemplate` every 2 s until `status.goldenSnapshotStatus.goldenTag` is
-set, or `error_message` is set (FailedPrecondition; the template is deleted so
-the next create rebuilds it), or 180 s pass (DeadlineExceeded).
+`ensure_template` in `src/driver.rs` creates the template, tolerates
+`AlreadyExists`, then polls `GetActorTemplate` every 2 s until
+`status.goldenSnapshotStatus.goldenTag` is set, or `error_message` is set
+(FailedPrecondition; the template is deleted so the next create rebuilds it),
+or `substrate.template_ready_timeout_secs` (default 180) pass
+(DeadlineExceeded).
 
 ### Substrate control plane
 
@@ -256,7 +274,7 @@ the next create rebuilds it), or 180 s pass (DeadlineExceeded).
 ### Inside the micro-VM
 
 One guest, one network namespace with the address `169.254.17.2`, two
-containers from the harness fragment (`harness/gateway/template.yaml.tmpl`):
+containers from the template (`src/shape.rs`):
 the request's image in the sandbox container, the runtime image (`runtime/`)
 in the supervisor's. `launcher.py` is the first process of both, uid 65532
 with no capability, and works from the bundle it fetches at `LAUNCH_URL`.
@@ -420,7 +438,7 @@ sequenceDiagram
   GW->>D: ValidateSandboxCreate
   D-->>GW: ok, or InvalidArgument when the image has no @sha256 digest
   GW->>D: CreateSandbox(sandbox, launch_authentication)
-  Note over D,API: name = "oshl-" + sha256(encoded template)[:8], inputs: the fragment, image, worker selector, limits
+  Note over D,API: name = "oshl-" + sha256(encoded template)[:8], inputs: the configuration, image, limits
   D->>API: CreateActorTemplate(name, spec)
   alt template is new
     API->>R: reconcile

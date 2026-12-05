@@ -12,8 +12,8 @@ upstream and what to fix first here.
    `python3`, `setpriv`, the launcher at its path, uid and gid 65532, `/etc`
    owned by that user, the channel directory, and a `--policy` that names the
    workload's paths and binary, because the gateway's default policy allows no
-   egress and knows no `/opt` (`runtime/Dockerfile`,
-   `harness/gateway/template.yaml.tmpl`, `examples/helpdesk/data.yaml.tmpl`).
+   egress and knows no `/opt` (`runtime/Dockerfile`, `src/shape.rs`,
+   `examples/helpdesk/data.yaml.tmpl`).
    OpenShell's docker driver injects the sandbox binary into any image; this
    driver cannot. A stock OpenShell sandbox image passes
    `validate_sandbox_create`; its activation then fails the wakeup probe after
@@ -21,14 +21,14 @@ upstream and what to fix first here.
 2. **The workload identity is fixed.** `src/bundle.rs` writes uid and gid
    65532 into every bundle and never reads the image's `USER`. A policy
    whose `run_as_user` or `run_as_group` is another number is refused at
-   validate (`validate_substrate_sandbox` in `src/lib.rs`), the sandbox's
+   validate (`request` in `src/shape.rs`), the sandbox's
    own policy and a global policy alike. The name `sandbox` passes: it is
    the one name the gateway accepts. An image with another user fails the
    sandbox's identity check inside the VM, after `create` returned Ok.
 3. **The supervisor container runs the operator's runtime image.** The
-   fragment names `${RUNTIME_IMAGE}` for both containers and `synthesize`
-   replaces only the `sandbox` container's image (`src/template.rs`);
-   `gateway-up.sh` freezes that fragment into a ConfigMap. Nothing checks
+   template names `images.runtime` of the configuration file for the
+   supervisor and the request's image for the sandbox (`src/shape.rs`).
+   Nothing checks
    that the request image's `openshell-sandbox` and the runtime image's
    `openshell-supervisor` are the same release, or that the two launchers
    are the same version. The supervisor's launcher waits 30 s for the working
@@ -36,8 +36,8 @@ upstream and what to fix first here.
    workload image built on an older runtime image ends in the gateway's
    provisioning timeout. `gateway-test.sh` checks this for the helpdesk
    image only.
-4. **No GPUs, no user namespaces.** `validate_substrate_sandbox` in
-   `src/lib.rs` rejects both. Substrate's `Control` API has no GPU field to
+4. **No GPUs, no user namespaces.** `request` in `src/shape.rs` rejects
+   both. Substrate's `Control` API has no GPU field to
    map a request to.
 5. **Spec fields dropped without a word:** the template's `labels`, the
    spec's `sandbox_token`, `isolation_backend`, `tty` and
@@ -54,13 +54,14 @@ upstream and what to fix first here.
    earlier driver left Suspending or Suspended needs a `stop`, which the
    gateway admits in both phases.
 7. **Two egress policies, two owners.** Every actor gets the rules of the
-   driver's `egress_policy_file` (`src/lib.rs`, `create_sandbox`), written
-   once under the name `default` and never updated. The sandbox policy's
+   driver's configuration file (`egress_rules` in `src/shape.rs`), written
+   at create under the name `default`. The sandbox policy's
    `network_policies` reach the supervisor only. A host the sandbox policy
-   allows but the driver's file does not ends in a 403 from atenet-egress,
-   which the workload sees as a dropped connection; `--env OPENAI_BASE_URL`
-   pointing at another model host fails that way. A changed file reaches new
-   actors only.
+   allows but `network.egress` does not name ends in a 403 from
+   atenet-egress, which the workload sees as a dropped connection;
+   `--env OPENAI_BASE_URL` pointing at another model host fails that way. A
+   changed file reaches new actors only. An extra host is plain HTTP or TLS
+   that passes through; the file has no form for another rule.
 8. **One atespace for every workspace.** `ensure_workspace` creates one
    configured atespace and `delete_workspace` does nothing, because the trait
    carries workspace identity only on create. Gateway workspaces give no
@@ -95,7 +96,7 @@ upstream and what to fix first here.
    proxy actor`, which the router answers by resuming the actor, restores the
    VM; the driver reports Stopped throughout and suspends it again from the
    watch loop, within a tick plus one checkpoint (`suspend_again` in
-   `src/lib.rs`). In between the supervisor retries a denied logon. A client
+   `src/driver.rs`). In between the supervisor retries a denied logon. A client
    that keeps connecting through the router makes the actor flap between a
    restore and a checkpoint every few seconds. An operator who wants the
    actor up has to `openshell sandbox start`.
@@ -130,13 +131,13 @@ upstream and what to fix first here.
    error. The silent 180 s wait on a missing or full pool applies to the
    first create of a template only.
 8. **`stop` blocks on the upload.** `SuspendActor` runs with
-   synchronous durability (`src/lib.rs`, `checkpoint`), so the RPC lasts as
+   synchronous durability (`src/driver.rs`, `checkpoint`), so the RPC lasts as
    long as the checkpoint of the whole guest memory takes to reach the object
    store, up to the 6 minutes of the driver's deadline for that call. The
    watch loop's suspend of a resumed actor pays the same.
 9. **The first `create` of a new image shape blocks on the golden snapshot.**
-   `ensure_ready` in `src/template.rs` waits for the boot, the wakeup probes
-   and the checkpoint, up to `template_ready_timeout_secs`, inside the
+   `ensure_template` in `src/driver.rs` waits for the boot, the wakeup probes
+   and the checkpoint, up to `substrate.template_ready_timeout_secs`, inside the
    gateway's `CreateSandbox` call. A golden failure deletes the template
    while other creates may be polling the same name, which then see
    `NotFound`; a timeout leaves the template and its golden actor behind.
@@ -200,7 +201,7 @@ upstream and what to fix first here.
 ## Security
 
 1. **The launch hop is plain HTTP** from atenet-egress to the driver's
-   Service (`harness/gateway/egress-policy.yaml.tmpl`), so the actor JWT and
+   Service (`egress_rules` in `src/shape.rs`), so the actor JWT and
    the bundle cross the cluster network in the clear. Closing it takes two
    changes: the driver must serve TLS on the launch endpoint (it serves only
    HTTP, `src/main.rs`), and the egress must trust an in-cluster origin, which
@@ -264,8 +265,8 @@ upstream and what to fix first here.
 1. **kind only.** `kind-up.sh` makes a single-node cluster with rustfs. GKE
    and multi-node clusters are untested in this version.
 2. **Two sandboxes at a time.** The pool has two workers of two cores unless
-   `POOL_REPLICAS` asks `kind-up.sh` for more, and the fragment asks for two
-   cores (`harness/manifests`, `harness/gateway/template.yaml.tmpl`). The soak
+   `POOL_REPLICAS` asks `kind-up.sh` for more, and the default size is two
+   cores (`harness/manifests`, `harness/gateway/driver.toml.tmpl`). The soak
    runs are sequential; there is no load test.
 3. **Build on the target architecture.** `runtime/build.sh` mirrors one
    platform's manifests and `gateway-up.sh` wraps a host-built glibc binary in
@@ -274,11 +275,11 @@ upstream and what to fix first here.
 4. **The OpenShell pin is expensive to move.** `src/bundle.rs` builds
    `BoundaryConfig` and `SandboxRuntimeDescriptor` by hand and reads the
    gateway's `SandboxLaunchAuthentication`, all against rev a043bc5bb.
-5. **The boundary address is written twice.** `169.254.17.2:17777` lives in
-   `src/bundle.rs` and, as a hex pattern for `/proc/net/tcp`, in
-   `launcher.py`; the health ports 17901 and 17902 in the launcher and the
-   fragment; the mount paths and the `policy-dns-transparent-tcp` capability
-   are the launcher's constants. A change in one place is a 120 s wait and
+5. **The paths and ports inside the actor are written twice.**
+   `169.254.17.2:17777` lives in `src/layout.rs` and, as a hex pattern for
+   `/proc/net/tcp`, in `launcher.py`; the health ports 17901 and 17902 and
+   the mount paths in both too; the `policy-dns-transparent-tcp` capability
+   is the launcher's constant. A change in one place is a 120 s wait and
    `exit 1` with no hint.
 6. **The model endpoint is in the configuration.** `MODEL_HOST` goes into
    the sandbox policy and the driver's egress rules; a change re-renders both
@@ -312,8 +313,8 @@ upstream and what to fix first here.
 
 ## Tests
 
-1. **CI runs no cluster.** `cargo test --lib` (`src/sequences.rs` runs the
-   driver's sequences against an in-memory Substrate, `src/fake.rs`), fmt,
+1. **CI runs no cluster.** `cargo test --lib` (`src/driver/sequences.rs` runs
+   the driver's sequences against an in-memory Substrate, `src/fake.rs`), fmt,
    clippy, shellcheck and `py_compile`
    (`.github/workflows/ci.yml`).
 2. **Untested in the unit tests:** the verifier's later fetches of the key

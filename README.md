@@ -84,18 +84,23 @@ identical, because its name is a hash of the template itself. So only the first
 `create_sandbox` for a workload pays for a golden-snapshot build. Nothing that
 varies per sandbox goes into a template: a snapshot freezes process memory, so
 a per-sandbox value would come back identical in every actor restored from it.
-A synthesized template selects its workers by label (`--worker-selector`,
-default `workload=openshell-microvm`), and the pool those labels name decides
-the sandbox class. Its shape comes from the configuration file (`--config`,
-TOML): an ActorTemplate fragment in protojson YAML gives the containers,
-volumes, resources and snapshot settings every sandbox gets, and the
-request's image goes into the container named `sandbox`; an EgressPolicy
-file gives the rules every actor gets before its first resume; `[launch]`
-and `[gateway]` say where the launch endpoint listens and which gateway the
-supervisors dial. Every container drops all capabilities, the template takes
-memory snapshots, and its limits come from the sandbox template's `cpu_limit`
-and `memory_limit` (Kubernetes quantities), then the fragment, then the
-driver's defaults.
+A template selects its workers by label (`substrate.worker_selector` in the
+configuration file), and the pool those labels name decides the sandbox class.
+The driver builds the template in code (`src/shape.rs`): a `sandbox` container
+with the request's image, a `supervisor` container with the runtime image, two
+durable directories and the identity volume. Every container drops all
+capabilities, the template takes memory snapshots, and its limits are the
+sandbox template's `cpu_limit` and `memory_limit` (Kubernetes quantities), or
+the operator's default size. A limit above the operator's largest size is
+refused.
+
+The configuration file (`--config`, TOML) holds what an operator decides, as
+typed values that the driver checks at start (`src/config.rs`;
+`harness/gateway/driver.toml.tmpl` is an example): the atespace and the worker
+selector, the `Control` address and credentials, the images, the default and
+the largest size, the launch and gateway addresses, more hosts a workload may
+reach, and the token settings. Every actor gets its egress rules from it
+before its first resume: the launch endpoint, the gateway and those hosts.
 
 A sandbox gets its credentials after the restore, not from the snapshot. The
 gateway mints a launch bundle per sandbox and per start; the driver keeps it
@@ -115,22 +120,24 @@ stock gateway picks it up with
 configuration. No OpenShell fork is involved; `openshell-core` is a plain git
 dependency pinned by rev.
 
-`src/`: `lib.rs` (the trait impl), `template.rs` (ActorTemplate synthesis),
-`configfile.rs` and `fragment.rs` (the TOML file and its protojson YAML,
-decoded with prost-reflect), `bundle.rs` (a bundle from the gateway's launch
-authentication), `launch.rs` (the bundle store and the launch endpoint),
-`main.rs` (the servers).
+`src/`: `driver.rs` (the trait impl), `shape.rs` (the ActorTemplate, its name,
+the egress rules and what a spec may ask), `config.rs` (the configuration
+file), `substrate.rs` (the `Control` client), `watch.rs` (the poll loop),
+`registry.rs` (names and stop marks), `bundle.rs` (a bundle from the gateway's
+launch authentication), `launch.rs` (the bundle store and the launch
+endpoint), `main.rs` (the servers). The
+[architecture](docs/architecture.md#openshell-driver-substrate-this-repository)
+lists every module.
 
 ## Layout
 
 ```
 src/                  the driver
-proto/                ateapi.proto, used by build.rs
 docs/                 architecture, shortcomings
 runtime/              the image every workload starts from: the OpenShell binaries and the launcher
 examples/helpdesk/    the example workload: a Python agent on the runtime image, and the optional model endpoint
 harness/
-  gateway/            the gateway and driver pod: Deployment, gateway.toml, driver.toml, the actor fragment, the egress rules, access policy
+  gateway/            the gateway and driver pod: Deployment, gateway.toml, driver.toml, access policy
   conformance/        the image and the list of unsupported tests for OpenShell's conformance tests
   manifests/          the WorkerPool
   scripts/prep-host.sh  packages, Docker, Go, kind, kubectl and Rust on Ubuntu 24.04
@@ -253,10 +260,9 @@ serves `ComputeDriver` on a socket in a shared `emptyDir` and its launch
 endpoint on a port, with two Services, `openshell-gateway:17670` and
 `openshell-driver:17790`. It builds the driver image from this checkout,
 makes the gateway's TLS pair and Ed25519 JWT keys, renders
-`harness/gateway/*.tmpl`, the actor fragment and the egress rules among them,
-into ConfigMaps, labels the namespace for API access, gives the driver's
-ServiceAccount the `editor` role on the atespace, and installs the `openshell`
-CLI under `$WORK/bin`. It fails when the CLI on `PATH` is not
+`harness/gateway/*.tmpl` into ConfigMaps, labels the namespace for API access,
+gives the driver's ServiceAccount the `editor` role on the atespace, and
+installs the `openshell` CLI under `$WORK/bin`. It fails when the CLI on `PATH` is not
 `OPENSHELL_VERSION`. Rerun it after `build.sh` or a driver change:
 the pod restarts, its database, its credential key and the driver's bundles
 are on volumes, and the supervisors reconnect. Knobs: `WORK`, `REGISTRY`,
