@@ -222,6 +222,29 @@ async fn create_waits_for_the_golden_snapshot_then_makes_the_actor_and_the_polic
 }
 
 #[tokio::test]
+async fn create_records_the_name_before_the_actor_exists() {
+    let f = fixture();
+    // The create ends right after CreateActor: what a watch poll between
+    // the two calls sees.
+    f.fake
+        .fail_next("GetActor", Status::unavailable("no connection"));
+    f.create("s1").await.unwrap_err();
+
+    let listed = f
+        .driver
+        .list_sandboxes(Request::new(ListSandboxesRequest::default()))
+        .await
+        .unwrap()
+        .into_inner()
+        .sandboxes;
+    let ids: Vec<(&str, &str)> = listed
+        .iter()
+        .map(|s| (s.id.as_str(), s.name.as_str()))
+        .collect();
+    assert_eq!(ids, [("s1", "name-of-s1")]);
+}
+
+#[tokio::test]
 async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_actor_of_another_template()
  {
     let f = fixture();

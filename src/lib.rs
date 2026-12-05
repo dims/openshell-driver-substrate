@@ -249,8 +249,7 @@ impl SubstrateComputeDriver {
             .map_err(|e| registry_error(name, &e))
     }
 
-    /// Keep the sandbox's name, and store the bundle the launcher inside the
-    /// actor fetches.
+    /// Store the bundle the launcher inside the actor fetches.
     async fn store_bundle(
         &self,
         name: &str,
@@ -265,9 +264,6 @@ impl SubstrateComputeDriver {
             actor_uid,
         )
         .map_err(Status::failed_precondition)?;
-        self.registry
-            .put(name, &sandbox.name)
-            .map_err(|e| registry_error(name, &e))?;
         self.bundles
             .put(name, bundle)
             .await
@@ -795,6 +791,11 @@ impl ComputeDriver for SubstrateComputeDriver {
             atespace: atespace.clone(),
             name: actor_name.clone(),
         };
+        // Before the actor exists: the gateway takes the name from every
+        // snapshot, and a watch poll can see the actor from CreateActor on.
+        self.registry
+            .put(&actor_name, &sandbox.name)
+            .map_err(|e| registry_error(&actor_name, &e))?;
         match control
             .create_actor(ateapi::CreateActorRequest {
                 actor: Some(ateapi::Actor {
@@ -901,6 +902,9 @@ impl ComputeDriver for SubstrateComputeDriver {
         let _held = lock.lock().await;
         let uid = actor_uid(&*self.control, &self.config.atespace, &actor_name).await?;
         if let Some(sandbox) = &req.sandbox {
+            self.registry
+                .put(&actor_name, &sandbox.name)
+                .map_err(|e| registry_error(&actor_name, &e))?;
             self.store_bundle(&actor_name, sandbox, launch_authentication, &uid)
                 .await?;
         }

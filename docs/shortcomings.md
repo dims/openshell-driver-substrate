@@ -173,8 +173,7 @@ upstream and what to fix first here.
    directory leaves running sandboxes whose launchers get 204 until the next `start`
    mints a bundle, and the driver reports them under their ids, which the
    gateway adopts as their names (it takes the name from every snapshot, and
-   a start waiting at that moment aborts). The same rename shows for one tick
-   between `CreateActor` and `store_bundle` in `create_sandbox`. Ownership is
+   a start waiting at that moment aborts). Ownership is
    by name: any actor of a template named `oshl-*` is reported as a sandbox
    (`list_driver_actors`), and the driver's token holds `editor` on the whole
    atespace, in the same process that serves the launch endpoint.
