@@ -3,8 +3,11 @@
 
 //! The sandbox watch. `ateapi.Control` has no streaming watch RPC, so the
 //! driver polls `ListActors`, maps each actor with `conditions`, compares
-//! the result with the poll before and emits what changed. The loop holds
-//! the reader only, so it cannot change an actor.
+//! the result with the poll before and emits what changed. An actor that
+//! changed between two polls is a change, also when it maps to the same
+//! sandbox as before: the gateway saw its supervisor come and go, and waits
+//! for the driver. The loop holds the reader only, so it cannot change an
+//! actor.
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -30,6 +33,10 @@ pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Bounded channel capacity for the watch stream.
 const CHANNEL_BUFFER: usize = 64;
+
+/// What a poll saw of a sandbox: the version of its actor, which Substrate
+/// increases at each write, and the sandbox that the gateway gets.
+type Seen = (i64, DriverSandbox);
 
 pub(crate) type WatchStream =
     Pin<Box<dyn Stream<Item = Result<WatchSandboxesEvent, Status>> + Send>>;
@@ -61,7 +68,7 @@ pub(crate) fn stream(
 ) -> WatchStream {
     let (tx, rx) = mpsc::channel(CHANNEL_BUFFER);
     let poll = async move {
-        let mut prior: HashMap<String, DriverSandbox> = HashMap::new();
+        let mut prior: HashMap<String, Seen> = HashMap::new();
         loop {
             if tx.is_closed() {
                 return;
@@ -77,20 +84,24 @@ pub(crate) fn stream(
                 }
             };
             let names = registry.names();
-            let current: HashMap<String, DriverSandbox> = actors
+            let current: HashMap<String, Seen> = actors
                 .iter()
                 .map(|a| {
                     let sandbox = actor_to_driver_sandbox(a, &names, &tickets);
-                    (sandbox.id.clone(), sandbox)
+                    let version = a.metadata.as_ref().map_or(0, |m| m.version);
+                    (sandbox.id.clone(), (version, sandbox))
                 })
                 .collect();
 
             loop {
                 match deleting.try_recv() {
                     Ok(id) => {
-                        prior.entry(id.clone()).or_insert_with(|| DriverSandbox {
-                            id,
-                            ..Default::default()
+                        prior.entry(id.clone()).or_insert_with(|| {
+                            let named = DriverSandbox {
+                                id,
+                                ..Default::default()
+                            };
+                            (0, named)
                         });
                     }
                     Err(broadcast::error::TryRecvError::Lagged(missed)) => {
@@ -124,8 +135,8 @@ pub(crate) fn stream(
 /// `prior` that `current` lacks, then a sandbox event for each new or changed
 /// one.
 fn events(
-    prior: &HashMap<String, DriverSandbox>,
-    current: &HashMap<String, DriverSandbox>,
+    prior: &HashMap<String, Seen>,
+    current: &HashMap<String, Seen>,
 ) -> Vec<WatchSandboxesEvent> {
     let deleted = prior
         .keys()
@@ -137,8 +148,8 @@ fn events(
         });
     let changed = current
         .iter()
-        .filter(|(id, sandbox)| prior.get(*id) != Some(*sandbox))
-        .map(|(_, sandbox)| {
+        .filter(|(id, seen)| prior.get(*id) != Some(*seen))
+        .map(|(_, (_, sandbox))| {
             watch_sandboxes_event::Payload::Sandbox(WatchSandboxesSandboxEvent {
                 sandbox: Some(sandbox.clone()),
             })
@@ -178,15 +189,18 @@ mod tests {
         let listed =
             actor_to_driver_sandbox(&actor("listed"), &HashMap::new(), &Tickets::default());
         // What the watch loop holds once delete_sandbox named both.
-        let named = |id: &str| DriverSandbox {
-            id: id.to_string(),
-            ..Default::default()
+        let named = |id: &str| {
+            let named = DriverSandbox {
+                id: id.to_string(),
+                ..Default::default()
+            };
+            (0, named)
         };
         let prior = HashMap::from([
             ("listed".to_string(), named("listed")),
             ("gone".to_string(), named("gone")),
         ]);
-        let current = HashMap::from([("listed".to_string(), listed.clone())]);
+        let current = HashMap::from([("listed".to_string(), (0, listed.clone()))]);
 
         let events = events(&prior, &current);
         assert_eq!(events.len(), 2, "{events:?}");

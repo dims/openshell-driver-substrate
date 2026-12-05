@@ -225,7 +225,9 @@ needs a change upstream and what to fix first here.
 4. **The watch is a poll.** `watch_sandboxes` lists every page of the
    atespace every 2 s and diffs; cost grows with the atespace, a change
    reaches the gateway up to 2 s plus one list later, and a `ListActors` that
-   keeps failing is a warning in the log and silence to the gateway.
+   keeps failing is a warning in the log and silence to the gateway. Of the
+   changes of an actor between two polls, the gateway gets the last state
+   only (`src/watch.rs`).
 5. **A boot needs the driver, the egress and the IdP.** Each agent's
    question goes through atenet-egress with a token that the driver checks
    against the IdP's keys. While one of the three is down, no agent gets its
