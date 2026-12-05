@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Helpdesk agent: chat triage with RAM-only history, plus an egress probe.
 
-History lives in a Python list so a suspend and resume proves the actor kept
-its memory. With OPENAI_BASE_URL set the replies come from that
+History lives in a Python list, so its length shows which workload answers:
+a start of the sandbox boots a new one. With OPENAI_BASE_URL set the replies
+come from that
 OpenAI-compatible endpoint; without it the agent answers on its own, so the
 lifecycle checks need no model. With an argument it is a client for the
 server on loopback, for `openshell sandbox exec`.

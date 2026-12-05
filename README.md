@@ -13,15 +13,17 @@ runs OpenShell's supervisor image, both unchanged. A stock
 `openshell-gateway` drives the driver over its socket: `openshell sandbox
 create` reaches `Ready` in a few seconds, and `exec`, `logs`, `stop`, `start`
 and `delete` work. The workload in [`examples/helpdesk`](examples/helpdesk)
-runs inside a real OpenShell sandbox, its egress is mediated by the
-supervisor, and its memory survives a Substrate suspend and resume. The
-lifecycle test and 66 of OpenShell's conformance tests pass on arm64 and on
-amd64.
+runs inside a real OpenShell sandbox, and its egress is mediated by the
+supervisor. The lifecycle test and 66 of OpenShell's conformance tests pass on
+arm64 and on amd64.
 
-A start through the gateway restarts the workload; only a Substrate-side
-suspend keeps its memory. The gateway refuses `openshell sandbox suspend`,
-because the driver has no suspend capability. An image must not name a `USER`,
-and its workload runs as uid and gid 1000. See [Known gaps](#known-gaps).
+Each start boots the micro-VM and starts a new workload. A stop keeps the
+changes that each container made to its root file system, so the files of
+the workload under `/sandbox` are there after the next start.
+Nothing keeps the memory of a workload. The gateway refuses `openshell
+sandbox suspend`, because the driver has no suspend capability. An image must
+not name a `USER`, and its workload runs as uid and gid 1000. See
+[Known gaps](#known-gaps).
 
 ---
 
@@ -55,8 +57,8 @@ flowchart TB
   cli --> gw
   gw -- "ComputeDriver" --> drv
   drv -- "Control API" --> api
-  kate -- "suspend, resume" --> api
-  api -- "restore, checkpoint" --> worker
+  kate -- "get, logs, suspend" --> api
+  api -- "boot, checkpoint" --> worker
   worker --> vm
   vm -- "agents: POST /v1/agent" --> egress
   egress --> drv
@@ -74,11 +76,11 @@ Substrate's actor lifecycle:
 | OpenShell call | What the driver does |
 |---|---|
 | `create_sandbox` | `CreateActorTemplate` (reused by content hash), `CreateActor`, `CreateActorEgressPolicy`, then a start |
-| `start_sandbox` | clear the stopped mark, hold the launch of the new generation for the actor's agents, `ResumeActor`; an actor that runs is suspended first, and a suspend or a revert that is under way is finished first. The start fails, and the mark goes back, when the agents did not take the launch |
-| `stop_sandbox` | set the stopped mark, then `SuspendActor` with synchronous durability; `RevertActor` for a `CRASHED` or `REVERTING` actor |
+| `start_sandbox` | hold the launch of the new generation for the actor's agents, then `ResumeActor`, which boots the actor; a `RUNNING` or `SUSPENDING` actor is suspended first, and a `CRASHED` or `REVERTING` actor is reverted first. The start fails when the agents did not take the launch |
+| `stop_sandbox` | `SuspendActor` with synchronous durability; `RevertActor` for a `CRASHED` or `REVERTING` actor |
 | `delete_sandbox` | name the sandbox to the watch loop, `DeleteActor`, drop what the driver holds for the actor |
 | `get_sandbox` / `list_sandboxes` | `GetActor` / `ListActors`, the actors of `oshl-` templates |
-| `watch_sandboxes` | polls `ListActors` every 2 s (Substrate has no watch RPC); suspends again a stopped actor Substrate resumed; reports a sandbox `delete_sandbox` named as deleted when no list holds it, also one that no poll saw |
+| `watch_sandboxes` | polls `ListActors` every 2 s (Substrate has no watch RPC); reports a sandbox `delete_sandbox` named as deleted when no list holds it, also one that no poll saw |
 | `ensure_workspace` | `GetAtespace`, then `CreateAtespace` when it is missing |
 | `delete_workspace` | no-op: one atespace serves every workspace |
 
@@ -98,8 +100,9 @@ its agent. The driver makes that key from its own, and it is the same in each
 sandbox of the driver. The supervisor container drops all capabilities. The
 sandbox container starts as root with `CHOWN`, `SETGID`, `SETPCAP` and
 `SETUID` only, and its agent drops to uid and gid 1000 with no capability
-before it starts anything. The template takes memory snapshots and has no
-golden snapshot, so each create boots its own micro-VM. Its limits are the
+before it starts anything. The template asks for rootfs snapshots and has no
+golden snapshot, so each create and each start boots a micro-VM. Its limits
+are the
 sandbox template's `cpu_limit` and `memory_limit` (Kubernetes quantities), or
 the operator's default size. A limit above the operator's largest size is
 refused.
@@ -120,8 +123,9 @@ no `images.default`, a spec must name its image.
 A sandbox gets its credentials at each start, and no image or template holds
 one. The gateway mints the launch credentials per sandbox and per start. The
 driver makes from them what each container runs (`src/plan.rs`) and holds it
-in memory for the time of the start. At each wakeup of the actor, the agent of
-each container asks the driver what to run (`POST /v1/agent`). The question
+in memory for the time of the start. At each boot of the actor, the agent of
+each container asks the driver for the part of its container in the launch
+(`POST /v1/agent`), until it gets it. The question
 is in a box from the key of its container and names the actor's uid.
 atenet-egress puts a Substrate-minted actor JWT on the request. The driver
 answers only a box of an agent, and only when the box and the token name the
@@ -131,9 +135,9 @@ key that the agent made for the question, and the answer names the actor and
 the container. Only the agent has that key, so it takes an answer from the
 driver only, and only one for its own container. The agent writes the files
 and starts `openshell-supervisor` or `openshell-sandbox`. It answers
-Substrate's wakeup probe with 200 only when the driver says that the container
-runs the launch that the driver holds. So `ResumeActor` returns when both
-containers run it, and the supervisor's session takes the sandbox to `Ready`.
+Substrate's wakeup probe with 200 while that child runs. So `ResumeActor`
+returns when both containers run their child, and the supervisor's session
+takes the sandbox to `Ready`.
 The [Credentials](docs/architecture.md#credentials) section has the checks on
 both sides.
 
@@ -150,8 +154,8 @@ the egress rules and what a spec may ask), `plan.rs` (what each container
 runs for one launch), `tickets.rs` (the launch of each start under way, and
 what the agents reported), `endpoint.rs` (the endpoint of the agents),
 `config.rs` (the configuration file), `substrate.rs` (the `Control` client),
-`watch.rs` (the poll loop), `registry.rs` (names, stop marks and
-generations), `main.rs` (the servers). The
+`watch.rs` (the poll loop), `registry.rs` (the gateway's name for each
+sandbox), `main.rs` (the servers). The
 [architecture](docs/architecture.md#openshell-driver-substrate-this-repository)
 lists every module.
 
@@ -325,7 +329,7 @@ openshell sandbox exec alice -- python3 /opt/helpdesk/agent.py chat "my database
 openshell sandbox exec alice -- python3 /opt/helpdesk/agent.py status      # turns: 1
 openshell logs alice
 openshell sandbox stop alice           # the actor is checkpointed and its worker freed
-openshell sandbox start alice          # restored, new credentials, workload restarted
+openshell sandbox start alice          # booted from its snapshot, new credentials, a new workload
 openshell sandbox delete alice
 ```
 
@@ -343,16 +347,20 @@ workload as that identity in `/sandbox`. The image's `WORKDIR` is not used.
 ### 4. The lifecycle test
 
 ```sh
-harness/scripts/gateway-test.sh    # about one minute
+harness/scripts/gateway-test.sh    # about two and a half minutes
 harness/scripts/soak.sh 10         # the same, ten times in a row
 ```
 
 `gateway-test.sh` drives two sandboxes through the gateway: create to Ready,
 exec and logs, the egress allow-list, a chat, a refused suspend, stop and
-start, a Substrate-side resume behind a stop, a gateway pod restart behind a
-stop, a Substrate-side suspend with the memory check, the death of one
-sandbox's worker with the gateway's recovery (`stop`, then `start`), delete;
-the second sandbox stays untouched until the end. With `WITH_MODEL=1` the
+start (a file under `/sandbox` stays, the workload is a new one), a
+Substrate-side resume behind a stop (it fails, and the gateway stays
+Stopped), a gateway pod restart behind a stop, a Substrate-side suspend (a
+stop for the gateway), the death of one sandbox's worker with the gateway's
+recovery (`stop`, then `start`), delete;
+the second sandbox stays untouched until the end. Two of the minutes are the
+Substrate-side resume, which ends when its wakeup probes time out. With
+`WITH_MODEL=1` the
 chats go to the model endpoint. `soak.sh` keeps one log per run under
 `SOAK_LOGS` (default `$WORK/logs/soak-<time>`).
 
@@ -417,19 +425,22 @@ peer whose address is the sandbox's own. The sandbox and supervisor containers
 share the actor's network namespace, so the channel runs the other way round:
 the supervisor listens on the actor's address, `169.254.17.2:17777`, the same
 in every Substrate actor, and the sandbox dials it over TLS
-(`RuntimeInitiatedTlsTcp`). The driver gives the sandbox container its part of
-a launch only after the supervisor's agent saw that listener. In the worker
+(`RuntimeInitiatedTlsTcp`). The agent of the sandbox container starts
+`openshell-sandbox` only when that address listens. In the worker
 pod log, `Runtime-initiated Sandbox Protocol listener ready` is the supervisor
 and `Isolation boundary attached` is the pair.
 
 ### The agents
 
 Each agent writes to the worker pod log as `agent[supervisor]` or
-`agent[sandbox]`: `generation <id>: process <pid>` when it started a child,
-`generation <id> stops` when it ends one, the text of a question that failed
+`agent[sandbox]`: `generation <id>: the wait for <address>` when the agent of
+the sandbox container has its part and waits for the supervisor's listener,
+`generation <id>: process <pid>` when it started a child, the text of a
+question that failed
 (`the lookup of <host>`, `the request to <host>`, `<host> answered 401`,
 `403`, `404` or `409` with the driver's reason, or a reply that is for
-another container), and `the child ended (<status>)`. The driver logs `part
+another container), and `the child ended (<status>)`. An agent asks again
+one second after a question that failed. The driver logs `part
 of a launch handed out` for each part, and `part of a launch handed out
 again` when a part goes out a second time in one start: the first reply did
 not come to the agent, or another holder of the key of the container asked.
@@ -439,15 +450,17 @@ or that names no actor,
 `request of an agent of another actor` for a box that names another actor
 than the token, `agent refused` when a container of the start has no child,
 and `a container has no child` with what an agent reported. In a start that
-fails after a report, `agent refused` comes about one time a second.
+has a report, an agent that still asks gets `409`, and `agent refused` comes
+about one time a second. An agent that asks while no start of its actor is
+under way gets `404` with `no start of the actor is under way`.
 
 An agent that has no child reports it to the driver, and the gateway shows
 the sandbox as Error with that text. Nothing restarts the child before the
 next start: `stop`, then `start`. A start that fails carries the report in
 its error. The usual reports: `the container starts as uid <n>: the image
-must not name a USER`, `the child ended (<status>) before 169.254.17.2:17777
-listened` with the supervisor's own reason in the lines before it, and `the
-start of [...]: No such file or directory` for a path that the image lacks.
+must not name a USER`, `the child ended (<status>)` with the child's own
+reason in the lines before it, and `the start of [...]: No such file or
+directory` for a path that the image lacks.
 
 ### DNS
 
@@ -481,9 +494,9 @@ sandbox and started the workload.
 
 [`docs/shortcomings.md`](docs/shortcomings.md) lists what the driver, the
 agent and the harness do not do, and which of it needs a change in
-OpenShell or Substrate. The three that matter most: a start through the
-gateway restarts the workload, an image with a `USER` does not run, and each
-create is a cold boot.
+OpenShell or Substrate. The three that matter most: nothing keeps the memory
+of a workload, an image with a `USER` does not run, and each create and each
+start is a cold boot.
 
 ## License
 

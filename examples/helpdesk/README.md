@@ -3,9 +3,9 @@
 A Python helpdesk agent inside a real OpenShell sandbox, on a Substrate
 micro-VM actor, driven by a stock `openshell-gateway` through the driver.
 OpenShell's isolation holds (Landlock, seccomp-mediated egress, a policy DNS
-that answers for one host), and the agent's memory survives a Substrate
-suspend and resume: the chat history is a Python list in process memory, and
-the `turns` count in every reply is the evidence.
+that answers for one host). The chat history is a Python list in process
+memory, and the `turns` count in every reply is its length: each start of
+the sandbox boots a new workload, so the count is 0 after a start.
 
 `harness/scripts/gateway-test.sh` runs this workload through every lifecycle
 step; the root README has the walkthrough.
@@ -31,9 +31,9 @@ openshell sandbox exec alice -- python3 /opt/helpdesk/agent.py egress https://ex
 {"url": "https://example.com/", "reached": false, "error": "URLError: <urlopen error [Errno 13] Permission denied>"}
 ```
 
-`uptime_seconds` counts from the start of the workload. `turns` is the
-evidence of memory: a Substrate suspend and resume keeps it, and a start
-through the gateway sets it back to 0.
+`uptime_seconds` counts from the start of the workload. `turns` counts the
+chats of this workload. A start of the sandbox boots a new workload, so
+`turns` is 0 again.
 
 ## Build
 
@@ -83,5 +83,5 @@ Knobs: `ATESPACE`, `MODEL_NAME` (`qwen2.5:1.5b`), `MODEL_PORT` (`11434`).
 | `egress` to the model host says `reached: false` | The host is not in the policy, or the binary path is not `/usr/local/bin/python3.12`. | `data.yaml.tmpl`, then a new create. |
 | `egress` says `Temporary failure in name resolution` for every host | The workload's resolver is not `127.0.0.53`. | The agent writes it at the start of the sandbox container; `openshell sandbox exec <name> -- cat /etc/resolv.conf` shows it. |
 | The workload exits with `Permission denied` | No `--policy`: the gateway's default Landlock rules do not cover `/opt/helpdesk`. | Pass the rendered `data.yaml.tmpl`. |
-| A create fails after two minutes, and the error says `the child ended ... before 169.254.17.2:17777 listened` | The supervisor did not start or did not bind the actor address. | The supervisor container's log lines in the worker pod log. |
+| A create fails after two minutes, and the error says `the supervisor container: the child ended (<status>)` | The supervisor ended during the start. | The supervisor container's log lines in the worker pod log. |
 | `model-up.sh` waits for the rollout | The Ollama pod is still pulling the model. | `kubectl -n "${ATESPACE}" get pods`; the probe passes once the model is listed. |

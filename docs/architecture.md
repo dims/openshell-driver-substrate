@@ -9,8 +9,9 @@ OpenShell's gateway creates and drives sandboxes through a `ComputeDriver`
 gRPC contract. This repository is one such driver, running as its own process
 on a Unix socket. It maps each gateway call onto Substrate's `Control` API
 (`substrate.ateapi.v1`): a sandbox is an `Actor`, a workload is one
-`ActorTemplate`, the first start of a sandbox boots a micro-VM, and each
-later start restores the actor's own snapshot. Inside the VM, stock OpenShell
+`ActorTemplate`, and each start of a sandbox boots a micro-VM: the first one
+from the images, each later one with the root file system changes of the
+actor's own snapshot in place. Inside the VM, stock OpenShell
 binaries run unmodified, from stock images: `openshell-sandbox` holds the
 workload and `openshell-supervisor` enforces policy and audits. The first
 process of each container is a small agent of this repository, on an image
@@ -72,10 +73,10 @@ flowchart TB
   gw -- "compute_driver.proto" --> driver
   driver -- "Control RPCs" --> api
   kate -- "Control" --> api
-  api -- "Restore, Checkpoint" --> atelet
+  api -- "Run, Restore, Checkpoint" --> atelet
   ctl -. "creates, replaces" .-> pod
   atelet -- "RunWorkload, RestoreWorkload,<br/>CheckpointWorkload" --> ateom
-  ateom -- "boot, restore" --> vm
+  ateom -- "boot" --> vm
   atelet <-- "snapshot files" --> store
   sup -- "allowed connections, atunnel" --> egress
   egress --> model
@@ -139,12 +140,12 @@ The modules, each with one job. A module of rules does no I/O:
 | `keys` | The key of the agent in each container of a template, from the driver's key | Rules |
 | `plan` | The launch of one generation: what the agent of each container writes and runs, from the gateway's launch authentication | Rules |
 | `conditions` | Actor state, and what an agent reported, to gateway conditions | Rules |
-| `lifecycle` | Which calls a start, a stop and a hold send, by actor state | Rules |
+| `lifecycle` | Which calls a start and a stop send, by actor state | Rules |
 | `tickets` | The launch of each start under way, and what the agents reported | State, in memory |
 | `jwt` | The actor that a token names, against the IdP's keys | Effects |
 | `endpoint` | The endpoint of the agents | Effects |
 | `substrate` | The `Control` client: `ActorReader` and `ActorWriter` | Effects |
-| `registry` | The name, the stop mark and the generation of each sandbox, on disk | Effects |
+| `registry` | The gateway's name for each sandbox, on disk | Effects |
 | `driver` | The `ComputeDriver` service | Effects |
 | `watch` | The poll loop; it holds `ActorReader` only | Effects |
 
@@ -159,12 +160,12 @@ and the box around each of them. `agent/` is a workspace of its own and depends 
 | `get_capabilities` | Checks the gateway's extension metadata, names itself `substrate` and advertises no capability beside the compute contract, so the gateway refuses `openshell sandbox suspend` and `resume`; `gateway_manages_lifecycle`, `supports_sandbox_authentication` and `driver_reports_runtime_readiness` are false; CPU and memory limits are supported, GPUs are not. |
 | `validate_sandbox_create` | Requires `spec.template.image` with an `@sha256:` digest (ate-api-server rejects an unpinned image; the check saves a round trip) and resource limits that parse as Kubernetes quantities and are not above the operator's largest size; rejects GPU requests, `user_namespaces`, `agent_socket_path`, `platform_config`, resource requests and a policy whose `run_as_user` or `run_as_group` is a number other than 1000, each by name. |
 | `create_sandbox` | Names the template, `CreateActorTemplate` (an `AlreadyExists` is fine: the same name means the same template), the sandbox's name into the registry (before the actor exists: the gateway takes the name from every snapshot), `CreateActor` (an `AlreadyExists` for an actor of the same template is a retried create and is fine), one `GetActor` for the actor's template and uid, `CreateActorEgressPolicy` with the configured rules (before the first resume: the egress caches a missing policy; on a retried create, `GetActorEgressPolicy` and `UpdateActorEgressPolicy` put the configured rules into the policy that exists), then a start (below) with the launch from `spec.launch_authentication`. Refused without launch authentication. |
-| `start_sandbox` | `GetActor` for the uid, the name into the registry again, the launch of the new generation from the request's launch authentication, the stopped mark cleared, then a start: the launch into `tickets` for the agents of the actor, and `ResumeActor` with that uid as its guard. The endpoint writes the generation into the registry with the answer that tells the sandbox's agent to keep the launch. A `RUNNING` or `SUSPENDING` actor gets `SuspendActor` first and a `REVERTING` one `RevertActor`: the agents take a launch at a wakeup only, and each call finishes what an earlier one left under way. The start fails with `Unavailable` when the agents did not take the launch, and with the text of an agent's report when a call failed and an agent sent one. After a failed start the stopped mark goes back. `Aborted` when the name has a later actor. |
-| `stop_sandbox` | `GetActor`, the stopped mark set in the registry, then `SuspendActor` with synchronous durability: checkpoint, upload, free the worker, keep the snapshot. A `CRASHED` actor gets `RevertActor` instead, back to its last snapshot, and so does a `REVERTING` one, whose revert an earlier call left under way. Each write carries the uid that the read saw, and the revert the version too, so a revert cannot discard the state of an actor that runs again. After `Aborted` the driver reads and decides one more time. |
+| `start_sandbox` | `GetActor` for the uid, the name into the registry again, the launch of the new generation from the request's launch authentication, then a start: the launch into `tickets` for the agents of the actor, and `ResumeActor` with that uid as its guard, which boots the actor. A `RUNNING` or `SUSPENDING` actor gets `SuspendActor` first and a `CRASHED` or `REVERTING` one `RevertActor`: the agents take a launch at their boot only, and each call finishes what an earlier one left under way. The start fails with `Unavailable` when the driver did not hand out both parts of the launch, and with the text of an agent's report when a call failed and an agent sent one. `Aborted` when the name has a later actor. |
+| `stop_sandbox` | `GetActor`, then `SuspendActor` with synchronous durability: checkpoint, upload, free the worker, keep the snapshot. A `CRASHED` actor gets `RevertActor` instead, back to its last snapshot, and so does a `REVERTING` one, whose revert an earlier call left under way. Each write carries the uid that the read saw, and the revert the version too, so a revert cannot discard the state of an actor that runs again. After `Aborted` the driver reads and decides one more time. |
 | `suspend_sandbox` | Unimplemented. |
 | `delete_sandbox` | `DeleteActor`; Substrate deletes from any state. What `tickets` holds for the actor and the registry entry are dropped. The template stays; other actors may share it. |
 | `get_sandbox`, `list_sandboxes` | `GetActor`; `ListActors` walked to the last page (1000 per page), keeping the actors of `oshl-` templates. The gateway's name for a sandbox comes from the registry; the actor is named by the sandbox id. |
-| `watch_sandboxes` | Substrate has no watch RPC. The driver polls `ListActors` every 2 s, diffs against the last snapshot, and emits changed and deleted sandboxes. A running actor the gateway stopped, which Substrate resumed on its own, is suspended again from here. It stops when the gateway drops the stream or the driver gets SIGTERM. |
+| `watch_sandboxes` | Substrate has no watch RPC. The driver polls `ListActors` every 2 s, diffs against the last snapshot, and emits changed and deleted sandboxes. It changes no actor. It stops when the gateway drops the stream or the driver gets SIGTERM. |
 | `ensure_workspace` | `GetAtespace`, then `CreateAtespace` when it is missing, for the one configured atespace. The trait carries workspace identity only on create, so one atespace serves every workspace. |
 | `delete_workspace` | No-op. |
 | `authenticate_sandbox` | Unimplemented. |
@@ -179,8 +180,7 @@ store and 6 minutes for a resume, a suspend, a revert and a delete, and ends
 with `DeadlineExceeded` when it passes (`src/substrate.rs`). An interceptor adds
 `Authorization: Bearer` from a token file read for every call, so a
 rotated projected token needs no restart. TLS is on when a CA bundle is
-configured; a client certificate is optional and must come as a pair. A stop,
-a start and the suspend of a resumed actor take one lock per actor. At
+configured; a client certificate is optional and must come as a pair. At
 startup the driver drops the registry entries of actors that no longer exist.
 
 Conditions are the driver's only voice to the gateway, so `actor_state_conditions`
@@ -188,21 +188,22 @@ is written against the gateway's phase rules and pinned by a table test:
 
 | Actor state | Conditions reported | Gateway phase |
 |---|---|---|
-| RUNNING, not stopped by the gateway | `Ready=True` (ContainerRunning) | Ready |
-| RUNNING, not stopped by the gateway, and an agent reported that its container has no child | `Ready=False` (ContainerExited), the message with the report | Error: Substrate's state does not show a dead OpenShell process. A `stop` and a `start` run a new one |
-| RESUMING, REVERTING, not stopped by the gateway | `Ready=False` (ContainerStarting) | Starting while a gateway `start` is under way, else Provisioning. The gateway writes Starting before it calls `start_sandbox`, so no condition has to move a Stopped record |
-| SUSPENDING, after the gateway's stop | `Suspended=False` (PodTerminating, the reason the gateway reads as a stop in flight) | Provisioning |
-| RUNNING, RESUMING, REVERTING, SUSPENDED, after the gateway's stop and before its next start | `Suspended=True`, `Ready=False` (ContainerStopped) | Stopped. A resume Substrate did on its own is undone within a watch tick |
-| SUSPENDING, SUSPENDED, by Substrate alone | `Ready=False` (DependenciesNotReady) | Provisioning: the gateway keeps the credentials, and the supervisor's return after a Substrate resume makes it Ready again |
-| CRASHED | `Ready=False` (ContainerExited), the message with Substrate's crash reason | Error, on purpose: it needs `RevertActor` |
+| RUNNING | `Ready=True` (ContainerRunning) | Ready |
+| RUNNING, and an agent reported that its container has no child | `Ready=False` (ContainerExited), the message with the report | Error: Substrate's state does not show a dead OpenShell process. A `stop` and a `start` run a new one |
+| RESUMING, REVERTING | `Ready=False` (ContainerStarting) | Starting while a gateway `start` is under way, else Provisioning. The gateway writes Starting before it calls `start_sandbox`, so no condition has to move a Stopped record |
+| SUSPENDING | `Suspended=False` (PodTerminating, the reason the gateway reads as a stop in flight) | Stopping while a gateway `stop` is under way, else Provisioning |
+| SUSPENDED, with a snapshot | `Suspended=True`, `Ready=False` (ContainerStopped) | Stopped, whoever suspended the actor: its next resume is a boot, and only a start of the gateway brings a launch |
+| SUSPENDED, with no snapshot: in a create before its resume, and after the revert of a crash before the first stop | `Ready=False` (DependenciesNotReady) | Provisioning in a create. After the gateway's `stop` of a crashed sandbox the record stays Stopped, and a `start` boots the actor |
+| CRASHED | `Ready=False` (ContainerExited), the message with Substrate's crash reason, and with an agent's report when there is one | Error, on purpose: it needs `RevertActor` |
 | DELETING | `Ready=False` (ContainerStopped); the status `deleting` flag is set | Deleting |
 
-The stopped mark goes on before `SuspendActor` and off before `ResumeActor`.
-It lives in the registry (`src/registry.rs`), with the sandbox's name and the
-generation of the last start that its agents took: one file for each actor
-under `state_dir/sandboxes`, synced to the disk before the call goes on, so a
-stop cut short, a driver restart and a host crash keep it. No file holds a
-secret.
+The gateway holds a record Stopped after its own stop, whatever the driver
+reports, until its next start. So a `RESUMING` or `CRASHED` actor behind a
+stop shows as Stopped, and so does a `SUSPENDED` actor with no snapshot.
+
+The registry (`src/registry.rs`) holds the gateway's name for each sandbox
+and nothing else: one file for each actor under `state_dir/sandboxes`, synced
+to the disk before the call goes on. No file holds a secret.
 
 ### Template synthesis, `src/shape.rs`
 
@@ -243,7 +244,7 @@ The shape is code, and a change to a template field needs a driver build:
 | `runtime` volume | OpenShell's sandbox image (`images.sandbox`), at `/.openshell/runtime` in the sandbox container, for `openshell-sandbox`. |
 | `identity` volume | The actor's uid from Substrate, as `/run/ate/actor-uid` in both containers. |
 | Wakeup probes | `GET /healthz` on port 17902 (sandbox) and 17901 (supervisor), which the agents answer. An activation has 120 s for both. |
-| Snapshots | Memory fidelity, and no golden snapshot: a golden snapshot would give every actor the memory of one agent. |
+| Snapshots | Rootfs fidelity, and no golden snapshot: a snapshot holds files and no memory, and each actor boots its own containers. |
 | Limits | The size of the micro-VM. |
 
 The agent's arguments are in the template too, so the agent holds no path and
@@ -262,12 +263,13 @@ ready when it exists.
 
 - **ate-api-server** owns the resources (`Atespace`, `ActorTemplate`, `Actor`,
   `Worker`, `EgressPolicy`, `Tag`) in postgres and runs the workflows: resume
-  picks a Worker and asks its node's atelet to restore; suspend asks for a
+  picks a Worker and asks its node's atelet to run the actor, or to restore
+  it when it has a snapshot; suspend asks for a
   checkpoint and clears the assignment; revert puts a crashed or running actor
   back at its last external snapshot; delete tears down from any state. It
   speaks gRPC over TLS with the `servicedns` trust bundle and a bearer token;
   it needs no client certificate.
-- **wakeup probes**: at each activation of an actor, a boot or a restore,
+- **wakeup probes**: at each activation of an actor, which is a boot here,
   the worker asks the probe of each container again and again until it
   answers 200, and the activation ends only then. A request has 250 ms. An
   activation whose probes do not answer in the template's timeout fails.
@@ -285,13 +287,16 @@ ready when it exists.
   with the sysctl that lifts the guest's privileged-port limit, writes the
   actor's `/etc/resolv.conf` and `/etc/hosts` into the rootfs base layer,
   launches cloud-hypervisor, serves the rootfs layers over virtiofsd, talks
-  to the kata-agent in the guest to start containers, and checkpoints or
-  restores the whole VM. A worker hosts as many actors as its capacity fits;
+  to the kata-agent in the guest to start containers. For a rootfs
+  checkpoint it pauses the guest, archives the rootfs upper layer of each
+  container and the durable dirs, and discards the guest. A restore of such
+  a snapshot is a cold boot with the upper layers back in place. A worker
+  hosts as many actors as its capacity fits;
   the helpdesk template asks for a worker's whole CPU, so its pool of two
   gives two concurrent actors.
-- **object store**: rustfs in kind, GCS on GKE. A snapshot is `base-id`,
-  `config.json`, `memory-ranges`, one rootfs upper tar per container, one tar
-  per durable dir, and `state.json`.
+- **object store**: rustfs in kind, GCS on GKE. A rootfs snapshot is one
+  rootfs upper tar per container and one tar per durable dir. The template
+  of this driver has no durable dir.
 - **atenet** is one binary in two roles. The egress terminates the actor's
   outbound `CONNECT`s and allows only the hosts and ports the actor's
   `EgressPolicy` names, 403 otherwise. The router, Substrate's mTLS ingress,
@@ -319,39 +324,36 @@ container that does not start as root cannot do this: the agent starts no
 child there and reports it. The supervisor container has no root phase. It
 runs as the user of OpenShell's image, with no capability.
 
-Then both agents do the same thing (`agent/src/run.rs`):
+Then both agents do the same thing (`agent/src/run.rs`). The life of an agent
+is one boot of its container:
 
-- The agent listens on its probe port. A request of the wakeup probe makes it
-  ask the driver, and the request gets 200 only when the driver's answer
-  `keep` comes while the request waits, 100 ms at most
-  (`HOLD` in `agent/src/run.rs`). Any other request gets 503, and Substrate
-  asks again. After a question that failed, the agent asks again only at the
-  next request.
+- The agent listens on its probe port. A request of the wakeup probe gets 200
+  while the child of the agent runs, and 503 before and after, and Substrate
+  asks again. The agent sends nothing to the driver for a probe request.
+- The agent asks the driver for the part of its container in the launch,
+  until it gets it. After a question that failed, it asks again 1 s later. A
+  question fails while no start of the actor is under way.
 - A question is `POST /v1/agent` to the driver through the egress: the uid
   of the actor, which the agent reads from `/run/ate/actor-uid` at its start,
-  the generation that the container runs, and the public half of a key that
+  and the public half of a key that
   the agent makes for the question. It is in a box to the driver's key from
   the key of the container, which the agent reads from its environment at its
-  start. The answer is in a box from the driver's key to the key of the
-  question. It names the uid of the actor and the container, and the agent
-  takes no answer for another one.
-- `run` carries a manifest: files, an environment, a command, and for the
-  supervisor an address that must listen. The agent stops its child, ends
-  each other process of its container, removes the child's files, writes the
-  new ones, starts the command, and waits for the address. Then it asks
-  again, and the driver answers `keep`. So the
-  probe of the supervisor container passes when the supervisor listens, and
-  the probe of the sandbox container when `openshell-sandbox` is started.
-- `wait` means that the driver has nothing for this container yet. The agent
-  stops its child and asks again after 200 ms.
-- `keep` answers a question which says that the container runs what the
-  driver holds. It names the generation, and the agent takes it only when it
-  runs that generation. Then the gate opens for the probe request that waits.
-- Between wakeups the agent collects ended processes, as process 1 does. When
+  start. The answer is the manifest of the container, in a box from the
+  driver's key to the key of the
+  question. The box names the uid of the actor and the container, and the
+  agent takes no answer for another one.
+- A manifest carries files, an environment, a command, and for the sandbox
+  container an address that must listen: `169.254.17.2:17777`, where the
+  supervisor listens. The agent waits until that address listens, writes the
+  files and starts the command. Then it asks no more. So the
+  probe of the supervisor container passes when `openshell-supervisor` is
+  started, and the probe of the sandbox container when `openshell-sandbox`
+  is started, after the supervisor listens.
+- From then on the agent collects ended processes, as process 1 does. When
   its child ends, it ends each other process of its container, removes the
-  child's files and tells the driver which generation ended. The driver shows
-  the sandbox as Error. The agent starts no child again before the driver
-  hands out a launch.
+  child's files and tells the driver which generation ended, again each
+  30 s. The driver shows the sandbox as Error. The agent starts no child
+  again: the next start of the sandbox is a boot, with new agents.
 
 **What the two children do.**
 
@@ -369,8 +371,8 @@ Then both agents do the same thing (`agent/src/run.rs`):
   the allowed ones, serves `exec` and `connect` over its SSH relay, and writes
   Open Cybersecurity Schema Framework (OCSF) audit lines.
 - **sandbox**: `openshell-sandbox` on its bootstrap file and a TLS pair, mode
-  0600 below `/.openshell/channel/sandbox`. The driver hands this part out
-  only after the supervisor's agent said that the supervisor listens.
+  0600 below `/.openshell/channel/sandbox`. The agent starts it only when
+  `169.254.17.2:17777` listens.
   `openshell-sandbox` reads its bootstrap and unlinks it, checks the
   `substrate.actor_uid` claim against `/run/ate/actor-uid`, refuses to run
   unless it is non-root, capability-free and `no_new_privs`, and probes the
@@ -378,7 +380,7 @@ Then both agents do the same thing (`agent/src/run.rs`):
   loopback confinement and a DNS relay bind. Then it dials its supervisor at
   `169.254.17.2:17777` and serves TLS over that connection. It forks the
   workload under seccomp and Landlock, as uid and gid 1000 in `/sandbox`, and
-  brokers the workload's network calls. A new generation restarts it.
+  brokers the workload's network calls.
 
 The boundary channel runs from the sandbox to the supervisor. OpenShell
 refuses a boundary listener on a loopback address and a supervisor peer whose
@@ -401,21 +403,15 @@ sequenceDiagram
   A->>SU: start the agent, role supervisor
   A->>SB: start the agent, role sandbox, as root
   SB->>SB: root phase: resolver file, three directories, drop to 1000:1000, no_new_privs
-  Note over A,SB: the wakeup probes ask GET /healthz on 17901 and 17902 until each answers 200. Each request makes the agent ask the driver
-  SU->>D: ask, in the box of the supervisor container: the actor uid, no generation, a key for the question
-  D-->>SU: run: the supervisor's manifest, in a box for that key
-  SB->>D: ask, in the box of the sandbox container: the actor uid, no generation
-  D-->>SB: wait
+  Note over A,SB: the wakeup probes ask GET /healthz on 17901 and 17902 until each answers 200. An agent answers 503 until its child runs
+  SU->>D: ask, in the box of the supervisor container: the actor uid, a key for the question
+  D-->>SU: the supervisor's manifest, in a box for that key
   SU->>SU: write the files, start openshell-supervisor
-  Note over SU,SB: the supervisor listens on 169.254.17.2:17777, "Runtime-initiated Sandbox Protocol listener ready"
-  SU->>D: ask: the generation
-  D-->>SU: keep
   SU-->>A: 200 for the supervisor's probe
-  SB->>D: ask: no generation
-  D-->>SB: run: the sandbox's manifest, in a box for the key of that question
-  SB->>SB: write the files, start openshell-sandbox
-  SB->>D: ask: the generation
-  D-->>SB: keep
+  SB->>D: ask, in the box of the sandbox container: the actor uid, a key for the question
+  D-->>SB: the sandbox's manifest, in a box for the key of that question. It names 169.254.17.2:17777
+  Note over SU,SB: the supervisor listens on 169.254.17.2:17777, "Runtime-initiated Sandbox Protocol listener ready"
+  SB->>SB: the address listens: write the files, start openshell-sandbox
   SB-->>A: 200 for the sandbox's probe
   A-->>A: both probes answered: the actor is RUNNING, and ResumeActor returns
   Note over SB,SU: qualification gates: non-root uid and gid, empty capability sets, no_new_privs, task-memory probe, Landlock allow and deny under /tmp, seccomp notification, socket virtualization, DNS relay bind, loopback confinement
@@ -435,11 +431,12 @@ stateDiagram-v2
   direction TB
   [*] --> SUSPENDED: CreateActor
   SUSPENDED --> RESUMING: ResumeActor (create_sandbox, start_sandbox)
-  RESUMING --> RUNNING: restored
+  RESUMING --> RUNNING: booted, both probes answered
+  RESUMING --> CRASHED: wakeup probes timed out
   RUNNING --> SUSPENDING: SuspendActor (stop_sandbox)
   SUSPENDING --> SUSPENDED: checkpointed, worker freed
   RUNNING --> CRASHED: worker pod gone
-  CRASHED --> REVERTING: RevertActor (stop_sandbox)
+  CRASHED --> REVERTING: RevertActor (stop_sandbox, start_sandbox)
   REVERTING --> SUSPENDED: last external snapshot
   RUNNING --> DELETING: DeleteActor (delete_sandbox)
   SUSPENDED --> DELETING: DeleteActor
@@ -449,14 +446,12 @@ stateDiagram-v2
   note right of RUNNING
     gateway phase Ready
     Ready=True (ContainerRunning)
-    after a gateway stop: Stopped, and suspended again
     after an agent's report of a dead child: Error
   end note
   note left of SUSPENDED
-    Stopped after the gateway's stop
+    with a snapshot: Stopped
     Suspended=True, Ready=False (ContainerStopped)
-    by Substrate alone: Provisioning
-    Ready=False (DependenciesNotReady), credentials kept
+    with no snapshot: Ready=False (DependenciesNotReady)
   end note
   note left of RESUMING
     gateway phase Provisioning
@@ -469,43 +464,44 @@ stateDiagram-v2
   end note
 ```
 
-An actor is born `SUSPENDED`, with no snapshot. Its first resume boots the
-micro-VM and starts the two containers. Suspend and resume then move it
-between `RUNNING` and `SUSPENDED` through a checkpoint or a restore. If its
-worker pod disappears it is `CRASHED`; from there only `RevertActor`, which
+An actor is born `SUSPENDED`, with no snapshot. Each resume boots a micro-VM
+and starts the two containers. A suspend checkpoints the changes that the
+containers made to their root file systems and discards the guest, and the
+next resume boots the actor with those changes in place. If its worker pod
+disappears, or the wakeup probes of a resume time out, it is `CRASHED`; from
+there only `RevertActor`, which
 puts it back at its last external snapshot, or delete are allowed. The gateway
 sees `CRASHED` as Error; its `stop` makes the driver revert the actor, and the
-next `start` restores it.
+next `start` boots it.
 
 The gateway refuses its own suspend (`openshell sandbox suspend`): the
 driver does not advertise the capability, and `suspend_sandbox` answers
-Unimplemented. A `start` mints a new generation and restores the actor.
-Inside, each agent asks the driver at the wakeup, gets its part of the new
-launch, and replaces its child, so the workload restarts: OpenShell (`main`
-of 2026-12-03) gives a new-generation supervisor no way onto a running
+Unimplemented. A `start` mints a new generation and boots the actor.
+Inside, each agent asks the driver at its boot, gets its part of the new
+launch, and starts its child, so each start has a new workload: OpenShell
+(`main` of 2026-12-03) gives a new-generation supervisor no way onto a running
 sandbox (the sandbox keeps its first TLS identity and session id in memory,
-and `openshell-sandbox` does not implement `SuspendBoundary`). The restore
-itself is still a restore, not a boot.
+and `openshell-sandbox` does not implement `SuspendBoundary`). The files that
+the workload wrote under `/sandbox` are there after the start.
+Nothing keeps the memory of a workload.
 
-The agents take a launch at a wakeup only, and `ResumeActor` does nothing on
+The agents take a launch at their boot only, and `ResumeActor` does nothing on
 an actor that runs. So a `start` of a `RUNNING` actor suspends it first. After
-the calls of a start the driver checks that both agents said that they run
-the launch of this start, and the start fails when they did not. Only a
-launch that both agents said they run goes into the registry as the sandbox's
-generation. The endpoint writes it with the answer `keep` to the sandbox's
-agent (`reply` in `src/endpoint.rs`), so a start that the gateway drops
-after that answer keeps it.
+the calls of a start the driver checks that it handed out both parts of the
+launch of this start (`Start::taken` in `src/tickets.rs`), and the start fails
+when it did not: the resume was no boot, or the agents of the boot have the
+parts of an earlier start.
 
-A suspend from the Substrate side (`kubectl-ate suspend`) keeps the whole VM,
-workload memory included. The driver reports it as a wait, not a stop: the
-gateway shows Provisioning, keeps the sandbox's credentials and admits only
-`delete`. When Substrate resumes the actor, each agent asks the driver, the
-driver has no start under way and answers `keep` to a container that runs the
-launch of the last start, and the sandbox is Ready again, memory intact, when
-the supervisor reconnects. A stop would retire the credentials and force a
-new generation. A resume from the Substrate side of a sandbox the gateway
-stopped is undone: the driver keeps reporting Stopped and suspends the actor
-again within a watch tick.
+A suspend from the Substrate side (`kubectl-ate suspend`) is a stop for the
+gateway. The driver reports a `SUSPENDED` actor that has a snapshot as
+Stopped, whoever suspended it, and a `start` boots it with a new workload. A
+resume from the Substrate side of a stopped sandbox boots the micro-VM, and
+its agents get no launch: the driver answers 404 while no start of the actor
+is under way. Substrate ends that resume when its wakeup probes time out,
+120 s later, and the actor is `CRASHED`. The gateway shows Stopped the whole
+time, and its next `start` reverts the actor and boots it. Known from the
+code, not tested: a gateway `start` while such a resume is in flight gets
+`ABORTED` from Substrate, which holds a lease on the actor for the resume.
 
 ## Sequences
 
@@ -538,11 +534,11 @@ sequenceDiagram
   W->>W: boot the micro-VM, start the two containers
   W->>AG: wakeup probes, again and again
   AG->>D: ask, through the egress with the actor JWT
-  D-->>AG: run, then keep (see Credentials)
+  D-->>AG: the part of each container in the launch (see Credentials)
   AG-->>W: 200 from both containers
   W-->>API: RUNNING
   API-->>D: ResumeActor returns
-  Note over D,AG: the generation went to the registry with the answer keep to the sandbox's agent. The driver checks that both agents said that they run this launch, and drops the ticket
+  Note over D,AG: the driver checks that it handed out both parts of this launch, and drops the ticket
   D-->>GW: CreateSandboxResponse
   Note over GW,AG: the supervisor's session takes the gateway to Ready
   loop watch_sandboxes: ListActors every 2 s, diffed
@@ -551,8 +547,9 @@ sequenceDiagram
   end
 ```
 
-Every `create_sandbox` is a boot of a micro-VM: there is no golden snapshot
-to restore. In the harness runs the gateway shows `Ready` about two seconds
+Every `create_sandbox` is a boot of a micro-VM, and so is every
+`start_sandbox`: there is no golden snapshot, and a snapshot holds no
+memory. In the harness runs the gateway shows `Ready` about two seconds
 after the create. The gateway's provisioning ceiling is far above this.
 
 ### Reaching the agent, and the two egress layers
@@ -628,8 +625,8 @@ sequenceDiagram
   Note over OP,API: RUNNING → SUSPENDING
   API->>AT: Checkpoint
   AT->>AM: CheckpointWorkload
-  Note over AT,S: pause the VM, dump guest memory, tar the rootfs uppers and the durable dirs
-  AM->>AM: write base-id, config.json, memory-ranges, rootfs-upper-*.tar, durable-dir-*.tar, state.json to a directory of the node
+  Note over AT,S: pause the VM, tar the rootfs upper of each container. No guest memory is written
+  AM->>AM: write rootfs-upper-*.tar to a directory of the node
   AM->>AM: tear the VM down, "Actor checkpointed"
   AT->>S: upload the snapshot files
   Note over OP,AT: SUSPENDED, the worker assignment cleared, the worker shows 0/1000
@@ -639,22 +636,22 @@ sequenceDiagram
   API->>AT: Restore
   AT->>S: fetch the snapshot files
   AT->>AM: RestoreWorkload
-  Note over AT,S: cloud-hypervisor restore, virtiofs lowers, tap, "Actor restored"
+  Note over AT,S: a cold boot of a new micro-VM with the rootfs uppers back in place, "Actor restored"
   AM->>AM: wakeup probes until each answers 200
-  Note over AM,S: each probe request makes an agent ask the driver. After a Substrate-side resume the driver answers keep, and process memory is back: turns and booted as they were
-  Note over AM,S: after a gateway start the driver hands out the new launch first. The agents replace the supervisor and the sandbox, so the workload starts again
+  Note over AM,S: the agents of the boot ask the driver. In a gateway start each gets its part of the new launch and starts its child, and the probes pass
+  Note over AM,S: in a resume that is no start of the driver they get 404, and the probes time out
   API->>API: RUNNING
 ```
 
-A checkpoint pauses the VM, writes guest memory plus the rootfs upper layers
-and the durable dirs to the object store, and tears the VM down. The worker is
-free at once. A resume picks any free worker, possibly on a different pod,
-fetches the snapshot, and restores it. Process memory is exactly as it was:
-the two agents, the helpdesk agent's chat history and its `booted` timestamp
-included. A restore is a wakeup, so each agent asks the driver before its
-probe passes. After a gateway `start`, the new generation replaces the
-supervisor and the sandbox inside the restored VM, and the workload starts
-again; see [Lifecycle](#lifecycle).
+A checkpoint pauses the VM, writes the rootfs upper layer of each container
+to the object store, and tears the VM down. It writes no guest memory. The
+worker is free at once. A resume picks any free worker, possibly on a
+different pod, fetches the snapshot, and boots a new micro-VM with the upper
+layers in place. No process is in a snapshot: the two agents, the two
+OpenShell processes and the workload are new, and the helpdesk agent's chat
+history and its `booted` timestamp start again. The agents of the boot ask
+the driver before their probes pass. In a gateway `start` they get the
+launch of the new generation; see [Lifecycle](#lifecycle).
 
 ### A host dies
 
@@ -679,21 +676,22 @@ sequenceDiagram
   DEP->>AM: create the replacement pod
   AM->>CTL: register
   CTL->>API: new Worker ACTIVE, about a second
-  OP->>API: RevertActor(alice)
+  OP->>API: openshell sandbox stop, which the driver turns into RevertActor(alice)
   Note over API,DEP: CRASHED → REVERTING → SUSPENDED, holding the last external snapshot
-  OP->>API: ResumeActor(alice)
+  OP->>API: openshell sandbox start, which the driver turns into ResumeActor(alice)
   Note over OP,API: ResourceExhausted if it beats the registration, so retry
-  API->>AM: Restore on the new worker
-  API-->>OP: RUNNING, turns back at the last suspend
+  API->>AM: boot on the new worker, with the files of the last snapshot
+  API-->>OP: RUNNING, a new workload
 ```
 
 A worker pod that vanishes takes its actor to `CRASHED`, and the Deployment
 replaces the pod within seconds. A plain `kubectl delete pod` does not model
 this: the pool's grace period is an hour and ateworker waits for the guest
-workloads, so the actor stays `RUNNING` on a `DRAINING` worker. Recovery is
-`RevertActor` then a resume, which through the gateway is Error, `stop`,
-`start`; everything since the last snapshot is lost, and the new generation
-restarts the workload.
+workloads, so the actor stays `RUNNING` on a `DRAINING` worker. Recovery
+through the gateway is Error, `stop`, `start`: the driver sends
+`RevertActor`, then `ResumeActor`. What the containers wrote since the last
+stop is lost, and a sandbox that had no stop boots from its images. The
+workload is a new one, as after each start.
 
 ## Credentials
 
@@ -707,7 +705,7 @@ it (`src/plan.rs`): a manifest for each container, with the files, the
 environment and the command of its OpenShell process, and a new TLS pair for
 the boundary. A template is shared, so none of this is in a template or in an
 image. The driver holds the launch in memory for the time of the start
-(`src/tickets.rs`), and the agents get it at the wakeup:
+(`src/tickets.rs`), and the agents get it at their boot:
 
 ```mermaid
 %%{init: {"sequence": {"wrap": true}}}%%
@@ -722,23 +720,21 @@ sequenceDiagram
   GW->>D: CreateSandbox or StartSandbox: the launch authentication, the generation
   Note over GW,D: the launch: auth.json, runtime-descriptor.json and the gateway CA for the supervisor, bootstrap.json and a new TLS pair for the sandbox, the main-process spec, the actor uid as a resource claim. In memory, as the ticket of this start
   Note over D,EG: CreateActorEgressPolicy on the first create, then ResumeActor
-  Note over SU,SB: the wakeup: Substrate asks the probes, and each request makes an agent ask the driver
-  SU->>EG: POST /v1/agent, a box from the key of the supervisor container: ask, the actor uid, the generation it runs, a key for the question
+  Note over SU,SB: the boot: each agent asks the driver for its part, and again 1 s after a question that failed
+  SU->>EG: POST /v1/agent, a box from the key of the supervisor container: ask, the actor uid, a key for the question
   Note over EG,SU: plain HTTP to the host and port of network.launch_host
   EG->>D: the same request with Authorization: Bearer <actor JWT>
   Note over D,EG: the EgressPolicy rule replaces the header with the actor JWT, audience = the driver, 600 s
   Note over GW,EG: the driver verifies the JWT against the IdP's JWKS: signature, issuer, audience, expiry, sub = actor/<atespace>/<name>. The uid of the token must be the uid of the ticket and the uid in the box
-  D-->>SU: run, with the supervisor's manifest, in a box from the driver's key to the key of the question. The box names the actor uid and the supervisor container
+  D-->>SU: the supervisor's manifest, in a box from the driver's key to the key of the question. The box names the actor uid and the supervisor container
   SU->>SU: open the box, check the actor uid and the container, write the files with mode 0600, start openshell-supervisor
+  Note over EG,SU: the supervisor's probe gets 200 while openshell-supervisor runs
   SU->>GW: ConnectSupervisor through the egress (tlsPassthrough rule), "supervisor session: accepted"
-  SU->>D: ask again when 169.254.17.2:17777 listens
-  D-->>SU: keep: the supervisor's probe gets 200
   SB->>D: ask, in a box from the key of the sandbox container
-  D-->>SB: wait, until the supervisor's agent said that it runs its part. Then run, with the sandbox's manifest, in a box
-  SB->>SB: write the files, start openshell-sandbox, which checks the claim against /run/ate/actor-uid
-  SB->>D: ask again
-  D-->>SB: keep, and the generation goes to the registry: the sandbox's probe gets 200
-  Note over GW,D: ResumeActor returns. The driver checks that both agents said that they run the launch, and drops the ticket
+  D-->>SB: the sandbox's manifest, in a box for the key of that question. It names the address 169.254.17.2:17777
+  SB->>SB: wait until 169.254.17.2:17777 listens, write the files, start openshell-sandbox, which checks the claim against /run/ate/actor-uid
+  Note over SU,SB: the sandbox's probe gets 200 while openshell-sandbox runs
+  Note over GW,D: ResumeActor returns. The driver checks that it handed out both parts of the launch, and drops the ticket
   SB->>SU: dial 169.254.17.2:17777, serve TLS, "Isolation boundary attached"
   SU->>GW: configuration report, Ready
 ```
@@ -763,8 +759,7 @@ Seven things make this safe:
    it, and only as the answer to a question that it sent.
 5. The box of a reply names the uid of the actor and the container that the
    driver made it for, and the agent takes no reply for another one. A
-   `keep` names its generation, and an agent that runs another one does not
-   take it. A reader of the template has the keys of the containers and can
+   reader of the template has the keys of the containers and can
    make a question in the place of an agent's. The reply to it names the
    actor of its token and the container of its key.
 6. The launch is bound to the actor's uid: the endpoint refuses a token whose
@@ -773,35 +768,31 @@ Seven things make this safe:
    `/run/ate/actor-uid`, so material for an earlier actor of the same name is
    never accepted.
 7. The driver keeps no credential of a sandbox on disk: its state directory
-   has names, stop marks and generations only.
+   has the names of the sandboxes only.
 
-A wakeup that is no start of the driver, such as a Substrate-side resume,
-hands out nothing. The driver answers `keep` to a container that runs the
-generation of the last start that the agents took (`src/endpoint.rs`), and
-404 to any other.
+A boot that is no start of the driver, such as a Substrate-side resume, gets
+nothing. The driver answers 404 to each question while no start of the actor
+is under way (`src/endpoint.rs`).
 
 The endpoint checks the token, the atespace and the registry before it reads
 the body of a request. It reads 64 KiB at most, for 10 s at most.
 
 The limits of this, the plain HTTP hop, the token on it, the keys of the
 agents in each template, one uid for the agent and the workload, and the
-credentials inside per-actor snapshots, are in
+TLS key of the boundary inside each snapshot, are in
 [shortcomings.md](shortcomings.md).
 
 ## What a snapshot is, and what it is not
 
-A snapshot is the whole VM: guest memory, the rootfs upper layers, the durable
-dirs. So it holds the two agents with their keys, the two OpenShell processes
-with their credentials, and the workload. It is not a health check: Substrate
+A snapshot is the rootfs upper layer of each container: the files that the
+container wrote. It holds no memory and no process, so the two agents, the
+two OpenShell processes and the workload are not in it, and each resume boots
+new ones. It is not a health check either: Substrate
 reports an actor `RUNNING` whatever runs inside it. Two things cover that
 here. An agent tells the driver when its child ends, and the gateway shows
-Error. And a restore is a wakeup: the probe of a container passes only when
-the driver answers `keep` with the generation that the container runs.
-Outside a start, the driver names only the generation of the last start that
-the agents took. A container whose child was dead in the
-snapshot runs no generation, so a Substrate-side resume of such an actor
-fails at the probe timeout, and a gateway `start` gives the container a new
-child. Read the worker pod's log after a start: `Runtime-initiated Sandbox
+Error. And the probe of a container passes only while the child of its agent
+runs, so a boot whose agents get no launch fails at the probe timeout.
+Read the worker pod's log after a start: `Runtime-initiated Sandbox
 Protocol listener ready`, `Isolation boundary attached` and `PROC:LAUNCH` are
 the signs of a healthy actor.
 
