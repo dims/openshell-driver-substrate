@@ -320,16 +320,83 @@ async fn suspend_is_the_sequence_of_a_stop() {
 }
 
 #[tokio::test]
-async fn a_failed_stop_leaves_the_mark() {
+async fn stop_tries_once_more_after_aborted_and_a_failed_stop_leaves_the_mark() {
     let f = fixture();
     f.create("s1").await.unwrap();
-    f.fake.fail_next(
-        "SuspendActor",
-        Status::aborted("another operation is in progress for this actor"),
-    );
+    f.fake.take_calls();
+    for _ in 0..2 {
+        f.fake.fail_next(
+            "SuspendActor",
+            Status::aborted("another operation is in progress for this actor"),
+        );
+    }
     let err = f.stop("s1").await.unwrap_err();
     assert_eq!(err.code(), Code::Aborted);
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            "GetActor s1",
+            "SuspendActor s1",
+            "GetActor s1",
+            "SuspendActor s1"
+        ]
+    );
     assert_eq!(f.state("s1"), Some(ActorState::Running));
+    assert!(f.stopped("s1"));
+}
+
+#[tokio::test]
+async fn stop_does_not_revert_an_actor_that_runs_again_after_the_read() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.fake.set_actor_state("s1", ActorState::Crashed);
+    f.fake.take_calls();
+    // An operator's revert and resume.
+    f.fake.before("RevertActor", |fake| {
+        fake.set_actor_state("s1", ActorState::Running);
+    });
+    f.stop("s1").await.unwrap();
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            "GetActor s1",
+            "RevertActor s1",
+            "GetActor s1",
+            "SuspendActor s1"
+        ]
+    );
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+}
+
+#[tokio::test]
+async fn stop_and_start_name_the_actor_they_read_and_not_a_later_one_of_the_name() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.fake.take_calls();
+    let t = template_name();
+    let again = move |state| move |fake: &FakeControl| fake.add_actor("s1", &t, state);
+
+    // The stop reads the new actor and suspends it.
+    f.fake
+        .before("SuspendActor", again.clone()(ActorState::Running));
+    f.stop("s1").await.unwrap();
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            "GetActor s1",
+            "SuspendActor s1",
+            "GetActor s1",
+            "SuspendActor s1"
+        ]
+    );
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+
+    // The bundle of a start is bound to the actor it read.
+    f.fake.before("ResumeActor", again(ActorState::Suspended));
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::Aborted);
+    assert_eq!(f.fake.take_calls(), ["GetActor s1", "ResumeActor s1"]);
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
     assert!(f.stopped("s1"));
 }
 
