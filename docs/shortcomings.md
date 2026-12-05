@@ -105,8 +105,11 @@ needs a change upstream and what to fix first here.
    lose the worker.** The agents take a launch at their boot only, so the
    driver suspends a `RUNNING` actor before it resumes it
    (`src/lifecycle.rs`). That is the case after a create or a start whose
-   answer the gateway lost, and for a `start` after the workload's main
-   process ended (item 5). The suspend frees the worker. When another actor
+   answer the gateway lost, for a `start` after the workload's main
+   process ended (item 5), and for a second `openshell sandbox start` while
+   the gateway shows Starting: the gateway sends the two one after the
+   other, and the second boots the sandbox again. The suspend frees the
+   worker. When another actor
    takes it in a full pool, the resume fails with `ResourceExhausted`, and
    the driver reports the sandbox that ran as Stopped.
 4. **A Substrate-side resume of a stopped sandbox gets no launch, and holds a
@@ -116,8 +119,9 @@ needs a change upstream and what to fix first here.
    agent gets 404 (`no start of the actor is under way`) each second
    (`src/endpoint.rs`). Substrate ends the resume when its wakeup probe gives
    up, 120 s later, and the actor is then `CRASHED`. The gateway shows
-   Stopped the whole time. The next `start` reverts the actor and boots it
-   (`src/lifecycle.rs`). An operator who wants the sandbox up has to
+   Stopped the whole time. A `start` after the resume ended reverts the
+   actor and boots it (`src/lifecycle.rs`). A `start` during the resume
+   fails (item 11). An operator who wants the sandbox up has to
    `openshell sandbox start`.
 5. **A dead supervisor or sandbox is reported, not restarted.** When the
    child of a container ends, its agent tells the driver, and the driver
@@ -148,9 +152,12 @@ needs a change upstream and what to fix first here.
    actor and tries one more time after `Aborted`. The
    driver retries nothing else and does not queue. A `create` fails and the
    gateway compensates with `delete_sandbox`; a `start` fails with that
-   error, and the sandbox stays Stopped. An actor has one start at a time: a
-   second `start` fails with `Aborted` (`another start of actor <name> is
-   under way`) until the first returns (`src/driver.rs`).
+   error. After `ResourceExhausted` the sandbox stays Stopped. Item 11 has
+   the case of `Aborted`. An actor has one start at a time: a second
+   `start_sandbox` fails with `Aborted` (`another start of actor <name> is
+   under way`) until the first returns (`src/driver.rs`). The gateway sends
+   the starts of one sandbox one after the other, so two `openshell sandbox
+   start` at the same time do not get that answer (item 3).
 8. **`stop` blocks on the upload.** `SuspendActor` runs with
    synchronous durability (`src/driver.rs`, `checkpoint`), so the RPC lasts as
    long as the snapshot takes to reach the object store, up to the 6 minutes
@@ -170,16 +177,20 @@ needs a change upstream and what to fix first here.
     refuses the suspend of a `stop` (`FailedPrecondition`). So the actor
     holds its worker until a `start` goes on with the resume or a `delete`
     removes the actor. Which phase the gateway shows for it is not tested.
-11. **A gateway start during a Substrate-side resume fails.** Known from the
-    code only. While a resume that the driver did not start is in flight,
-    Substrate holds the lease of the actor, and the `ResumeActor` of a
-    `start` gets `ABORTED` (`another operation is in progress for this
+11. **A gateway start during a Substrate-side resume fails, and the sandbox
+    then needs a stop.** While a resume that the driver did not start is in
+    flight, Substrate holds the lease of the actor, and the `ResumeActor` of
+    a `start` gets `ABORTED` (`another operation is in progress for this
     actor`, `acquireLease` in `cmd/ateapi/internal/controlapi/workflow.go`).
-    The driver does not repeat a start. A `start` after the resume ended
-    reverts the actor and boots it (item 4). The driver holds the launch of
-    the failed start for the time of that call. Agents of the other boot
-    that ask in that time take it, and the actor then runs with the launch
-    of a start that failed.
+    The driver does not repeat a start. The gateway then shows Starting
+    until the resume ends, and Error after that, because the actor is
+    `CRASHED` (item 4). It refuses a `start` of a sandbox in Error, so the
+    way out is `stop`, then `start`. Known from the code only: the driver
+    holds the launch of the failed start for the time of that call. Agents
+    of the other boot that ask in that time take it, and the actor then
+    runs with the launch of a start that failed. Two such starts can each
+    give one container its part, and that boot then has the parts of two
+    launches.
 12. **The driver relies on each resume being a boot.** Known from the code
     only. The agents ask for a launch at their boot only, and the micro-VM
     worker at the pin discards the guest at a rootfs checkpoint
