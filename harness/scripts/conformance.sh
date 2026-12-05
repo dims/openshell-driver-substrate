@@ -54,6 +54,8 @@ for t in cargo git kubectl openssl ssh ssh-keygen openshell; do command -v "$t" 
 # shellcheck source=/dev/null  # CONFORMANCE_IMAGE
 . "$REPO/out/conformance.env"
 TEST_IMAGE=$CONFORMANCE_IMAGE
+kubectl -n "$ATESPACE" get configmap openshell-driver-config -o jsonpath='{.data.driver\.toml}' | grep -qxF "default = \"$TEST_IMAGE\"" ||
+  fail "the gateway's default image is not $TEST_IMAGE: run gateway-up.sh after harness/conformance/build.sh"
 mkdir -p "$OUT"
 
 step "openshell-conformance at $OPENSHELL_VERSION"
