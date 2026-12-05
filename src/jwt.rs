@@ -75,6 +75,15 @@ impl<'a> Token<'a> {
     }
 }
 
+/// Why a token gave no actor.
+#[derive(Debug, PartialEq)]
+pub enum Error {
+    /// The token fails the check.
+    Token(String),
+    /// The driver could not fetch the keys of the IdP.
+    Keys(String),
+}
+
 /// Verifies Substrate actor JWTs against the IdP's published keys.
 pub struct ActorJwtVerifier {
     issuer: String,
@@ -116,34 +125,37 @@ impl ActorJwtVerifier {
     }
 
     /// The actor the token names, as `atespace/name`, and its uid.
-    pub async fn verify(&self, token: &str) -> Result<(String, String), String> {
-        let token = Token::parse(token)?;
+    pub async fn verify(&self, token: &str) -> Result<(String, String), Error> {
+        let token = Token::parse(token).map_err(Error::Token)?;
         let key = match self.key(token.key_id(), false).await? {
             Some(key) => key,
             None => self
                 .key(token.key_id(), true)
                 .await?
-                .ok_or_else(|| format!("unknown key {}", token.key_id()))?,
+                .ok_or_else(|| Error::Token(format!("unknown key {}", token.key_id())))?,
         };
-        token.verify(&key, &self.issuer, &self.audience)
+        token
+            .verify(&key, &self.issuer, &self.audience)
+            .map_err(Error::Token)
     }
 
-    async fn key(&self, kid: &str, refresh: bool) -> Result<Option<Jwk>, String> {
+    async fn key(&self, kid: &str, refresh: bool) -> Result<Option<Jwk>, Error> {
         let mut keys = self.keys.lock().await;
         let age = keys.as_ref().map(|(_, fetched)| fetched.elapsed());
         let stale = age.is_none_or(|age| age >= JWKS_REFRESH_INTERVAL);
         let expired = age.is_some_and(|age| age >= JWKS_MAX_AGE);
         if keys.is_none() || expired || (refresh && stale) {
+            let failed = |e: reqwest::Error| Error::Keys(format!("{}: {e}", self.jwks_url));
             let set: JwkSet = self
                 .http
                 .get(&self.jwks_url)
                 .send()
                 .await
                 .and_then(reqwest::Response::error_for_status)
-                .map_err(|e| format!("{}: {e}", self.jwks_url))?
+                .map_err(failed)?
                 .json()
                 .await
-                .map_err(|e| format!("{}: {e}", self.jwks_url))?;
+                .map_err(failed)?;
             *keys = Some((set, Instant::now()));
         }
         Ok(keys.as_ref().and_then(|(set, _)| set.find(kid)).cloned())
@@ -232,6 +244,12 @@ pub(crate) mod tests {
             }
         }
 
+        /// The IdP with no key set at its JWKS URL.
+        pub(crate) fn down(mut self) -> Self {
+            self.jwks_url.push_str("/gone");
+            self
+        }
+
         /// The JWKS URL is plain HTTP, so the CA is parsed and not used.
         pub(crate) fn verifier(&self) -> ActorJwtVerifier {
             let ca = rcgen::generate_simple_self_signed(vec!["idp.test".to_string()])
@@ -300,7 +318,10 @@ pub(crate) mod tests {
             (no_kid, "token has no kid"),
         ] {
             let err = verifier.verify(&token).await.unwrap_err();
-            assert!(err.contains(refusal), "{refusal}: {err}");
+            assert!(
+                matches!(&err, Error::Token(text) if text.contains(refusal)),
+                "{refusal}: {err:?}"
+            );
         }
         // One key set served every token. The unknown key fetched no second
         // one: the first is newer than JWKS_REFRESH_INTERVAL.
