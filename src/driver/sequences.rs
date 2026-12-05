@@ -252,6 +252,18 @@ async fn create_records_the_name_before_the_actor_exists() {
 }
 
 #[tokio::test]
+async fn create_refuses_an_id_that_is_no_file_name_and_makes_no_actor() {
+    let f = fixture();
+    let err = f.create("a/b").await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{err}");
+    let calls = f.fake.take_calls();
+    assert!(
+        !calls.iter().any(|call| call.starts_with("CreateActor ")),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
 async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_actor_of_another_template()
  {
     let f = fixture();
