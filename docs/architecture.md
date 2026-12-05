@@ -165,7 +165,7 @@ and the box around each of them. `agent/` is a workspace of its own and depends 
 | `suspend_sandbox` | Unimplemented. |
 | `delete_sandbox` | `DeleteActor`; Substrate deletes from any state. What `tickets` holds for the actor and the registry entry are dropped. The template stays; other actors may share it. |
 | `get_sandbox`, `list_sandboxes` | `GetActor`; `ListActors` walked to the last page (1000 per page), keeping the actors of `oshl-` templates. The gateway's name for a sandbox comes from the registry; the actor is named by the sandbox id. |
-| `watch_sandboxes` | Substrate has no watch RPC. The driver polls `ListActors` every 2 s, diffs against the last snapshot, and emits changed and deleted sandboxes. A sandbox whose actor has a new version is a changed one: after a start and a stop between two polls the conditions are the same, and the gateway, which saw the supervisor come and go, shows Provisioning until an event comes. It changes no actor. It stops when the gateway drops the stream or the driver gets SIGTERM. |
+| `watch_sandboxes` | Substrate has no watch RPC. The driver polls `ListActors` every 2 s, diffs against the last snapshot, and emits changed and deleted sandboxes. A sandbox whose actor has a new version is a changed one: after a start and a Substrate-side suspend between two polls the conditions are the same, and the gateway, which saw the supervisor come and go, shows Provisioning until an event comes or its own sweep reads the sandbox, each minute. It changes no actor. It stops when the gateway drops the stream or the driver gets SIGTERM. |
 | `ensure_workspace` | `GetAtespace`, then `CreateAtespace` when it is missing, for the one configured atespace. The trait carries workspace identity only on create, so one atespace serves every workspace. |
 | `delete_workspace` | No-op. |
 | `authenticate_sandbox` | Unimplemented. |
@@ -493,9 +493,10 @@ an actor that runs. So a `start` of a `RUNNING` actor suspends it first. After
 the calls of a start the driver checks that it handed out both parts of the
 launch of this start (`Start::taken` in `src/tickets.rs`), and the start fails
 when it did not: the resume was no boot, or the agents of the boot have the
-parts of an earlier start. An actor has one start at a time. A second `start`
-fails with `ABORTED` while the first is under way: the agents of one boot
-would get the parts of two launches.
+parts of an earlier start. An actor has one start at a time. A second
+`start_sandbox` fails with `ABORTED` while the first is under way: the agents
+of one boot would get the parts of two launches. The gateway sends the starts
+of one sandbox one after the other.
 
 A suspend from the Substrate side (`kubectl-ate suspend`) is a stop for the
 gateway. The driver reports a `SUSPENDED` actor that has a snapshot as
