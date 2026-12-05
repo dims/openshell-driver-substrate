@@ -85,6 +85,8 @@ if [ "$cli_release" = dev ]; then [[ $cli == *"+g${OPENSHELL_VERSION:0:7}"* ]]; 
 step "driver image"
 # build.rs reads the proto from this clone, which kind-up.sh made.
 export SUBSTRATE_DIR=${SUBSTRATE_DIR:-$WORK/substrate}
+# A build for a target that the environment names writes to another place.
+rm -f "$REPO/target/release/openshell-driver-substrate"
 cargo build -q --release --manifest-path "$REPO/Cargo.toml" --target-dir "$REPO/target" -p openshell-driver-substrate
 mkdir -p "$DIR/image"
 cp "$REPO/target/release/openshell-driver-substrate" "$DIR/image/"
