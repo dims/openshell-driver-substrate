@@ -287,7 +287,7 @@ fn the_container_runs_what_the_driver_holds_before_the_probe_gets_200() {
 
     // The next wakeup with the same generation: the child stays.
     while driver.requests.try_recv().is_ok() {}
-    assert_eq!(agent.probe(), Some(503));
+    agent.wake();
     let Request::Ask {
         have, key: again, ..
     } = driver.next()
@@ -296,13 +296,11 @@ fn the_container_runs_what_the_driver_holds_before_the_probe_gets_200() {
     };
     assert_eq!(have.as_deref(), Some("1"));
     assert_eq!(again, key, "one key for the life of the agent");
-    agent.wake();
     assert_eq!(agent.child("1"), Some(first));
     assert!(runs(first));
 
     // A wakeup with a new generation: a new child and new files.
     driver.hold(Holds::Generation(agent.manifest("2")));
-    assert_eq!(agent.probe(), Some(503));
     agent.wake();
     let second = agent.running("2");
     assert!(!runs(first));
@@ -328,9 +326,8 @@ fn the_container_runs_what_the_driver_holds_before_the_probe_gets_200() {
             .is_err()
     );
     // The next wakeup: the agent has no generation and gets the one of the driver.
-    assert_eq!(agent.probe(), Some(503));
-    assert_eq!(driver.next_have(), None);
     agent.wake();
+    assert_eq!(driver.next_have(), None);
     until("a new child of generation 2 runs", || {
         agent.child("2").is_some_and(|child| child != second)
     });
@@ -345,6 +342,26 @@ fn the_container_runs_what_the_driver_holds_before_the_probe_gets_200() {
     driver.hold(Holds::Generation(agent.manifest("3")));
     agent.wake();
     agent.running("3");
+}
+
+#[test]
+fn a_request_that_no_wakeup_sent_leaves_nothing_for_the_next_wakeup() {
+    let driver = Driver::start(Holds::Wait);
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    driver.hold(Holds::Generation(agent.manifest("1")));
+    agent.wake();
+    let first = agent.running("1");
+
+    // Somebody asks the probe while the driver holds generation 1.
+    while driver.requests.try_recv().is_ok() {}
+    agent.probe();
+    assert_eq!(driver.next_have().as_deref(), Some("1"));
+
+    // The 200 of the next wakeup comes after the change to generation 2.
+    driver.hold(Holds::Generation(agent.manifest("2")));
+    agent.wake();
+    assert!(!runs(first));
+    agent.running("2");
 }
 
 #[test]
