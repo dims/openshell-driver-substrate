@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The `ateapi.Control` calls the driver makes, and the client that makes
-//! them against ate-api-server.
+//! The `ateapi.Control` calls the driver makes, the reads apart from the
+//! writes, and the client that makes them against ate-api-server.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -16,20 +16,34 @@ use tonic::{Request, Response, Status};
 
 use crate::{SubstrateDriverError, ateapi};
 
-/// The `ateapi.Control` RPCs the driver uses. A call returns the part of the
-/// response the driver reads.
+/// The `ateapi.Control` reads the driver makes. A call returns the part of
+/// the response the driver reads.
 #[tonic::async_trait]
-pub trait Control: Send + Sync {
+pub trait ActorReader: Send + Sync {
     async fn get_atespace(&self, req: ateapi::GetAtespaceRequest) -> Result<(), Status>;
+    async fn get_actor_template(
+        &self,
+        req: ateapi::GetActorTemplateRequest,
+    ) -> Result<ateapi::ActorTemplate, Status>;
+    async fn get_actor_egress_policy(
+        &self,
+        req: ateapi::GetActorEgressPolicyRequest,
+    ) -> Result<ateapi::EgressPolicy, Status>;
+    async fn get_actor(&self, req: ateapi::GetActorRequest) -> Result<ateapi::Actor, Status>;
+    async fn list_actors(
+        &self,
+        req: ateapi::ListActorsRequest,
+    ) -> Result<ateapi::ListActorsResponse, Status>;
+}
+
+/// The `ateapi.Control` writes the driver makes.
+#[tonic::async_trait]
+pub trait ActorWriter: ActorReader {
     async fn create_atespace(&self, req: ateapi::CreateAtespaceRequest) -> Result<(), Status>;
     async fn create_actor_template(
         &self,
         req: ateapi::CreateActorTemplateRequest,
     ) -> Result<(), Status>;
-    async fn get_actor_template(
-        &self,
-        req: ateapi::GetActorTemplateRequest,
-    ) -> Result<ateapi::ActorTemplate, Status>;
     async fn delete_actor_template(
         &self,
         req: ateapi::DeleteActorTemplateRequest,
@@ -39,19 +53,10 @@ pub trait Control: Send + Sync {
         &self,
         req: ateapi::CreateActorEgressPolicyRequest,
     ) -> Result<(), Status>;
-    async fn get_actor_egress_policy(
-        &self,
-        req: ateapi::GetActorEgressPolicyRequest,
-    ) -> Result<ateapi::EgressPolicy, Status>;
     async fn update_actor_egress_policy(
         &self,
         req: ateapi::UpdateActorEgressPolicyRequest,
     ) -> Result<(), Status>;
-    async fn get_actor(&self, req: ateapi::GetActorRequest) -> Result<ateapi::Actor, Status>;
-    async fn list_actors(
-        &self,
-        req: ateapi::ListActorsRequest,
-    ) -> Result<ateapi::ListActorsResponse, Status>;
     async fn resume_actor(&self, req: ateapi::ResumeActorRequest) -> Result<(), Status>;
     async fn suspend_actor(&self, req: ateapi::SuspendActorRequest) -> Result<(), Status>;
     async fn revert_actor(&self, req: ateapi::RevertActorRequest) -> Result<(), Status>;
@@ -125,8 +130,8 @@ const WORKER_DEADLINE: Duration = Duration::from_secs(360);
 type ControlClient =
     ateapi::control_client::ControlClient<InterceptedService<Channel, AuthInterceptor>>;
 
-/// `Control` on a channel to `ate-api-server`. The channel connects at the
-/// first call, and again after it loses the connection.
+/// The reads and the writes on a channel to `ate-api-server`. The channel
+/// connects at the first call, and again after it loses the connection.
 pub struct ApiControl {
     channel: Channel,
     bearer_token_path: Option<PathBuf>,
@@ -279,13 +284,55 @@ fn load_tls_config(
 }
 
 #[tonic::async_trait]
-impl Control for ApiControl {
+impl ActorReader for ApiControl {
     async fn get_atespace(&self, req: ateapi::GetAtespaceRequest) -> Result<(), Status> {
         let mut client = self.client().await?;
         within(self.store_deadline, "GetAtespace", client.get_atespace(req)).await?;
         Ok(())
     }
 
+    async fn get_actor_template(
+        &self,
+        req: ateapi::GetActorTemplateRequest,
+    ) -> Result<ateapi::ActorTemplate, Status> {
+        let mut client = self.client().await?;
+        within(
+            self.store_deadline,
+            "GetActorTemplate",
+            client.get_actor_template(req),
+        )
+        .await
+    }
+
+    async fn get_actor_egress_policy(
+        &self,
+        req: ateapi::GetActorEgressPolicyRequest,
+    ) -> Result<ateapi::EgressPolicy, Status> {
+        let mut client = self.client().await?;
+        within(
+            self.store_deadline,
+            "GetActorEgressPolicy",
+            client.get_actor_egress_policy(req),
+        )
+        .await
+    }
+
+    async fn get_actor(&self, req: ateapi::GetActorRequest) -> Result<ateapi::Actor, Status> {
+        let mut client = self.client().await?;
+        within(self.store_deadline, "GetActor", client.get_actor(req)).await
+    }
+
+    async fn list_actors(
+        &self,
+        req: ateapi::ListActorsRequest,
+    ) -> Result<ateapi::ListActorsResponse, Status> {
+        let mut client = self.client().await?;
+        within(self.store_deadline, "ListActors", client.list_actors(req)).await
+    }
+}
+
+#[tonic::async_trait]
+impl ActorWriter for ApiControl {
     async fn create_atespace(&self, req: ateapi::CreateAtespaceRequest) -> Result<(), Status> {
         let mut client = self.client().await?;
         within(
@@ -309,19 +356,6 @@ impl Control for ApiControl {
         )
         .await?;
         Ok(())
-    }
-
-    async fn get_actor_template(
-        &self,
-        req: ateapi::GetActorTemplateRequest,
-    ) -> Result<ateapi::ActorTemplate, Status> {
-        let mut client = self.client().await?;
-        within(
-            self.store_deadline,
-            "GetActorTemplate",
-            client.get_actor_template(req),
-        )
-        .await
     }
 
     async fn delete_actor_template(
@@ -358,19 +392,6 @@ impl Control for ApiControl {
         Ok(())
     }
 
-    async fn get_actor_egress_policy(
-        &self,
-        req: ateapi::GetActorEgressPolicyRequest,
-    ) -> Result<ateapi::EgressPolicy, Status> {
-        let mut client = self.client().await?;
-        within(
-            self.store_deadline,
-            "GetActorEgressPolicy",
-            client.get_actor_egress_policy(req),
-        )
-        .await
-    }
-
     async fn update_actor_egress_policy(
         &self,
         req: ateapi::UpdateActorEgressPolicyRequest,
@@ -383,19 +404,6 @@ impl Control for ApiControl {
         )
         .await?;
         Ok(())
-    }
-
-    async fn get_actor(&self, req: ateapi::GetActorRequest) -> Result<ateapi::Actor, Status> {
-        let mut client = self.client().await?;
-        within(self.store_deadline, "GetActor", client.get_actor(req)).await
-    }
-
-    async fn list_actors(
-        &self,
-        req: ateapi::ListActorsRequest,
-    ) -> Result<ateapi::ListActorsResponse, Status> {
-        let mut client = self.client().await?;
-        within(self.store_deadline, "ListActors", client.list_actors(req)).await
     }
 
     async fn resume_actor(&self, req: ateapi::ResumeActorRequest) -> Result<(), Status> {
