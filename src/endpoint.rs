@@ -507,8 +507,16 @@ mod tests {
     async fn a_report_is_why_the_container_has_no_child() {
         let fixture = fixture().await;
         let failed = || fixture.tickets.failed("alice", "u1");
+        let start = fixture.tickets.put("alice", "u1", launch("g1")).unwrap();
         assert_eq!(fixture.report("the child ended").await, StatusCode::OK);
         assert_eq!(failed().unwrap(), "the sandbox container: the child ended");
+        // The agent of the other container ends the wakeup at a 409.
+        let over = (
+            StatusCode::CONFLICT,
+            "a container of this start has no child".to_string(),
+        );
+        assert_eq!(fixture.ask(Role::Supervisor).await, Err(over));
+        drop(start);
 
         fixture.tickets.forget("alice");
         assert_eq!(fixture.report(&"x".repeat(2000)).await, StatusCode::OK);
