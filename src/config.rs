@@ -273,6 +273,7 @@ pub(crate) mod tests {
                 "ollama.ate-openshell-microvm.svc.cluster.local",
             ),
             ("MODEL_PORT", "11434"),
+            ("LARGEST_MEMORY", "1Gi"),
         ] {
             text = text.replace(&format!("${{{var}}}"), value);
         }

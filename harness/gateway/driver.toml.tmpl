@@ -19,9 +19,9 @@ default = "${DEFAULT_IMAGE}"
 
 [size]
 default = { cpu = "2", memory = "1Gi" }
-# No check runs a larger sandbox on the harness pool, whose worker pods have
-# 2 CPUs and 2Gi.
-largest = { cpu = "2", memory = "1Gi" }
+# LARGEST_MEMORY of gateway-up.sh. The workers of the harness pool have 2 CPUs
+# and WORKER_MEMORY of kind-up.sh.
+largest = { cpu = "2", memory = "${LARGEST_MEMORY}" }
 
 [network]
 launch_listen = "0.0.0.0:${LAUNCH_PORT}"

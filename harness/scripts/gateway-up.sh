@@ -22,7 +22,10 @@
 # in the atespace, 11434): the one host the egress rules let a workload reach
 # besides the gateway and the driver, DEFAULT_IMAGE (the image of a sandbox
 # that names none, by digest; default the image of harness/conformance/build.sh
-# when out/conformance.env exists, otherwise the one of out/helpdesk.env).
+# when out/conformance.env exists, otherwise the one of out/helpdesk.env),
+# LARGEST_MEMORY (the memory of the largest sandbox the driver accepts,
+# default 1Gi; a larger one needs workers with more WORKER_MEMORY, which
+# kind-up.sh sets).
 set -o errexit -o nounset -o pipefail
 shopt -s inherit_errexit
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
@@ -38,6 +41,7 @@ GATEWAY_IMAGE_REF=$OPENSHELL_REGISTRY/gateway:$OPENSHELL_VERSION
 export GATEWAY_PORT=17670 GATEWAY_HEALTH_PORT=17671 LAUNCH_PORT=17790 LAUNCH_AUDIENCE=openshell-driver-substrate
 export GATEWAY_HOST=openshell-gateway.${ATESPACE}.svc.cluster.local LAUNCH_HOST=openshell-driver.${ATESPACE}.svc.cluster.local
 export MODEL_HOST=${MODEL_HOST:-ollama.${ATESPACE}.svc.cluster.local} MODEL_PORT=${MODEL_PORT:-11434}
+export LARGEST_MEMORY=${LARGEST_MEMORY:-1Gi}
 mkdir -p "$DIR/pki" "$WORK/bin"
 export PATH=$WORK/bin:$PATH
 render() { "$REPO/harness/scripts/render.sh" "$1"; }

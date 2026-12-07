@@ -393,7 +393,9 @@ needs a change upstream and what to fix first here.
    and multi-node clusters are untested in this version.
 2. **Two sandboxes at a time.** The pool has two workers of two cores unless
    `POOL_REPLICAS` asks `kind-up.sh` for more, and the default size is two
-   cores (`harness/manifests`, `harness/gateway/driver.toml.tmpl`). The soak
+   cores (`harness/manifests`, `harness/gateway/driver.toml.tmpl`). A sandbox
+   gets 1Gi at most unless `LARGEST_MEMORY` and `WORKER_MEMORY` ask for
+   more. The soak
    runs are sequential; there is no load test.
 3. **Build on the target architecture.** `gateway-up.sh` mirrors one
    platform's manifests of OpenShell's images, builds the agent image for the
@@ -408,8 +410,9 @@ needs a change upstream and what to fix first here.
    and reaches new actors only. `model-up.sh` installs Ollama with
    `qwen2.5:1.5b` as that endpoint, on an emptyDir.
 6. **Reruns drift.** `kind-up.sh` moves the Substrate checkout and rebuilds
-   `kubectl-ate` while the cluster stays on the installed revision, treats one
-   existing Deployment as a finished install and never re-renders the pool.
+   `kubectl-ate` while the cluster stays on the installed revision, and treats
+   one existing Deployment as a finished install. A pool that exists keeps
+   its worker image.
 7. **Small fixed points.** One sandbox per actor on fixed ports; no search
    domains in the sandbox's `resolv.conf`, so workloads need fully qualified
    names; `prep-host.sh` pipes remote installers into a root shell and sets

@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Substrate on a kind cluster, ready for the gateway: the install with the
 # micro-VM class, the OpenShell worker pool and the atespace. Steps already
-# done are skipped.
+# done are skipped, except the pool: a rerun gives it POOL_REPLICAS and
+# WORKER_MEMORY again, and a change of the memory replaces the workers.
 #
 #   harness/scripts/kind-up.sh
 #
 # Environment: WORK (default $HOME/openshell-substrate; the Substrate clone,
 # bin/ and logs/ live under it), SUBSTRATE_REF (default the commit in substrate.rev),
-# ATESPACE (default ate-openshell-microvm), POOL_REPLICAS (the workers of a
-# new pool, default 2; each runs one sandbox), POST_KIND_HOOK (a script run
-# once the cluster exists, for a host firewall that blocks the kind bridge).
+# ATESPACE (default ate-openshell-microvm), POOL_REPLICAS (the workers of the
+# pool, default 2; each runs one sandbox), WORKER_MEMORY (the memory of a
+# worker, default 2Gi), POST_KIND_HOOK (a script run once the cluster exists,
+# for a host firewall that blocks the kind bridge).
 set -o errexit -o nounset -o pipefail
 shopt -s inherit_errexit
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
@@ -19,6 +21,7 @@ WORK=${WORK:-$HOME/openshell-substrate}
 SUBSTRATE_REF=${SUBSTRATE_REF:-$SUBSTRATE_REV}
 export ATESPACE=${ATESPACE:-ate-openshell-microvm}
 export POOL_REPLICAS=${POOL_REPLICAS:-2}
+export WORKER_MEMORY=${WORKER_MEMORY:-2Gi}
 POST_KIND_HOOK=${POST_KIND_HOOK:+$(realpath "$POST_KIND_HOOK")}
 INGRESS_CLIENT_ID=spiffe://cluster.local/ns/ate-system/sa/atenet-client
 POOL=openshell-microvm
@@ -85,19 +88,28 @@ kubectl get sandboxconfig microvm >/dev/null || fail "no SandboxConfig microvm"
 echo "ate-system up; microvm SandboxConfig version $(kubectl get sandboxconfig microvm -o jsonpath='{.spec.defaultVersion}')"
 
 step "worker pool and atespace"
-if kubectl -n "$ATESPACE" get workerpool "$POOL" >/dev/null 2>&1; then
-  echo "pool exists"
+generation() { kubectl -n "$ATESPACE" get "$1" "$POOL" -o jsonpath='{.metadata.generation}' 2>/dev/null || echo 0; }
+if ATEWORKER_MICROVM_IMAGE=$(kubectl -n "$ATESPACE" get workerpool "$POOL" -o jsonpath='{.spec.workerImage}' 2>/dev/null); then
+  echo "pool exists; it keeps its worker image"
 else
   go run ./cmd/ate-setup --kind publish worker-images > "$LOGS/worker-images.out" 2> "$LOGS/worker-images.err" ||
     { cat "$LOGS/worker-images.err"; fail "publish worker-images"; }
   ATEWORKER_MICROVM_IMAGE=$(grep -oE -m1 '[^ ]*ateworker-microvm[^ ]*@sha256:[0-9a-f]{64}' "$LOGS/worker-images.out") ||
     { cat "$LOGS/worker-images.out"; fail "no ateworker-microvm ref in the publish output"; }
-  export ATEWORKER_MICROVM_IMAGE
-  "$REPO/harness/scripts/render.sh" "$REPO/harness/manifests/openshell-microvm-pool.yaml.tmpl" | kubectl apply -f - >/dev/null
 fi
+export ATEWORKER_MICROVM_IMAGE
+pool=$(generation workerpool) workers=$(generation deployment)
+"$REPO/harness/scripts/render.sh" "$REPO/harness/manifests/openshell-microvm-pool.yaml.tmpl" | kubectl apply -f - >/dev/null
 kubectl-ate get atespace "$ATESPACE" >/dev/null 2>&1 || kubectl-ate create atespace "$ATESPACE" >/dev/null
+# The controller gives a new or changed pool to the Deployment of its workers,
+# and the wait for the workers must not pass on the ones from before.
+if [ "$(generation workerpool)" != "$pool" ]; then
+  changed() { [ "$(generation deployment)" -gt "$workers" ]; }
+  wait_for 120 "the change of the pool's Deployment" changed
+fi
+kubectl -n "$ATESPACE" rollout status deployment "$POOL" --timeout=600s >/dev/null
 active() { kubectl-ate get workers 2>/dev/null | awk -v pool="$POOL" '$2 == pool && $3 == "WORKER_STATE_ACTIVE"' | wc -l; }
-workers_active() { [ "$(active)" -ge "$POOL_REPLICAS" ]; }
+workers_active() { [ "$(active)" -eq "$POOL_REPLICAS" ]; }
 wait_for 600 "$POOL_REPLICAS active workers" workers_active
 echo "workers: $(active) active"
 

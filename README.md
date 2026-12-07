@@ -263,9 +263,12 @@ holds the clone,
 registry at `localhost:5001`, installs `ate-system` with the micro-VM class
 (`ate-setup --kind deploy ate-system --sandbox-classes=microvm`, with the
 bundled credential provider), and creates the pool of two micro-VM workers
-and the atespace `ate-openshell-microvm`. Steps already done are skipped. The
-install log is `$WORK/logs/install.log`. Knobs: `WORK`, `SUBSTRATE_REF`,
-`ATESPACE`, `POOL_REPLICAS` (the workers of a new pool), `POST_KIND_HOOK`.
+and the atespace `ate-openshell-microvm`. Steps already done are skipped,
+except the pool: a rerun gives it `POOL_REPLICAS` and `WORKER_MEMORY` again,
+and a change of the memory replaces the workers. The install log is
+`$WORK/logs/install.log`. Knobs: `WORK`, `SUBSTRATE_REF`, `ATESPACE`,
+`POOL_REPLICAS` (the workers of the pool, default 2), `WORKER_MEMORY` (the
+memory of a worker, default `2Gi`), `POST_KIND_HOOK`.
 
 Substrate, OpenShell and kata run unmodified. One gap stays: micro-VM
 containers run without `no_new_privileges`, and `SecurityContext` has no field
@@ -306,7 +309,9 @@ driver's state directory are on volumes, and the supervisors reconnect. Only
 this platform's manifest of an OpenShell image is mirrored, so run it on the
 architecture the cluster runs. Knobs: `WORK`, `REGISTRY`, `ATESPACE`,
 `SUBSTRATE_DIR`, `OPENSHELL_VERSION`, `OPENSHELL_REGISTRY`,
-`OPENSHELL_CLI_DIR`, `MODEL_HOST`, `MODEL_PORT`, `DEFAULT_IMAGE`.
+`OPENSHELL_CLI_DIR`, `MODEL_HOST`, `MODEL_PORT`, `DEFAULT_IMAGE`,
+`LARGEST_MEMORY` (the memory of the largest sandbox the driver accepts,
+default `1Gi`; `2Gi` runs on workers with `WORKER_MEMORY=4Gi`).
 
 `OPENSHELL_VERSION` is an image tag: a release version, or the full commit
 hash of a main build, which is the default. A main build has images for both
@@ -395,7 +400,7 @@ last line is `CONFORMANCE_EXIT=<rc>`, and the report is
 `$WORK/logs/conformance/<time>/junit.xml`.
 
 One test holds four sandboxes at once and a worker runs one sandbox, so
-create the pool with `POOL_REPLICAS=5` in step 1. The image is Ubuntu 24.04
+run step 1 with `POOL_REPLICAS=5`. The image is Ubuntu 24.04
 with the content of OpenShell's own test image, without its `USER` line, and
 its sandbox user has uid and gid 1000 (`harness/conformance/Dockerfile`).
 
