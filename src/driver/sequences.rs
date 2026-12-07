@@ -665,11 +665,19 @@ async fn a_start_whose_resume_returns_with_a_report_fails() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
-    // An agent lets the wakeup end when the driver has its report.
-    let tickets = f.tickets.clone();
-    f.fake.before("ResumeActor", move |_| {
-        let text = "the supervisor container: the child ended".to_string();
-        assert!(tickets.report("s1", "uid-1", None, text));
+    // The agents take the launch, and the child of one ends. That agent
+    // lets the wakeup end when the driver has its report.
+    let text = "the supervisor container: the child ended";
+    let (tickets, ended) = (f.tickets.clone(), Arc::new(Mutex::new(None)));
+    f.fake.at_wakeup({
+        let ended = ended.clone();
+        move |name, uid| {
+            let mut ended = ended.lock().unwrap();
+            if let (Some(generation), None) = (agents(&tickets, name, uid), &*ended) {
+                assert!(tickets.report(name, uid, Some(&generation), text.to_string()));
+                *ended = Some(generation);
+            }
+        }
     });
     let err = f.start("s1", "generation-2").await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
@@ -679,6 +687,13 @@ async fn a_start_whose_resume_returns_with_a_report_fails() {
     );
     assert_eq!(f.state("s1"), Some(ActorState::Running));
 
+    // A later start has other keys. The agent says its report again while
+    // the driver ends the boot of that agent.
+    let tickets = f.tickets.clone();
+    f.fake.before("SuspendActor", move |_| {
+        let generation = ended.lock().unwrap().clone().unwrap();
+        assert!(tickets.report("s1", "uid-1", Some(&generation), text.to_string()));
+    });
     f.fake.take_calls();
     f.start("s1", "generation-3").await.unwrap();
     assert_eq!(
