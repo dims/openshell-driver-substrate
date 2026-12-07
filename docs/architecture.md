@@ -160,7 +160,7 @@ and the box around each of them. `agent/` is a workspace of its own and depends 
 | `get_capabilities` | Checks the gateway's extension metadata, names itself `substrate` and advertises no capability beside the compute contract, so the gateway refuses `openshell sandbox suspend` and `resume`; `gateway_manages_lifecycle`, `supports_sandbox_authentication` and `driver_reports_runtime_readiness` are false; CPU and memory limits are supported, GPUs are not. |
 | `validate_sandbox_create` | Requires `spec.template.image` with an `@sha256:` digest (ate-api-server rejects an unpinned image; the check saves a round trip) and resource limits that parse as Kubernetes quantities and are not above the operator's largest size; rejects GPU requests, `user_namespaces`, `agent_socket_path`, `platform_config`, resource requests and a policy whose `run_as_user` or `run_as_group` is a number other than 1000, each by name. |
 | `create_sandbox` | Names the template, `CreateActorTemplate` (an `AlreadyExists` is fine: the same name means the same template), the sandbox's name into the registry (before the actor exists: the gateway takes the name from every snapshot), `CreateActor` (an `AlreadyExists` for an actor of the same template is a retried create and is fine), one `GetActor` for the actor's template and uid, `CreateActorEgressPolicy` with the configured rules (before the first resume: the egress caches a missing policy; on a retried create, `GetActorEgressPolicy` and `UpdateActorEgressPolicy` put the configured rules into the policy that exists), then a start (below) with the launch from `spec.launch_authentication`. Refused without launch authentication. |
-| `start_sandbox` | `GetActor` for the uid, the name into the registry again, the launch of the new generation from the request's launch authentication, then a start: the launch into `tickets` for the agents of the actor, and `ResumeActor` with that uid as its guard, which boots the actor. A `RUNNING` or `SUSPENDING` actor gets `SuspendActor` first and a `CRASHED` or `REVERTING` one `RevertActor`: the agents take a launch at their boot only, and each call finishes what an earlier one left under way. The start fails with `Unavailable` when the driver did not hand out both parts of the launch, and with the text of an agent's report when a call failed and an agent sent one. `Aborted` when the name has a later actor, and while another start of the actor is under way. |
+| `start_sandbox` | `GetActor` for the uid, the name into the registry again, the launch of the new generation from the request's launch authentication, then a start: the launch into `tickets` for the agents of the actor, and `ResumeActor` with that uid as its guard, which boots the actor. A `RUNNING` or `SUSPENDING` actor gets `SuspendActor` first and a `CRASHED` or `REVERTING` one `RevertActor`: the agents take a launch at their boot only, and each call finishes what an earlier one left under way. The start fails with `FailedPrecondition` and the text of an agent's report when the resume returns and an agent sent one, with `Unavailable` when the driver did not hand out both parts of the launch, and with the text of an agent's report when a call failed and an agent sent one. `Aborted` when the name has a later actor, and while another start of the actor is under way. |
 | `stop_sandbox` | `GetActor`, then `SuspendActor` with synchronous durability: checkpoint, upload, free the worker, keep the snapshot. A `CRASHED` actor gets `RevertActor` instead, back to its last snapshot, and so does a `REVERTING` one, whose revert an earlier call left under way. Each write carries the uid that the read saw, and the revert the version too, so a revert cannot discard the state of an actor that runs again. After `Aborted` the driver reads and decides one more time. |
 | `suspend_sandbox` | Unimplemented. |
 | `delete_sandbox` | `DeleteActor`; Substrate deletes from any state. What `tickets` holds for the actor and the registry entry are dropped. The template stays; other actors may share it. |
@@ -330,13 +330,17 @@ Then both agents do the same thing (`agent/src/run.rs`). The life of an agent
 is one boot of its container:
 
 - The agent listens on its probe port. A request of the wakeup probe gets 200
-  while the child of the agent runs, and 503 before and after, and Substrate
+  while the child of the agent runs, and 503 before it. A container with no
+  child gets 503 until the driver has the agent's report, then 200: the
+  activation ends, and the driver fails the start with the report. Substrate
   asks again 1 ms later. So the agent holds a request for 100 ms before a
   503, and answers 200 when the child starts in that time. The agent sends
   nothing to the driver for a probe request.
 - The agent asks the driver for the part of its container in the launch,
   until it gets it. After a question that failed, it asks again 1 s later. A
-  question fails while no start of the actor is under way.
+  question fails while no start of the actor is under way. A `409` says
+  that the driver has the report of the other container: the agent asks no
+  more, and its probe gets 200.
 - A question is `POST /v1/agent` to the driver through the egress: the uid
   of the actor, which the agent reads from `/run/ate/actor-uid` at its start,
   and the public half of a key that
@@ -349,7 +353,8 @@ is one boot of its container:
 - A manifest carries files, an environment, a command, and for the sandbox
   container an address that must listen: `169.254.17.2:17777`, where the
   supervisor listens. The agent waits until that address listens, writes the
-  files and starts the command. Then it asks no more. So the
+  files and starts the command. Then it asks no more. While it waits, it
+  asks each 5 s, and a `409` ends the wait with a report. So the
   probe of the supervisor container passes when `openshell-supervisor` is
   started, and the probe of the sandbox container when `openshell-sandbox`
   is started, after the supervisor listens.
@@ -800,7 +805,8 @@ new ones. It is not a health check either: Substrate
 reports an actor `RUNNING` whatever runs inside it. Two things cover that
 here. An agent tells the driver when its child ends, and the gateway shows
 Error. And the probe of a container passes only while the child of its agent
-runs, so a boot whose agents get no launch fails at the probe timeout.
+runs or when the driver has a report, so a boot whose agents get no launch
+fails at the probe timeout.
 Read the worker pod's log after a start: `Runtime-initiated Sandbox
 Protocol listener ready`, `Isolation boundary attached` and `PROC:LAUNCH` are
 the signs of a healthy actor.

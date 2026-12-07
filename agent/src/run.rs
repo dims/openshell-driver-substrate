@@ -6,7 +6,9 @@
 //! and it starts that part. The wakeup probe gets 200 while the child of the
 //! part runs. An agent takes one part in its life: the next start of the
 //! sandbox is a boot, with a new agent. When the child ends, the agent says
-//! so to the driver until the actor stops.
+//! so to the driver until the actor stops. The probe gets 200 again when
+//! the driver knows that the start has no child in a container: the wakeup
+//! ends then, and the driver fails the start with the report.
 
 use std::convert::Infallible;
 use std::ffi::OsString;
@@ -16,7 +18,7 @@ use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wire::{Manifest, Request, SecretKey};
 
@@ -30,31 +32,35 @@ const RETRY: Duration = Duration::from_secs(1);
 /// Between two reports of the same failure.
 const REPORT: Duration = Duration::from_secs(30);
 const LISTEN_POLL: Duration = Duration::from_millis(50);
+/// Between two questions of an agent that waits with its part.
+const CHECK: Duration = Duration::from_secs(5);
 /// A probe request waits this long for the child. Substrate asks again 1 ms
 /// after an answer, so a 503 at once is 1000 requests a second.
 const HOLD: Duration = Duration::from_millis(100);
 
-/// The child of the part runs. The wakeup probe gets 200 while it is true.
+/// The wakeup probe gets 200 while it is true: while the child of the part
+/// runs, and when the driver knows that the start has no child in a
+/// container.
 #[derive(Default)]
-struct Runs {
-    runs: Mutex<bool>,
+struct Passes {
+    passes: Mutex<bool>,
     changed: Condvar,
 }
 
-impl Runs {
-    fn set(&self, runs: bool) {
-        *self.runs.lock().unwrap_or_else(PoisonError::into_inner) = runs;
+impl Passes {
+    fn set(&self, passes: bool) {
+        *self.passes.lock().unwrap_or_else(PoisonError::into_inner) = passes;
         self.changed.notify_all();
     }
 
-    /// True when the child runs now or within `HOLD`.
+    /// True when the probe passes now or within `HOLD`.
     fn wait(&self) -> bool {
-        let runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
-        let (runs, _) = self
+        let passes = self.passes.lock().unwrap_or_else(PoisonError::into_inner);
+        let (passes, _) = self
             .changed
-            .wait_timeout_while(runs, HOLD, |runs| !*runs)
+            .wait_timeout_while(passes, HOLD, |passes| !*passes)
             .unwrap_or_else(PoisonError::into_inner);
-        *runs
+        *passes
     }
 }
 
@@ -63,6 +69,9 @@ struct NotTaken {
     text: String,
     /// A 4xx: the driver or the egress refused the request.
     refused: bool,
+    /// A 409: the driver has the report of a container of this start, and
+    /// gives out no part of it.
+    over: bool,
 }
 
 struct Agent {
@@ -73,7 +82,7 @@ struct Agent {
     /// The uid of this actor. Each request names it, and the agent takes a
     /// reply for it only.
     actor: String,
-    runs: Arc<Runs>,
+    passes: Arc<Passes>,
 }
 
 /// Run the agent. It returns only when it cannot start.
@@ -100,34 +109,38 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let runs = Arc::new(Runs::default());
+    let passes = Arc::new(Passes::default());
     probe::serve(listener, {
-        let runs = runs.clone();
-        move |_path| (if runs.wait() { 200 } else { 503 }, String::new())
+        let passes = passes.clone();
+        move |_path| (if passes.wait() { 200 } else { 503 }, String::new())
     });
     let agent = Agent {
         args,
         key,
         actor,
-        runs,
+        passes,
     };
-    let (generation, text) = match not_root {
+    let report = match not_root {
         None => agent.part(),
         // The process was never root and can start no child.
-        Some(text) => (None, text),
+        Some(text) => Some((None, text)),
     };
-    agent.log(&text);
-    let report = Request::Failed { generation, text };
+    let report = report.map(|(generation, text)| {
+        agent.log(&text);
+        Request::Failed { generation, text }
+    });
     let mut last = String::new();
     loop {
         // The driver holds a report in memory, so it goes again. One that
         // got no answer or a 5xx goes again soon.
-        let pause = match agent.post(&report) {
-            Ok(_) => {
+        let pause = match report.as_ref().map(|report| agent.post(report)) {
+            // The driver knows that the start has no child in a container.
+            None | Some(Ok(_)) => {
+                agent.passes.set(true);
                 last.clear();
                 REPORT
             }
-            Err(not_taken) => {
+            Some(Err(not_taken)) => {
                 agent.log_change(&mut last, format!("the report: {}", not_taken.text));
                 if not_taken.refused { REPORT } else { RETRY }
             }
@@ -153,24 +166,28 @@ impl Agent {
 
     /// The one part of this boot, from the question to the end of its
     /// child. The result is what the driver hears then: the generation of
-    /// the part, and why the container has no child.
-    fn part(&self) -> (Option<String>, String) {
+    /// the part, and why the container has no child. None when the driver
+    /// has the report of the other container before this one has a part.
+    fn part(&self) -> Option<(Option<String>, String)> {
         // A question fails while no start of the actor is under way.
         let mut last = String::new();
         let manifest = loop {
             match self.ask() {
                 Ok(manifest) => break manifest,
                 Err(e) => {
-                    self.log_change(&mut last, e);
+                    self.log_change(&mut last, e.text);
+                    if e.over {
+                        return None;
+                    }
                     std::thread::sleep(RETRY);
                 }
             }
         };
         let text = match self.start(&manifest) {
             Ok(child) => {
-                self.runs.set(true);
+                self.passes.set(true);
                 let end = child::wait(child);
-                self.runs.set(false);
+                self.passes.set(false);
                 // The processes that the child left go too.
                 child::sweep();
                 match end {
@@ -187,13 +204,14 @@ impl Agent {
                 Err(e) => self.log(format_args!("{} stays: {e}", file.path)),
             }
         }
-        (Some(manifest.generation), text)
+        Some((Some(manifest.generation), text))
     }
 
     fn post(&self, request: &Request) -> Result<http::Response, NotTaken> {
         let no_answer = |text| NotTaken {
             text,
             refused: false,
+            over: false,
         };
         let (endpoint, resolver) = (&self.args.endpoint, self.args.dns);
         let address = dns::lookup(resolver, &endpoint.host).map_err(|e| {
@@ -211,18 +229,19 @@ impl Agent {
             return Err(NotTaken {
                 text: format!("{host} answered {}: {}", response.status, response.text()),
                 refused: (400..500).contains(&response.status),
+                over: response.status == 409,
             });
         }
         Ok(response)
     }
 
-    fn ask(&self) -> Result<Manifest, String> {
+    fn ask(&self) -> Result<Manifest, NotTaken> {
         // A key for this question: the reply opens with it only.
         let question = SecretKey::generate();
         let request = Request::Ask {
             key: question.public(),
         };
-        let response = self.post(&request).map_err(|not_taken| not_taken.text)?;
+        let response = self.post(&request)?;
         // The token of another actor can be on the question when it comes
         // to the driver.
         Manifest::open(
@@ -232,6 +251,11 @@ impl Agent {
             &self.actor,
             self.args.role,
         )
+        .map_err(|text| NotTaken {
+            text,
+            refused: false,
+            over: false,
+        })
     }
 
     /// Write the files and start the child, when the address of the
@@ -242,11 +266,21 @@ impl Agent {
                 "generation {}: the wait for {address}",
                 manifest.generation
             ));
+            let mut asked = Instant::now();
             loop {
                 let table = fs::read_to_string(listen::TABLE)
                     .map_err(|e| format!("{}: {e}", listen::TABLE))?;
                 if listen::listens(&table, address) {
                     break;
+                }
+                // Nothing listens there when the other container has no child.
+                if asked.elapsed() >= CHECK {
+                    if let Err(e) = self.ask()
+                        && e.over
+                    {
+                        return Err(format!("the wait for {address} ended: {}", e.text));
+                    }
+                    asked = Instant::now();
                 }
                 std::thread::sleep(LISTEN_POLL);
             }

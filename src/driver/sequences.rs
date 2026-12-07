@@ -660,6 +660,33 @@ async fn a_failed_start_says_what_an_agent_reported() {
     );
 }
 
+#[tokio::test]
+async fn a_start_whose_resume_returns_with_a_report_fails() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    // An agent lets the wakeup end when the driver has its report.
+    let tickets = f.tickets.clone();
+    f.fake.before("ResumeActor", move |_| {
+        let text = "the supervisor container: the child ended".to_string();
+        assert!(tickets.report("s1", "uid-1", None, text));
+    });
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert_eq!(
+        err.message(),
+        "actor s1 runs with no child in a container; an agent reported: the supervisor container: the child ended"
+    );
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
+
+    f.fake.take_calls();
+    f.start("s1", "generation-3").await.unwrap();
+    assert_eq!(
+        f.fake.take_calls(),
+        ["GetActor s1", "SuspendActor s1", "ResumeActor s1"]
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_start_that_the_gateway_cancels_ends_its_ticket() {
     let f = fixture();

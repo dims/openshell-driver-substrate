@@ -128,19 +128,24 @@ needs a change upstream and what to fix first here.
    workload's main process is OpenShell's own report: the supervisor tells
    the gateway, which shows Error (`MainProcessFailed`) in a few seconds, and
    both OpenShell processes stay. The recovery is the same.
-6. **One start is one try, and a failed one takes the whole probe timeout.**
+6. **One start is one try, and a failed one leaves the actor `RUNNING`.**
    When a child ends or does not start during a start (a supervisor that
    ends before it listens, a path that the image lacks), the agent reports
    it and the driver hands out nothing more for that start
-   (`src/tickets.rs`). The driver
-   cannot end `ResumeActor` early, so the start fails when the wakeup probes
-   time out, 120 s after the activation began (`PROBE_TIMEOUT_SECS` in
-   `src/shape.rs`). The error carries the report. Two failures give no
-   report. A supervisor that neither ends nor listens: the agent of the
-   sandbox container waits for the address with no deadline. And a root
-   phase that fails as root: the
-   agent ends, with its reason in the worker pod log only
-   (`agent/src/run.rs`).
+   (`src/tickets.rs`). The driver cannot end `ResumeActor`, so the agents
+   do: the probe of a container passes when the driver has the report, the
+   resume returns, and the driver fails the start with the report
+   (`agent/src/run.rs`, `src/driver.rs`). The agent of the sandbox
+   container that waits for the supervisor's address asks the driver each
+   5 s. The actor then runs with no child in a container and holds its
+   worker until a `stop`, a `delete` or the next `start`, and the gateway
+   shows Error. Three failures still take the whole probe timeout, 120 s
+   after the activation began (`PROBE_TIMEOUT_SECS` in `src/shape.rs`),
+   and leave the actor `CRASHED`. A supervisor that neither ends nor
+   listens: the agent of the sandbox container waits for the address with
+   no deadline. A report that the driver does not take (State 7). And a
+   root phase that fails as root: the agent ends, with its reason in the
+   worker pod log only.
 7. **No capacity handling, one retry.** `ResumeActor` returns
    `ResourceExhausted` when no worker has room; `Aborted` comes back for a
    concurrent operation or a guard that does not match. A `stop` reads the
@@ -495,9 +500,7 @@ needs a change upstream and what to fix first here.
 2. Agent keys that are of one sandbox and that a reader of a template does
    not get, which needs a secret value for each actor in Substrate
    (Security 2).
-3. A failed start that ends when the agent reports it, in place of the wait
-   for the probe timeout (Lifecycle 6).
-4. Durable lifecycle records with phases, reconciled against Substrate at
+3. Durable lifecycle records with phases, reconciled against Substrate at
    startup and on a schedule, and fault tests that interrupt each phase,
    race a stop with a start, and recreate an actor under the same name
    (State 3, Tests 3).

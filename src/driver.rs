@@ -107,9 +107,10 @@ impl SubstrateComputeDriver {
 
     /// The calls of `lifecycle::start` for the actor as `read` has it. The
     /// agents of the actor get `launch` while the calls run: `ResumeActor`
-    /// boots the actor and returns when each agent runs a part, and a start
-    /// whose launch the agents did not take fails. A failure carries what
-    /// an agent reported.
+    /// boots the actor and returns when each agent runs a part, or when an
+    /// agent reported that a container has no child. A start with a report
+    /// fails, and so does one whose launch the agents did not take. A
+    /// failure carries what an agent reported.
     async fn start(
         &self,
         actor: &ateapi::ObjectRef,
@@ -130,6 +131,11 @@ impl SubstrateComputeDriver {
                 ),
                 None => status,
             })?;
+        if let Some(report) = self.tickets.failed(name, uid) {
+            return Err(Status::failed_precondition(format!(
+                "actor {name} runs with no child in a container; an agent reported: {report}"
+            )));
+        }
         // The resume was no boot, or the agents of the boot have the parts
         // of an earlier start.
         if !start.taken() {

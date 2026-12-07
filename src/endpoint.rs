@@ -183,7 +183,7 @@ pub(crate) fn part(
         }
         Answer::NoTicket => Err((StatusCode::NOT_FOUND, "no start of the actor is under way")),
         Answer::OtherActor => Err(OTHER_ACTOR),
-        // The report is in the log already, and an agent asks each second.
+        // The report is in the log already.
         Answer::Refused(why) => Err((StatusCode::CONFLICT, why)),
     }
 }

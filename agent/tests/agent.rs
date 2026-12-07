@@ -26,6 +26,8 @@ enum Holds {
     Part(Manifest),
     /// No start is under way: 404.
     NoStart,
+    /// The driver has the report of the other container of the start: 409.
+    Over,
 }
 
 struct Driver {
@@ -75,12 +77,8 @@ impl Driver {
                     .expect("a request is in a box from the key of the container");
                 let request = request.unwrap();
                 assert_eq!(actor, ACTOR, "a request names the actor of the agent");
-                let part = match now.lock().unwrap().clone() {
-                    Holds::Part(manifest) => Some(manifest),
-                    Holds::NoStart => None,
-                };
-                let (status, body) = match (&request, part) {
-                    (Request::Ask { key }, Some(part)) => {
+                let (status, body) = match (&request, now.lock().unwrap().clone()) {
+                    (Request::Ask { key }, Holds::Part(part)) => {
                         let from = if *forged.lock().unwrap() {
                             &container
                         } else {
@@ -92,7 +90,8 @@ impl Driver {
                         }
                         ("200 OK", last.clone())
                     }
-                    (Request::Ask { .. }, None) => ("404 Not Found", Vec::new()),
+                    (Request::Ask { .. }, Holds::NoStart) => ("404 Not Found", Vec::new()),
+                    (Request::Ask { .. }, Holds::Over) => ("409 Conflict", Vec::new()),
                     (Request::Failed { .. }, _) => {
                         (failed.lock().unwrap().unwrap_or("200 OK"), Vec::new())
                     }
@@ -383,22 +382,26 @@ fn the_probe_gets_200_while_the_child_of_the_part_runs() {
     driver.quiet();
     assert_eq!(agent.probe(), Some(200));
 
-    // The child ends: the files go, the driver gets a report, and the probe
-    // gets no 200.
+    // The child ends: the files go, and the probe gets no 200 while the
+    // driver does not have the report.
     driver.hold(Holds::Part(agent.manifest("2")));
+    *driver.fails.lock().unwrap() = Some("500 Internal Server Error");
     // SAFETY: kill takes two integers.
     unsafe { libc::kill(child, libc::SIGKILL) };
-    assert_eq!(
-        driver.next(),
-        Request::Failed {
-            generation: Some("1".to_string()),
-            text: "the child ended (signal: 9 (SIGKILL))".to_string(),
-        }
-    );
+    let report = Request::Failed {
+        generation: Some("1".to_string()),
+        text: "the child ended (signal: 9 (SIGKILL))".to_string(),
+    };
+    assert_eq!(driver.next(), report);
     assert_eq!(read(&agent.token()), None);
     assert_eq!(agent.probe(), Some(503));
-    // An agent takes one part in its life.
-    assert!(driver.requests.recv_timeout(QUIET).is_err());
+    // The driver takes the report: the wakeup can end.
+    *driver.fails.lock().unwrap() = None;
+    agent.wake();
+    // An agent takes one part in its life: it asks no more.
+    while let Ok(request) = driver.requests.recv_timeout(QUIET) {
+        assert_eq!(request, report);
+    }
     assert_eq!(agent.child("2"), None);
 }
 
@@ -443,6 +446,7 @@ fn a_report_goes_again_soon_when_the_driver_had_a_fault_and_not_when_it_refused(
         // SAFETY: kill takes two integers.
         unsafe { libc::kill(agent.child("1").unwrap(), libc::SIGKILL) };
         let first = driver.report();
+        assert_eq!(agent.probe(), Some(503), "{status}");
         // The next report after one that the driver took or refused comes
         // 30 s later.
         if soon {
@@ -453,6 +457,55 @@ fn a_report_goes_again_soon_when_the_driver_had_a_fault_and_not_when_it_refused(
             assert!(driver.requests.recv_timeout(QUIET).is_err(), "{status}");
         }
     }
+}
+
+#[test]
+fn an_agent_with_no_part_lets_the_wakeup_end_when_the_start_has_a_report() {
+    let driver = Driver::start(Holds::NoStart);
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    driver.next();
+    assert_eq!(agent.probe(), Some(503));
+
+    driver.hold(Holds::Over);
+    agent.wake();
+    // It sends no report, and it asks no more: it takes no part.
+    driver.hold(Holds::Part(agent.manifest("1")));
+    while let Ok(request) = driver.requests.recv_timeout(QUIET) {
+        assert!(matches!(request, Request::Ask { .. }), "{request:?}");
+    }
+    assert_eq!(agent.child("1"), None);
+    assert_eq!(agent.probe(), Some(200));
+}
+
+// The agent reads the kernel's table of Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_part_that_waits_for_its_address_ends_when_the_start_has_a_report() {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    let driver = Driver::start(Holds::NoStart);
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_port());
+    let mut manifest = agent.manifest("1");
+    manifest.wait_listen = Some(address);
+    driver.hold(Holds::Part(manifest));
+    driver.quiet();
+
+    // The other container has no child, so nothing will listen.
+    driver.hold(Holds::Over);
+    assert_eq!(
+        driver.report(),
+        Request::Failed {
+            generation: Some("1".to_string()),
+            text: format!(
+                "the wait for {address} ended: 127.0.0.1:{} answered 409: ",
+                driver.port
+            ),
+        }
+    );
+    agent.wake();
+    assert_eq!(read(&agent.token()), None);
+    assert_eq!(agent.child("1"), None);
 }
 
 // The agent reads the kernel's table of Linux.
@@ -656,7 +709,8 @@ fn a_sandbox_container_that_does_not_start_as_root_reports_it() {
             ),
         }
     );
-    assert_eq!(agent.probe(), Some(503));
+    // The driver has the report: the wakeup can end.
+    agent.wake();
     // It asks for nothing, and the phase changed nothing.
     assert!(
         driver

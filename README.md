@@ -137,7 +137,9 @@ driver only, and only one for its own container. The agent writes the files
 and starts `openshell-supervisor` or `openshell-sandbox`. It answers
 Substrate's wakeup probe with 200 while that child runs. So `ResumeActor`
 returns when both containers run their child, and the supervisor's session
-takes the sandbox to `Ready`.
+takes the sandbox to `Ready`. When a container has no child, its agent tells
+the driver, the probes get 200 too, and the driver fails the start with the
+report.
 The [Credentials](docs/architecture.md#credentials) section has the checks on
 both sides.
 
@@ -444,25 +446,30 @@ the sandbox container has its part and waits for the supervisor's listener,
 question that failed
 (`the lookup of <host>`, `the request to <host>`, `<host> answered 401`,
 `403`, `404`, `409` or `503` with the driver's reason, or a reply that is for
-another container), `the child ended (<status>)`, and `the report: <why>`
+another container), `the child ended (<status>)`, `the wait for <address>
+ended: <why>` when the other container has no child, and `the report: <why>`
 when a report got no 200. A text that repeats is one line.
-An agent asks again one second after a question that failed. The driver logs `part
+An agent asks again one second after a question that failed, and no more
+after a `409`. The driver logs `part
 of a launch handed out` for each part, and `part of a launch handed out
 again` when a part goes out a second time in one start: the first reply did
-not come to the agent, or another holder of the key of the container asked.
+not come to the agent, the agent of the sandbox container waits for the
+supervisor's listener and asks each 5 s, or another holder of the key of
+the container asked.
 It logs `agent request with a token that is refused` with the reason,
 `request in no box of an agent` for a body that no key of a container opens
 or that names no actor,
 `request of an agent of another actor` for a box that names another actor
 than the token, and `a container has no child` with what an agent reported.
 In a start that has a report, an agent that still asks gets `409` with `a
-container of this start has no child`. An agent that asks while no start of
+container of this start has no child`, and its probe gets 200 from then on.
+An agent that asks while no start of
 its actor is under way gets `404` with `no start of the actor is under way`.
 
 An agent that has no child reports it to the driver, and the gateway shows
 the sandbox as Error with that text. Nothing restarts the child before the
 next start: `stop`, then `start`. A start that fails carries the report in
-its error. The usual reports: `the child ended (<status>)` with the child's own
+its error, and it fails when the driver has the report. The usual reports: `the child ended (<status>)` with the child's own
 reason in the lines before it, and `the start of [...]: No such file or
 directory` for a path that the image lacks.
 
