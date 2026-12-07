@@ -4,7 +4,7 @@
 //! The life of the agent: one boot of its container. It asks the driver for
 //! the part of its container in the launch of the start that woke the actor,
 //! and it starts that part. The wakeup probe gets 200 while the child of the
-//! part runs. An agent takes one part in its life: the next start of the
+//! part runs. An agent starts one part in its life: the next start of the
 //! sandbox is a boot, with a new agent. When the child ends, the agent says
 //! so to the driver until the actor stops. The probe gets 200 again when
 //! the driver knows that the start has no child in a container: the wakeup
@@ -171,7 +171,7 @@ impl Agent {
     fn part(&self) -> Option<(Option<String>, String)> {
         // A question fails while no start of the actor is under way.
         let mut last = String::new();
-        let manifest = loop {
+        let mut manifest = loop {
             match self.ask() {
                 Ok(manifest) => break manifest,
                 Err(e) => {
@@ -183,7 +183,7 @@ impl Agent {
                 }
             }
         };
-        let text = match self.start(&manifest) {
+        let text = match self.start(&mut manifest) {
             Ok(child) => {
                 self.passes.set(true);
                 let end = child::wait(child);
@@ -259,31 +259,38 @@ impl Agent {
     }
 
     /// Write the files and start the child, when the address of the
-    /// manifest listens.
-    fn start(&self, manifest: &Manifest) -> Result<Pid, String> {
-        if let Some(address) = manifest.wait_listen {
-            self.log(format_args!(
-                "generation {}: the wait for {address}",
-                manifest.generation
-            ));
-            let mut asked = Instant::now();
-            loop {
-                let table = fs::read_to_string(listen::TABLE)
-                    .map_err(|e| format!("{}: {e}", listen::TABLE))?;
-                if listen::listens(&table, address) {
-                    break;
-                }
-                // Nothing listens there when the other container has no child.
-                if asked.elapsed() >= CHECK {
-                    if let Err(e) = self.ask()
-                        && e.over
-                    {
+    /// manifest listens. The part of a later start of this boot takes the
+    /// place of `manifest` while the agent waits.
+    fn start(&self, manifest: &mut Manifest) -> Result<Pid, String> {
+        let mut asked = Instant::now();
+        let mut waits = None;
+        while let Some(address) = manifest.wait_listen {
+            if waits.as_ref() != Some(&manifest.generation) {
+                self.log(format_args!(
+                    "generation {}: the wait for {address}",
+                    manifest.generation
+                ));
+                waits = Some(manifest.generation.clone());
+            }
+            let table =
+                fs::read_to_string(listen::TABLE).map_err(|e| format!("{}: {e}", listen::TABLE))?;
+            if listen::listens(&table, address) {
+                break;
+            }
+            if asked.elapsed() >= CHECK {
+                match self.ask() {
+                    // The driver marks the part of that start as taken.
+                    Ok(later) => *manifest = later,
+                    // Nothing listens there when the other container has
+                    // no child.
+                    Err(e) if e.over => {
                         return Err(format!("the wait for {address} ended: {}", e.text));
                     }
-                    asked = Instant::now();
+                    Err(_) => {}
                 }
-                std::thread::sleep(LISTEN_POLL);
+                asked = Instant::now();
             }
+            std::thread::sleep(LISTEN_POLL);
         }
         for file in &manifest.files {
             write_file(file).map_err(|e| format!("{}: {e}", file.path))?;

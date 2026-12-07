@@ -354,7 +354,8 @@ is one boot of its container:
   container an address that must listen: `169.254.17.2:17777`, where the
   supervisor listens. The agent waits until that address listens, writes the
   files and starts the command. Then it asks no more. While it waits, it
-  asks each 5 s, and a `409` ends the wait with a report. So the
+  asks each 5 s: it takes the part of a later start of the same boot, and a
+  `409` ends the wait with a report. So the
   probe of the supervisor container passes when `openshell-supervisor` is
   started, and the probe of the sandbox container when `openshell-sandbox`
   is started, after the supervisor listens.

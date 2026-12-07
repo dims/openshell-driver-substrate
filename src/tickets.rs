@@ -44,8 +44,8 @@ pub struct Start<'a> {
 }
 
 impl Start<'_> {
-    /// The driver handed out both parts of the launch. An agent takes its
-    /// part one time, at its boot.
+    /// The driver handed out both parts of the launch. An agent runs the
+    /// part that it got last.
     pub fn taken(&self) -> bool {
         let actors = self.tickets.lock();
         let ticket = actors.get(&self.name).and_then(|a| a.ticket.as_ref());
@@ -69,7 +69,8 @@ pub enum Answer {
     /// The part of the container.
     Part(Manifest),
     /// The part of the container, which went out before in this start: the
-    /// first reply did not come to the agent, or another one asked for it.
+    /// agent waits with it and asks again, the first reply did not come to
+    /// the agent, or another one asked for it.
     Again(Manifest),
     /// No start of the actor is under way.
     NoTicket,

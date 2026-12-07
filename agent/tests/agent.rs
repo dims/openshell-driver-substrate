@@ -36,6 +36,7 @@ struct Driver {
     /// The key of the agent's container.
     agent: SecretKey,
     holds: Arc<Mutex<Holds>>,
+    given: Arc<Mutex<usize>>,
     /// Where Substrate writes the uid of the agent's actor.
     actor: tempfile::NamedTempFile,
     /// The container that the driver makes its replies for. The agent of a
@@ -67,6 +68,8 @@ impl Driver {
             (key.clone(), agent.clone(), holds.clone(), forges.clone());
         let (repeated, mut last, container_of) = (repeats.clone(), Vec::new(), to.clone());
         let failed = fails.clone();
+        let given = Arc::new(Mutex::new(0));
+        let gave = given.clone();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 // The agent of a test that ended sends no whole request.
@@ -88,6 +91,7 @@ impl Driver {
                             let (actor, role) = *container_of.lock().unwrap();
                             last = part.seal(actor, role, key, from);
                         }
+                        *gave.lock().unwrap() += 1;
                         ("200 OK", last.clone())
                     }
                     (Request::Ask { .. }, Holds::NoStart) => ("404 Not Found", Vec::new()),
@@ -113,6 +117,7 @@ impl Driver {
             actor,
             to,
             holds,
+            given,
             forges,
             repeats,
             fails,
@@ -122,6 +127,11 @@ impl Driver {
 
     fn hold(&self, holds: Holds) {
         *self.holds.lock().unwrap() = holds;
+    }
+
+    /// The parts that the driver gave to the agent.
+    fn given(&self) -> usize {
+        *self.given.lock().unwrap()
     }
 
     /// The next request of the agent.
@@ -398,10 +408,11 @@ fn the_probe_gets_200_while_the_child_of_the_part_runs() {
     // The driver takes the report: the wakeup can end.
     *driver.fails.lock().unwrap() = None;
     agent.wake();
-    // An agent takes one part in its life: it asks no more.
+    // An agent starts one part in its life: it asks no more.
     while let Ok(request) = driver.requests.recv_timeout(QUIET) {
         assert_eq!(request, report);
     }
+    assert_eq!(driver.given(), 1);
     assert_eq!(agent.child("2"), None);
 }
 
@@ -489,7 +500,7 @@ fn a_part_that_waits_for_its_address_ends_when_the_start_has_a_report() {
     let mut manifest = agent.manifest("1");
     manifest.wait_listen = Some(address);
     driver.hold(Holds::Part(manifest));
-    driver.quiet();
+    until("the agent has its part", || driver.given() == 1);
 
     // The other container has no child, so nothing will listen.
     driver.hold(Holds::Over);
@@ -511,6 +522,35 @@ fn a_part_that_waits_for_its_address_ends_when_the_start_has_a_report() {
 // The agent reads the kernel's table of Linux.
 #[cfg(target_os = "linux")]
 #[test]
+fn a_part_that_waits_for_its_address_gives_way_to_the_part_of_a_later_start() {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    let driver = Driver::start(Holds::NoStart);
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_port());
+    let waits = |generation| {
+        let mut manifest = agent.manifest(generation);
+        manifest.wait_listen = Some(address);
+        Holds::Part(manifest)
+    };
+    driver.hold(waits("1"));
+    until("the agent has its part", || driver.given() == 1);
+
+    // The first start ended, and the next one is a resume of this boot. The
+    // agent asks again while it waits.
+    driver.hold(waits("2"));
+    until("the agent has the part of that start", || {
+        driver.given() == 2
+    });
+    let _listener = TcpListener::bind(address).unwrap();
+    agent.wake();
+    agent.running("2");
+    assert_eq!(read(&agent.token()).unwrap(), "token 2");
+}
+
+// The agent reads the kernel's table of Linux.
+#[cfg(target_os = "linux")]
+#[test]
 fn a_part_starts_when_the_address_of_its_manifest_listens() {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -521,6 +561,7 @@ fn a_part_starts_when_the_address_of_its_manifest_listens() {
     manifest.wait_listen = Some(address);
     driver.hold(Holds::Part(manifest));
     // The agent has its part and nothing listens: no file and no child.
+    until("the agent has its part", || driver.given() == 1);
     driver.quiet();
     assert_eq!(agent.probe(), Some(503));
     assert_eq!(read(&agent.token()), None);
@@ -620,8 +661,8 @@ fn took_nothing(agent: &Agent, driver: &Driver) {
     assert_eq!(read(&agent.token()), None);
 }
 
-/// The agent takes the part of generation 1. It takes one part in its life,
-/// so it took none before.
+/// The agent takes the part of generation 1. It starts one part in its
+/// life, so it started none before.
 fn takes_its_part(agent: &Agent, driver: &Driver) {
     driver.hold(Holds::Part(agent.manifest("1")));
     agent.wake();
