@@ -138,8 +138,9 @@ needs a change upstream and what to fix first here.
    (`agent/src/run.rs`, `src/driver.rs`). The agent of the sandbox
    container that waits for the supervisor's address asks the driver each
    5 s. The actor then runs with no child in a container and holds its
-   worker until a `stop`, a `delete` or the next `start`, and the gateway
-   shows Error. Three failures still take the whole probe timeout, 120 s
+   worker until a `stop` or a `delete`, and the gateway shows Error. The
+   way out is `stop`, then `start`. Three failures still take the whole
+   probe timeout, 120 s
    after the activation began (`PROBE_TIMEOUT_SECS` in `src/shape.rs`),
    and leave the actor `CRASHED`. A supervisor that neither ends nor
    listens: the agent of the sandbox container waits for the address with

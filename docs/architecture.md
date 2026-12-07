@@ -339,8 +339,8 @@ is one boot of its container:
 - The agent asks the driver for the part of its container in the launch,
   until it gets it. After a question that failed, it asks again 1 s later. A
   question fails while no start of the actor is under way. A `409` says
-  that the driver has the report of the other container: the agent asks no
-  more, and its probe gets 200.
+  that the driver has a report for this start, so a container has no child:
+  the agent asks no more, and its probe gets 200.
 - A question is `POST /v1/agent` to the driver through the egress: the uid
   of the actor, which the agent reads from `/run/ate/actor-uid` at its start,
   and the public half of a key that
