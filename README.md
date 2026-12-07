@@ -266,11 +266,14 @@ registry at `localhost:5001`, installs `ate-system` with the micro-VM class
 (`ate-setup --kind deploy ate-system --sandbox-classes=microvm`, with the
 bundled credential provider), and creates the pool of two micro-VM workers
 and the atespace `ate-openshell-microvm`. Steps already done are skipped,
-except the pool: a rerun gives it `POOL_REPLICAS` and `WORKER_MEMORY` again,
-and a change of the memory replaces the workers. The install log is
+except the pool: a rerun gives it the `POOL_REPLICAS` and the
+`WORKER_MEMORY` that are set, and a change of the memory replaces the
+workers. A rerun fails on a cluster that has the install of another
+Substrate commit: delete the cluster first. The install log is
 `$WORK/logs/install.log`. Knobs: `WORK`, `SUBSTRATE_REF`, `ATESPACE`,
-`POOL_REPLICAS` (the workers of the pool, default 2), `WORKER_MEMORY` (the
-memory of a worker, default `2Gi`), `POST_KIND_HOOK`.
+`POOL_REPLICAS` (the workers of the pool, 2 in a new pool), `WORKER_MEMORY`
+(the memory of a worker in whole gibibytes, `2Gi` in a new pool),
+`POST_KIND_HOOK`.
 
 Substrate, OpenShell and kata run unmodified. One gap stays: micro-VM
 containers run without `no_new_privileges`, and `SecurityContext` has no field
