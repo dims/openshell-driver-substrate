@@ -234,12 +234,17 @@ pub fn template(
                 .collect(),
             // Substrate grants a few capabilities by default, and
             // openshell-sandbox refuses to run with one in its bounding
-            // set. A container gets the ones of `capabilities` only.
+            // set. A container gets the ones of `capabilities` only. The
+            // sandbox container starts as root, whatever `USER` its image
+            // names: its agent has a root phase.
             security_context: Some(ateapi::SecurityContext {
                 capabilities: Some(ateapi::Capabilities {
                     add: capabilities.iter().map(|c| c.to_string()).collect(),
                     drop: vec!["ALL".to_string()],
                 }),
+                run_as_user: (role == Role::Sandbox).then_some(0),
+                run_as_group: (role == Role::Sandbox).then_some(0),
+                supplemental_groups: Vec::new(),
             }),
             ..Default::default()
         }
@@ -468,7 +473,7 @@ pub(crate) mod tests {
     fn name_is_stable_and_dns_safe_and_covers_each_input() {
         let config = example();
         let base = name(&template(&config, &key(), IMAGE, config.size.default));
-        assert_eq!(base, "oshl-9698db95747695bc");
+        assert_eq!(base, "oshl-e5450a1877ba79b1");
         assert!(is_ours(&base));
         assert!(
             base.chars()

@@ -237,7 +237,7 @@ The shape is code, and a change to a template field needs a driver build:
 
 | Part | What it is |
 |---|---|
-| `sandbox` container | The request's image, unchanged. Its command is the agent with the role `sandbox`. It starts as root with `CHOWN`, `SETGID`, `SETPCAP` and `SETUID` and no other capability; the agent uses them for its root phase and drops them. |
+| `sandbox` container | The request's image, unchanged. Its command is the agent with the role `sandbox`. It starts as root, whatever `USER` the image names (`run_as_user` 0), with `CHOWN`, `SETGID`, `SETPCAP` and `SETUID` and no other capability; the agent uses them for its root phase and drops them. |
 | `supervisor` container | OpenShell's supervisor image, unchanged (`images.supervisor`). Its command is the agent with the role `supervisor`. It drops all capabilities. |
 | Environment | One variable in each container, `OPENSHELL_SUBSTRATE_AGENT_KEY`: the key of that container's agent. |
 | `agent` volume | The agent image (`images.agent`): one static binary, at `/opt/openshell-substrate` in both containers. |
@@ -279,7 +279,8 @@ ready when it exists.
   actors bound to it into `CRASHED`.
 - **atelet** is a DaemonSet, one per node. It pulls images by digest into a
   cache, resolves what each container starts with (its command and
-  environment, the image's `USER` and `WORKDIR`, and the capabilities as the
+  environment, its user from the template or the image's `USER`, the image's
+  `WORKDIR`, and the capabilities as the
   template says, which a container whose user is not root starts without),
   lays out durable dirs, moves the snapshot files to and from the object
   store, and drives the node's workers: Run, Checkpoint, Restore.
@@ -319,8 +320,9 @@ relay, makes three directories for the workload's identity (one for the files
 of `openshell-sandbox`, one where `openshell-sandbox` puts the supervisor's CA
 for the workload, and the working directory `/sandbox`), empties the
 capability bounding set, becomes uid and gid 1000 with no group and no
-capability, sets `no_new_privs`, and enters the working directory. A sandbox
-container that does not start as root cannot do this: the agent starts no
+capability, sets `no_new_privs`, and enters the working directory. The
+template asks Substrate to start the sandbox container as root. One that
+does not start as root cannot do this: the agent starts no
 child there and reports it. The supervisor container has no root phase. It
 runs as the user of OpenShell's image, with no capability.
 

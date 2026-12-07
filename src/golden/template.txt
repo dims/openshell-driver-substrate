@@ -86,6 +86,13 @@ ActorTemplate {
                             ],
                         },
                     ),
+                    run_as_user: Some(
+                        0,
+                    ),
+                    run_as_group: Some(
+                        0,
+                    ),
+                    supplemental_groups: [],
                 },
             ),
             resources: None,
@@ -145,6 +152,9 @@ ActorTemplate {
                             ],
                         },
                     ),
+                    run_as_user: None,
+                    run_as_group: None,
+                    supplemental_groups: [],
                 },
             ),
             resources: None,

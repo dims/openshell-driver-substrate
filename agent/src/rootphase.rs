@@ -42,8 +42,9 @@ pub struct RootPhase {
 #[derive(Debug)]
 pub enum Failure {
     /// The container started as this user and not as root, so the process
-    /// has nothing to drop. Substrate starts a container as the `USER` of
-    /// its image, and gives another user than root no capability.
+    /// has nothing to drop. The template asks for uid 0 (`run_as_user`). A
+    /// Substrate that does not know the field starts a container as the
+    /// `USER` of its image, and gives another user than root no capability.
     NotRoot(u32),
     /// A step failed while the process was root.
     AsRoot(io::Error),
@@ -54,7 +55,7 @@ impl std::fmt::Display for Failure {
         match self {
             Self::NotRoot(uid) => write!(
                 f,
-                "the container starts as uid {uid}: the image must not name a USER"
+                "the container starts as uid {uid}: Substrate did not apply the template's run_as_user"
             ),
             Self::AsRoot(e) => write!(f, "the root phase: {e}"),
         }
@@ -277,7 +278,9 @@ mod tests {
         assert!(matches!(failure, Failure::NotRoot(uid) if uid == euid));
         assert_eq!(
             failure.to_string(),
-            format!("the container starts as uid {euid}: the image must not name a USER")
+            format!(
+                "the container starts as uid {euid}: Substrate did not apply the template's run_as_user"
+            )
         );
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }

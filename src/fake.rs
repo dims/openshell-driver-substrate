@@ -371,7 +371,7 @@ impl ActorWriter for FakeControl {
                 }
                 Ok(())
             }
-            // workflow_resume.go:254-264
+            // workflow_resume.go:277-287
             other => Err(Status::failed_precondition(format!(
                 "AssignWorker prerequisite not met for Actor: {name} (got: {other:?})"
             ))),
@@ -429,7 +429,7 @@ impl ActorWriter for FakeControl {
         let name = name_of(req.actor.as_ref());
         let mut state = self.call("DeleteActor", &name)?;
         state.policies.remove(&name);
-        // workflow_delete.go:277
+        // workflow_delete.go:304
         state
             .actors
             .remove(&name)

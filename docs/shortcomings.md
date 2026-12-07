@@ -7,43 +7,36 @@ needs a change upstream and what to fix first here.
 
 ## What a gateway user loses
 
-1. **An image with a `USER` does not run.** The sandbox container must start
-   as root: the agent needs root for the resolver file, the workload's
-   directories and the drop to the workload's identity
-   (`agent/src/rootphase.rs`). Substrate starts a container as the `USER` of
-   its image and has no field for another one. The driver cannot read the
-   user of an image, so `validate_sandbox_create` passes such an image. Its
-   start then fails when the wakeup probes time out, 120 s later, and the
-   error carries the agent's report: `the image must not name a USER`.
-   OpenShell's own test image names a user;
-   `harness/conformance/Dockerfile` is that image without the line. The image
-   needs nothing else: no file of OpenShell, no Python, no user with a given
-   id. It does need a `--policy` that names the workload's paths and binary,
-   because the gateway's default policy allows no egress and knows no `/opt`
-   (`examples/helpdesk/data.yaml.tmpl`).
-2. **The workload identity is fixed.** Every launch names uid and gid 1000,
+1. **The workload identity is fixed.** Every launch names uid and gid 1000,
    OpenShell's default (`src/layout.rs`, `src/plan.rs`), and the driver never
-   reads the users of an image. A policy whose `run_as_user` or
+   reads the users of an image. The `USER` of an image is not used: the
+   template starts the sandbox container as root (`run_as_user` in
+   `src/shape.rs`), and the agent drops to that identity
+   (`agent/src/rootphase.rs`). The image needs no file of OpenShell, no
+   Python and no user with a given id. It does need a `--policy` that names
+   the workload's paths and binary, because the gateway's default policy
+   allows no egress and knows no `/opt`
+   (`examples/helpdesk/data.yaml.tmpl`). A policy whose `run_as_user` or
    `run_as_group` is another number is refused at validate (`request` in
    `src/shape.rs`), the sandbox's own policy and a global policy alike. The
    name `sandbox` passes: it is the one name the gateway accepts.
-3. **The workload always works in `/sandbox`.** The agent makes that
+2. **The workload always works in `/sandbox`.** The agent makes that
    directory for the workload, and the supervisor gets it as the working
    directory (`src/plan.rs`). The image's `WORKDIR` is not used.
-4. **Two OpenShell images that nothing compares.** The supervisor container
+3. **Two OpenShell images that nothing compares.** The supervisor container
    runs `images.supervisor`, and the sandbox container gets
    `openshell-sandbox` from `images.sandbox` (`src/shape.rs`). Nothing checks
    that the two are one release, or the release that the driver is built
    against. `gateway-up.sh` mirrors both from one tag.
-5. **No GPUs, no user namespaces.** `request` in `src/shape.rs` rejects
+4. **No GPUs, no user namespaces.** `request` in `src/shape.rs` rejects
    both. Substrate's `Control` API has no GPU field to
    map a request to.
-6. **Spec fields dropped without a word:** the template's `labels` and the
+5. **Spec fields dropped without a word:** the template's `labels` and the
    spec's `sandbox_token` and `isolation_backend`. The template's
    `agent_socket_path` and `platform_config` are refused by name, as the
    docker driver does, and so are resource requests. The limits size the
    whole micro-VM, not a container.
-7. **No sandbox update, and no `openshell sandbox suspend` or `resume`.**
+6. **No sandbox update, and no `openshell sandbox suspend` or `resume`.**
    The driver advertises no capability beside the compute contract. Without
    `openshell.compute.update-sandbox-configuration` the gateway refuses an
    update of image, command or environment (its `UpdateSandbox` RPC; the CLI
@@ -52,7 +45,7 @@ needs a change upstream and what to fix first here.
    boot a new workload, as a start does (Lifecycle 1). A record that an
    earlier driver left Suspending or Suspended needs a `stop`, which the
    gateway admits in both phases.
-8. **Two egress policies, two owners.** Every actor gets the rules of the
+7. **Two egress policies, two owners.** Every actor gets the rules of the
    driver's configuration file (`egress_rules` in `src/shape.rs`), written
    at create under the name `default`. The sandbox policy's
    `network_policies` reach the supervisor only. A host the sandbox policy
@@ -61,22 +54,22 @@ needs a change upstream and what to fix first here.
    `--env OPENAI_BASE_URL` pointing at another model host fails that way. A
    changed file reaches new actors only. An extra host is plain HTTP or TLS
    that passes through; the file has no form for another rule.
-9. **One atespace for every workspace.** `ensure_workspace` creates one
+8. **One atespace for every workspace.** `ensure_workspace` creates one
    configured atespace and `delete_workspace` does nothing, because the trait
    carries workspace identity only on create. Gateway workspaces give no
    isolation on the Substrate side, and two gateways on one atespace see each
    other's actors in every list and watch.
-10. **`authenticate_sandbox` is unimplemented** and
-    `supports_sandbox_authentication` is false, so the gateway's compute-driver
-    sandbox bootstrap authenticator stays off. `rootfs_tar_staging_dir` is
-    empty, so the gateway's rootfs-tar path is off too.
-11. **No ingress but the gateway's.** The workload is reached with `openshell
+9. **`authenticate_sandbox` is unimplemented** and
+   `supports_sandbox_authentication` is false, so the gateway's compute-driver
+   sandbox bootstrap authenticator stays off. `rootfs_tar_staging_dir` is
+   empty, so the gateway's rootfs-tar path is off too.
+10. **No ingress but the gateway's.** The workload is reached with `openshell
     sandbox exec` and `connect` over the supervisor's SSH relay, and
     `openshell forward start <port>` uses the same relay. Substrate's router
     cannot reach it: the sandbox's network broker refuses `accept(2)` from a
     non-loopback peer, and the gateway's loopback service endpoint, which
     would publish a port, is not wired up.
-12. **No `host.openshell.internal`.** `src/plan.rs` sets no
+11. **No `host.openshell.internal`.** `src/plan.rs` sets no
     `host_gateway_ip`, and Substrate's egress rules name a host by DNS name
     only, never by IP address, so a sandbox cannot reach a server on the
     machine that runs the CLI.
@@ -466,7 +459,7 @@ needs a change upstream and what to fix first here.
    `harness/scripts/conformance.sh` runs the other 66, by hand, and skips
    the 26 of `harness/conformance/unsupported.txt`. They pass at the pins
    on amd64 and on arm64. The others need `host.openshell.internal`
-   (What a gateway user loses, item 12): all of `network_egress` and
+   (What a gateway user loses, item 11): all of `network_egress` and
    `network_l7`, 7 of `credential_gating` and 3 of `provider_credentials`.
 
 ## What needs a change upstream
@@ -481,9 +474,8 @@ needs a change upstream and what to fix first here.
   running workload and reattaches its supervisor at the new generation. The
   driver would then ask for memory snapshots.
 - Substrate: no watch RPC, no labels on actors (ownership by name), templates
-  never garbage-collected, no `no_new_privileges` field and no user field in a
-  container, so the agent drops privileges itself and an image with a `USER`
-  cannot run, `Linux.Seccomp`, `ApparmorProfile` and `Sysctl` not settable
+  never garbage-collected, no `no_new_privileges` field in a container, so
+  the agent sets it itself, `Linux.Seccomp`, `ApparmorProfile` and `Sysctl` not settable
   from a template, `Aborted` on concurrent operations, a micro-VM worker that
   can keep the cgroup of an actor after a boot that failed (Lifecycle 13),
   wakeup probes that run
@@ -495,16 +487,14 @@ needs a change upstream and what to fix first here.
 
 ## What to fix first
 
-1. A way to run an image with a `USER`, which needs a user field in
-   Substrate's container (What a gateway user loses, item 1).
-2. TLS on the hop from the egress to the driver, which needs an egress that
+1. TLS on the hop from the egress to the driver, which needs an egress that
    trusts an in-cluster origin (Security 1).
-3. Agent keys that are of one sandbox and that a reader of a template does
+2. Agent keys that are of one sandbox and that a reader of a template does
    not get, which needs a secret value for each actor in Substrate
    (Security 2).
-4. A failed start that ends when the agent reports it, in place of the wait
+3. A failed start that ends when the agent reports it, in place of the wait
    for the probe timeout (Lifecycle 6).
-5. Durable lifecycle records with phases, reconciled against Substrate at
+4. Durable lifecycle records with phases, reconciled against Substrate at
    startup and on a schedule, and fault tests that interrupt each phase,
    race a stop with a start, and recreate an actor under the same name
    (State 3, Tests 3).

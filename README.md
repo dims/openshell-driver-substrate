@@ -6,8 +6,8 @@ harness to reproduce a working run.
 
 OpenShell's per-request sandbox becomes a Substrate actor, so it can be
 snapshotted and resumed. Stock OpenShell (`main` of 2026-12-03, commit
-`a043bc5bb`) runs on Substrate's **micro-VM** sandbox class (`main` of the
-same day, commit `09501b6b5`), with no patch to either project. The sandbox
+`a043bc5bb`) runs on Substrate's **micro-VM** sandbox class (`main` of
+2026-12-05, commit `30ee07cfb`), with no patch to either project. The sandbox
 container runs the image that the request names, and the supervisor container
 runs OpenShell's supervisor image, both unchanged. A stock
 `openshell-gateway` drives the driver over its socket: `openshell sandbox
@@ -21,8 +21,8 @@ Each start boots the micro-VM and starts a new workload. A stop keeps the
 changes that each container made to its root file system, so the files of
 the workload under `/sandbox` are there after the next start.
 Nothing keeps the memory of a workload. The gateway refuses `openshell
-sandbox suspend`, because the driver has no suspend capability. An image must
-not name a `USER`, and its workload runs as uid and gid 1000. See
+sandbox suspend`, because the driver has no suspend capability. The workload
+runs as uid and gid 1000, whatever `USER` its image names. See
 [Known gaps](#known-gaps).
 
 ---
@@ -339,9 +339,9 @@ takes `--env OPENAI_BASE_URL=http://ollama.ate-openshell-microvm.svc.cluster.loc
 The policy file matters: without one, the gateway's default Landlock rules do
 not cover `/opt/helpdesk` and the workload exits with `Permission denied`.
 
-The `--from` image needs no file of OpenShell or of this repository. It must
-not name a `USER`: the sandbox container starts as root, and the agent drops
-to uid and gid 1000 before it starts `openshell-sandbox`, which runs the
+The `--from` image needs no file of OpenShell or of this repository. The
+sandbox container starts as root, whatever `USER` the image names, and the
+agent drops to uid and gid 1000 before it starts `openshell-sandbox`, which runs the
 workload as that identity in `/sandbox`. The image's `WORKDIR` is not used.
 
 ### 4. The lifecycle test
@@ -410,7 +410,7 @@ gate ends the sandbox, and the worker pod log names it.
 
 | # | Gate | What it needs |
 |---|---|---|
-| 1 | non-root UID **and** GID | the agent's drop to 1000:1000; the container starts as root, so the image names no `USER` |
+| 1 | non-root UID **and** GID | the agent's drop to 1000:1000; the template starts the container as root (`run_as_user`) |
 | 2 | all five capability sets empty | the agent empties the bounding set as root, and the other sets after it changed its identity |
 | 3 | `no_new_privs == 1` | the agent sets it; Substrate has no field for it |
 | 4 | same-UID task-memory probe | nothing; stock kata passes |
@@ -457,8 +457,7 @@ its actor is under way gets `404` with `no start of the actor is under way`.
 An agent that has no child reports it to the driver, and the gateway shows
 the sandbox as Error with that text. Nothing restarts the child before the
 next start: `stop`, then `start`. A start that fails carries the report in
-its error. The usual reports: `the container starts as uid <n>: the image
-must not name a USER`, `the child ended (<status>)` with the child's own
+its error. The usual reports: `the child ended (<status>)` with the child's own
 reason in the lines before it, and `the start of [...]: No such file or
 directory` for a path that the image lacks.
 
@@ -494,9 +493,8 @@ sandbox and started the workload.
 
 [`docs/shortcomings.md`](docs/shortcomings.md) lists what the driver, the
 agent and the harness do not do, and which of it needs a change in
-OpenShell or Substrate. The three that matter most: nothing keeps the memory
-of a workload, an image with a `USER` does not run, and each create and each
-start is a cold boot.
+OpenShell or Substrate. The two that matter most: nothing keeps the memory
+of a workload, and each create and each start is a cold boot.
 
 ## License
 

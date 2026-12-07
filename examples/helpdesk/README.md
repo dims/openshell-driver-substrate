@@ -43,8 +43,9 @@ REGISTRY=localhost:5001 examples/helpdesk/build.sh
 
 Builds `helpdesk-sandbox`, a stock Python image plus `agent.py`, pushes it
 and writes its digest to `out/helpdesk.env` as `SANDBOX_IMAGE`. The image
-holds no file of OpenShell and names no `USER`: the driver puts the agent and
-`openshell-sandbox` into the actor, and the workload runs as uid and gid 1000.
+holds no file of OpenShell, and its `USER` is not root: the driver starts the
+sandbox container as root, puts the agent and `openshell-sandbox` into the
+actor, and the workload runs as uid and gid 1000.
 Knob: `REGISTRY` (required).
 
 ## The model, optional
@@ -68,7 +69,7 @@ Knobs: `ATESPACE`, `MODEL_NAME` (`qwen2.5:1.5b`), `MODEL_PORT` (`11434`).
 | File | Purpose |
 |---|---|
 | `agent.py` | The workload, and its own client. History in a Python list. Reads `OPENAI_BASE_URL` and `HELPDESK_MODEL` from its environment. |
-| `Dockerfile` | The image: a stock Python image plus the agent, with no `USER`. |
+| `Dockerfile` | The image: a stock Python image plus the agent, with a `USER` that is not root. |
 | `build.sh` | Builds the image, writes `out/helpdesk.env`. |
 | `data.yaml.tmpl` | The `--policy` for `openshell sandbox create`: filesystem rules, Landlock as a hard requirement, uid 1000, one network policy for the model host from python. |
 | `ollama.yaml.tmpl`, `model-up.sh` | The model endpoint in the atespace: a Deployment that pulls the model and a Service. |
@@ -78,7 +79,6 @@ Knobs: `ATESPACE`, `MODEL_NAME` (`qwen2.5:1.5b`), `MODEL_PORT` (`11434`).
 | Symptom | Cause | Fix |
 |---|---|---|
 | A create fails on the pull of an image | A template names a digest the registry does not have. | `build.sh` asks the registry for every digest; do not take digests from `docker inspect`. |
-| A create fails after two minutes, and the error says `the image must not name a USER` | The sandbox container must start as root; the agent drops to uid 1000. | Remove the `USER` line from the image. |
 | `chat` returns 502 `RemoteDisconnected` with the model | No Substrate egress rule for the model host: atenet-egress answered 403. | `MODEL_HOST` and `MODEL_PORT` on `gateway-up.sh` must match `model-up.sh`. |
 | `egress` to the model host says `reached: false` | The host is not in the policy, or the binary path is not `/usr/local/bin/python3.12`. | `data.yaml.tmpl`, then a new create. |
 | `egress` says `Temporary failure in name resolution` for every host | The workload's resolver is not `127.0.0.53`. | The agent writes it at the start of the sandbox container; `openshell sandbox exec <name> -- cat /etc/resolv.conf` shows it. |

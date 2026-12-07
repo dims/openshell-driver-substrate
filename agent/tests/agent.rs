@@ -651,7 +651,9 @@ fn a_sandbox_container_that_does_not_start_as_root_reports_it() {
         driver.next(),
         Request::Failed {
             generation: None,
-            text: format!("the container starts as uid {euid}: the image must not name a USER"),
+            text: format!(
+                "the container starts as uid {euid}: Substrate did not apply the template's run_as_user"
+            ),
         }
     );
     assert_eq!(agent.probe(), Some(503));
