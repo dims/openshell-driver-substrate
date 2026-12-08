@@ -771,14 +771,10 @@ async fn a_failed_start_says_what_an_agent_reported() {
     );
 }
 
-#[tokio::test]
-async fn a_start_whose_resume_returns_with_a_report_fails() {
-    let f = fixture();
-    f.create("s1").await.unwrap();
-    f.stop("s1").await.unwrap();
-    // The agents take the launch, and the child of one ends. That agent
-    // lets the wakeup end when the driver has its report.
-    let text = "the supervisor container: the child ended";
+/// The agents take the launch of the next boot, and the child of one ends.
+/// That agent lets the wakeup end when the driver has its report, `text`.
+/// The generation of that boot.
+fn a_child_ends_at_the_next_boot(f: &Fixture, text: &'static str) -> Arc<Mutex<Option<String>>> {
     let (tickets, ended) = (f.tickets.clone(), Arc::new(Mutex::new(None)));
     f.fake.at_wakeup({
         let ended = ended.clone();
@@ -790,27 +786,60 @@ async fn a_start_whose_resume_returns_with_a_report_fails() {
             }
         }
     });
+    ended
+}
+
+#[tokio::test]
+async fn a_start_with_a_report_fails_and_frees_the_worker() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    f.fake.take_calls();
+    let text = "the supervisor container: the child ended";
+    let ended = a_child_ends_at_the_next_boot(&f, text);
     let err = f.start("s1", "generation-2").await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
     assert_eq!(
         err.message(),
-        "actor s1 runs with no child in a container; an agent reported: the supervisor container: the child ended"
+        "actor s1 had no child in a container and is stopped again; an agent reported: the supervisor container: the child ended"
     );
-    assert_eq!(f.state("s1"), Some(ActorState::Running));
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            "GetActor s1",
+            "ResumeActor s1",
+            "GetActor s1",
+            "RevertActor s1"
+        ]
+    );
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
 
-    // A later start has other keys. The agent says its report again while
-    // the driver ends the boot of that agent.
+    // A later start has other keys. An agent of the boot that ended says
+    // its report again while the resume of that start runs.
     let tickets = f.tickets.clone();
-    f.fake.before("SuspendActor", move |_| {
+    f.fake.before("ResumeActor", move |_| {
         let generation = ended.lock().unwrap().clone().unwrap();
         assert!(tickets.report("s1", "uid-1", Some(&generation), text.to_string()));
     });
-    f.fake.take_calls();
     f.start("s1", "generation-3").await.unwrap();
+    assert_eq!(f.fake.take_calls(), ["GetActor s1", "ResumeActor s1"]);
+}
+
+#[tokio::test]
+async fn a_start_with_a_report_says_so_when_the_revert_fails() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    a_child_ends_at_the_next_boot(&f, "the supervisor container: the child ended");
+    f.fake
+        .fail_next("RevertActor", Status::unavailable("no connection"));
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
     assert_eq!(
-        f.fake.take_calls(),
-        ["GetActor s1", "SuspendActor s1", "ResumeActor s1"]
+        err.message(),
+        "actor s1 runs with no child in a container; an agent reported: the supervisor container: the child ended; RevertActor failed: no connection"
     );
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
 }
 
 #[tokio::test(start_paused = true)]

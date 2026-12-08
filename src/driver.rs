@@ -131,8 +131,9 @@ impl SubstrateComputeDriver {
     /// agents of the actor get `launch` while the calls run: `ResumeActor`
     /// boots the actor and returns when each agent runs a part, or when an
     /// agent reported that a container has no child. A start with a report
-    /// fails, and so does one whose launch the agents did not take. A
-    /// failure carries what an agent reported. The resume waits `room` for
+    /// fails and reverts the actor, which then holds no worker. A start
+    /// whose launch the agents did not take fails too. A failure carries
+    /// what an agent reported. The resume waits `room` for
     /// a worker with room.
     async fn start(
         &self,
@@ -156,9 +157,17 @@ impl SubstrateComputeDriver {
                 None => status,
             })?;
         if let Some(report) = self.tickets.failed(name, uid) {
-            return Err(Status::failed_precondition(format!(
-                "actor {name} runs with no child in a container; an agent reported: {report}"
-            )));
+            return Err(Status::failed_precondition(
+                match self.revert(actor, uid).await {
+                    Ok(()) => format!(
+                        "actor {name} had no child in a container and is stopped again; an agent reported: {report}"
+                    ),
+                    Err(status) => format!(
+                        "actor {name} runs with no child in a container; an agent reported: {report}; RevertActor failed: {}",
+                        status.message()
+                    ),
+                },
+            ));
         }
         // The resume was no boot, or the agents of the boot have the parts
         // of an earlier start.
@@ -168,6 +177,24 @@ impl SubstrateComputeDriver {
             )));
         }
         Ok(())
+    }
+
+    /// `RevertActor` for the actor of `uid` as it is now.
+    async fn revert(&self, actor: &ateapi::ObjectRef, uid: &str) -> Result<(), Status> {
+        let read = self
+            .control
+            .get_actor(ateapi::GetActorRequest {
+                actor: Some(actor.clone()),
+            })
+            .await?;
+        if read.metadata.as_ref().is_none_or(|m| m.uid != uid) {
+            return Err(Status::aborted(format!(
+                "the name {} has a later actor",
+                actor.name
+            )));
+        }
+        self.send(actor, &read, &[lifecycle::Call::Revert], Duration::ZERO)
+            .await
     }
 
     /// The calls of `lifecycle::stop`.

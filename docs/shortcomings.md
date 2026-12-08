@@ -129,7 +129,7 @@ needs a change upstream and what to fix first here.
    workload's main process is OpenShell's own report: the supervisor tells
    the gateway, which shows Error (`MainProcessFailed`) in a few seconds, and
    both OpenShell processes stay. The recovery is the same.
-6. **One start is one try, and a failed one leaves the actor `RUNNING`.**
+6. **One start is one try.**
    When a child ends or does not start during a start (a supervisor that
    ends before it listens, a path that the image lacks), the agent reports
    it and the driver hands out nothing more for that start
@@ -138,9 +138,12 @@ needs a change upstream and what to fix first here.
    resume returns, and the driver fails the start with the report
    (`agent/src/run.rs`, `src/driver.rs`). The agent of the sandbox
    container that waits for the supervisor's address asks the driver each
-   5 s. The actor then runs with no child in a container and holds its
+   5 s. The driver then reverts the actor: it is `SUSPENDED` at its last
+   snapshot and holds no worker, and the next `start` boots it. What the
+   gateway shows for it is not tested. When the revert fails, the error
+   says so, the actor runs with no child in a container and holds its
    worker until a `stop` or a `delete`, and the gateway shows Error. The
-   way out is `stop`, then `start`. Three failures still take the whole
+   way out is then `stop`, then `start`. Three failures still take the whole
    probe timeout, 120 s
    after the activation began (`PROBE_TIMEOUT_SECS` in `src/shape.rs`),
    and leave the actor `CRASHED`. A supervisor that neither ends nor

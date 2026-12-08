@@ -139,7 +139,7 @@ Substrate's wakeup probe with 200 while that child runs. So `ResumeActor`
 returns when both containers run their child, and the supervisor's session
 takes the sandbox to `Ready`. When a container has no child, its agent tells
 the driver, the probes get 200 too, and the driver fails the start with the
-report.
+report and reverts the actor to its last snapshot.
 The [Credentials](docs/architecture.md#credentials) section has the checks on
 both sides.
 
@@ -490,7 +490,8 @@ its actor is under way gets `404` with `no start of the actor is under way`.
 An agent that has no child reports it to the driver, and the gateway shows
 the sandbox as Error with that text. Nothing restarts the child before the
 next start: `stop`, then `start`. A start that fails carries the report in
-its error, and it fails when the driver has the report. The usual reports: `the child ended (<status>)` with the child's own
+its error, and it fails when the driver has the report. The driver then
+reverts the actor, which holds no worker after that. The usual reports: `the child ended (<status>)` with the child's own
 reason in the lines before it, and `the start of [...]: No such file or
 directory` for a path that the image lacks.
 
