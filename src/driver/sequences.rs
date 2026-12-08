@@ -71,12 +71,15 @@ fn fixture() -> Fixture {
 }
 
 /// What the two agents of an actor do at a boot, while a start is under
-/// way for it: each takes its part of the launch. The generation of the
-/// launch.
+/// way for it: each takes its part of the launch. The one of the sandbox
+/// container says where the workload starts. The generation of the launch.
 fn agents(tickets: &Tickets, name: &str, uid: &str) -> Option<String> {
     let mut generation = None;
-    for role in [wire::Role::Supervisor, wire::Role::Sandbox] {
-        let manifest = endpoint::part(tickets, (name, uid), role).ok()?;
+    for (role, workdir) in [
+        (wire::Role::Sandbox, Some("/sandbox")),
+        (wire::Role::Supervisor, None),
+    ] {
+        let manifest = endpoint::part(tickets, (name, uid), role, workdir).ok()?;
         generation = Some(manifest.generation);
     }
     generation
@@ -195,10 +198,10 @@ impl Fixture {
     }
 }
 
-/// The generation of the part that the supervisor's agent of the first
-/// actor of `id` gets now.
+/// The generation of the part that the sandbox container's agent of the
+/// first actor of `id` gets now.
 fn generation_of(tickets: &Tickets, id: &str) -> Option<String> {
-    match tickets.ask(id, "uid-1", wire::Role::Supervisor) {
+    match tickets.ask(id, "uid-1", wire::Role::Sandbox, Some("/sandbox")) {
         Answer::Part(manifest) => Some(manifest.generation),
         Answer::NoTicket => None,
         other => panic!("{other:?}"),

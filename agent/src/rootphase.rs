@@ -5,14 +5,15 @@
 //! with CHOWN, DAC_OVERRIDE, SETGID, SETPCAP and SETUID, for five things
 //! that an unchanged image needs: the resolver file in `/etc`, a directory
 //! for the agent's files, a directory that the child fills for the
-//! workload, a working directory for the workload, and the drop to the
-//! workload's identity. DAC_OVERRIDE is for an image whose `/etc`, `/run`
-//! or `/` belongs to another user than root.
+//! workload, a working directory for the workload of an image that names
+//! none, and the drop to the workload's identity. DAC_OVERRIDE is for an
+//! image whose `/etc`, `/run` or `/` belongs to another user than root.
 //!
-//! The phase reads its arguments only: it ends before the agent takes any
-//! input from the network. It follows no link and changes the owner of
-//! three directories, not of a tree. It runs before the agent starts a thread,
-//! because the capability calls change one thread.
+//! The phase reads its arguments and the directory that the container starts
+//! in: it ends before the agent takes any input from the network. It follows
+//! no link and changes the owner of three directories at most, not of a
+//! tree. It runs before the agent starts a thread, because the capability
+//! calls change one thread.
 
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -35,7 +36,8 @@ pub struct RootPhase {
     pub private: PathBuf,
     /// A directory of the workload's identity that each user can read.
     pub public: PathBuf,
-    /// The workload's working directory.
+    /// The workload's working directory in an image that names none. The
+    /// phase makes it.
     pub workdir: PathBuf,
 }
 
@@ -66,49 +68,67 @@ impl std::fmt::Display for Failure {
 }
 
 impl RootPhase {
-    /// Point the resolver file at the nameserver, give the three directories
-    /// to the workload's identity, become that identity with no capability
-    /// and with `no_new_privs`, and enter the working directory.
-    pub fn run(&self) -> Result<(), Failure> {
+    /// Point the resolver file at the nameserver, give the directories to
+    /// the workload's identity, become that identity with no capability and
+    /// with `no_new_privs`, and enter the workload's working directory. The
+    /// result is that directory.
+    pub fn run(&self) -> Result<String, Failure> {
         // SAFETY: geteuid reads one value of the process.
         let euid = unsafe { libc::geteuid() };
         if euid != 0 {
             return Err(Failure::NotRoot(euid));
         }
-        let prepared = self.prepare();
+        let prepared = std::env::current_dir().and_then(|start| self.prepare(start));
         let dropped = drop_to(self.uid, self.gid);
-        ended(prepared, dropped, || {
-            std::env::set_current_dir(&self.workdir).map_err(|e| at(&self.workdir, e))
+        ended(prepared, dropped, |workdir| {
+            std::env::set_current_dir(workdir).map_err(|e| at(Path::new(workdir), e))
         })
     }
 
-    /// The steps that need root.
-    fn prepare(&self) -> io::Result<()> {
+    /// The steps that need root, in a container that starts in `start`: the
+    /// `WORKDIR` of its image. The result is the workload's working
+    /// directory. The one of an image stays as the image has it.
+    fn prepare(&self, start: PathBuf) -> io::Result<String> {
         write_resolver(&self.resolver, &self.nameserver)?;
         if let Some(parent) = self.private.parent() {
             fs::create_dir_all(parent).map_err(|e| at(parent, e))?;
         }
         own_dir(&self.private, 0o700, self.uid, self.gid)?;
         own_dir(&self.public, 0o755, self.uid, self.gid)?;
-        own_dir(&self.workdir, 0o755, self.uid, self.gid)
+        // An image with no `WORKDIR` starts in `/`.
+        let workdir = if start == Path::new("/") || start == self.workdir {
+            own_dir(&self.workdir, 0o755, self.uid, self.gid)?;
+            self.workdir.clone()
+        } else {
+            start
+        };
+        workdir.into_os_string().into_string().map_err(|dir| {
+            io::Error::other(format!(
+                "the working directory {} is not UTF-8",
+                dir.to_string_lossy()
+            ))
+        })
     }
 }
 
 /// The result of the phase from its steps: `prepared` as root, `dropped`,
-/// and `enter` as the workload's identity. The drop runs after a failed
-/// step too, so the process can say what failed to the driver.
-fn ended(
-    prepared: io::Result<()>,
+/// and `enter` as the workload's identity with what the steps made. The drop
+/// runs after a failed step too, so the process can say what failed to the
+/// driver.
+fn ended<T>(
+    prepared: io::Result<T>,
     dropped: io::Result<()>,
-    enter: impl FnOnce() -> io::Result<()>,
-) -> Result<(), Failure> {
+    enter: impl FnOnce(&T) -> io::Result<()>,
+) -> Result<T, Failure> {
     if let Err(e) = dropped {
         return Err(Failure::AsRoot(match prepared {
-            Ok(()) => e,
+            Ok(_) => e,
             Err(first) => io::Error::other(format!("{first}; then the drop: {e}")),
         }));
     }
-    prepared.and_then(|()| enter()).map_err(Failure::Dropped)
+    prepared
+        .and_then(|made| enter(&made).map(|()| made))
+        .map_err(Failure::Dropped)
 }
 
 /// `e` with the path of the step that failed.
@@ -288,6 +308,38 @@ mod tests {
     }
 
     #[test]
+    fn the_working_directory_is_the_one_of_the_image_or_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = fs::metadata(dir.path()).unwrap();
+        let phase = RootPhase {
+            resolver: dir.path().join("resolv.conf"),
+            nameserver: "127.0.0.53".to_string(),
+            uid: owner.uid(),
+            gid: owner.gid(),
+            private: dir.path().join("private"),
+            public: dir.path().join("public"),
+            workdir: dir.path().join("sandbox"),
+        };
+        let fallback = phase.workdir.to_str().unwrap();
+
+        // The container starts in the `WORKDIR` of its image.
+        let image = dir.path().join("app");
+        fs::create_dir(&image).unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(
+            phase.prepare(image.clone()).unwrap(),
+            image.to_str().unwrap()
+        );
+        assert_eq!(fs::metadata(&image).unwrap().mode() & 0o777, 0o750);
+        assert!(!phase.workdir.exists());
+
+        // An image with none starts in `/`.
+        assert_eq!(phase.prepare("/".into()).unwrap(), fallback);
+        assert_eq!(fs::metadata(&phase.workdir).unwrap().mode() & 0o777, 0o755);
+        assert_eq!(phase.prepare(phase.workdir.clone()).unwrap(), fallback);
+    }
+
+    #[test]
     fn a_failed_step_names_its_path() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("none");
@@ -311,21 +363,30 @@ mod tests {
             let failure = ended.unwrap_err();
             (matches!(failure, Failure::Dropped(_)), failure.to_string())
         };
-        ended(Ok(()), Ok(()), || Ok(())).unwrap();
+        // The directory that the steps made is the one that the process
+        // enters, and the result.
         assert_eq!(
-            text(ended(failed("the chown"), Ok(()), || panic!("entered"))),
+            ended(Ok("/app"), Ok(()), |made| {
+                assert_eq!(*made, "/app");
+                Ok(())
+            })
+            .unwrap(),
+            "/app"
+        );
+        assert_eq!(
+            text(ended(failed("the chown"), Ok(()), |()| panic!("entered"))),
             (true, "the root phase: the chown".to_string())
         );
         assert_eq!(
-            text(ended(Ok(()), Ok(()), || failed("the chdir"))),
+            text(ended(Ok(()), Ok(()), |()| failed("the chdir"))),
             (true, "the root phase: the chdir".to_string())
         );
         assert_eq!(
-            text(ended(Ok(()), failed("setresuid"), || panic!("entered"))),
+            text(ended(Ok(()), failed("setresuid"), |()| panic!("entered"))),
             (false, "the root phase: setresuid".to_string())
         );
         assert_eq!(
-            text(ended(failed("the chown"), failed("setresuid"), || {
+            text(ended(failed("the chown"), failed("setresuid"), |()| {
                 panic!("entered")
             })),
             (

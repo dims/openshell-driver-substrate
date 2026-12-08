@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Two images that differ from the helpdesk image, each built on it. owned: each
-# directory belongs to uid 1000, as after a tool gave a root image to another
-# user. Its sandbox must reach Ready and run as uid 1000. broken: a file is at
+# Three images that differ from the helpdesk image, each built on it. owned:
+# each directory belongs to uid 1000, as after a tool gave a root image to
+# another user. Its sandbox must reach Ready and run as uid 1000. workdir: the
+# image has a WORKDIR. Its workload must work there. broken: a file is at
 # /sandbox, so the root phase of the agent fails. Its create must fail with
 # the agent's text in less than a minute, and leave no actor. Needs
 # gateway-up.sh, examples/helpdesk/build.sh, docker, go and one free worker.
@@ -71,20 +72,27 @@ for t in kubectl kubectl-ate openshell jq docker; do command -v "$t" >/dev/null 
 step "port-forward"; port_forward
 [ "$(actors)" = 0 ] || fail "the atespace has an actor"
 
-step "the two images"
+step "the three images"
 owned=$(build owned <<'EOF'
 USER root
 RUN find / -xdev \( -path /proc -o -path /sys -o -path /dev \) -prune -o -type d -print0 | xargs -0 chown 1000:1000
 USER 1000:1000
 EOF
 ) || fail "the build of the image owned"
+workdir=$(build workdir <<'EOF'
+USER root
+RUN mkdir /app && chown 1000:1000 /app
+WORKDIR /app
+USER 1000:1000
+EOF
+) || fail "the build of the image workdir"
 broken=$(build broken <<'EOF'
 USER root
 RUN rm -rf /sandbox && : > /sandbox
 USER 1000:1000
 EOF
 ) || fail "the build of the image broken"
-echo "$owned"; echo "$broken"
+echo "$owned"; echo "$workdir"; echo "$broken"
 
 step "owned: each directory of the image belongs to uid 1000"
 create owned "$owned" || fail "create owned"
@@ -95,6 +103,15 @@ echo "$out" | tr '\n' ' '; echo
 os sandbox exec owned -- cat /etc/resolv.conf || fail "the resolver file of owned"
 os sandbox delete owned || fail "delete owned"
 wait_no_actor 120 || fail "an actor stays after the delete of owned"
+
+step "workdir: the workload works in the WORKDIR of its image"
+create workdir "$workdir" || fail "create workdir"
+wait_phase workdir Ready 180 || fail "workdir did not reach Ready"
+out=$(os sandbox exec workdir -- sh -c 'pwd; echo kept > note; cat /app/note') || fail "exec in workdir"
+echo "$out" | tr '\n' ' '; echo
+[ "$out" = $'/app\nkept' ] || fail "the workload of workdir does not work in /app"
+os sandbox delete workdir || fail "delete workdir"
+wait_no_actor 120 || fail "an actor stays after the delete of workdir"
 
 step "broken: the root phase of the agent fails, and the create says why"
 began=$SECONDS
@@ -107,11 +124,11 @@ grep -q 'the root phase: /sandbox is not a directory' <<<"$out" || fail "the fai
 [ "$took" -lt 60 ] || fail "the create failed after $took s: the report did not end the start"
 wait_no_actor 120 || fail "an actor stays after the failed create"
 for ((i = 0; i < 60; i++)); do  # the gateway deletes the sandbox of a failed create itself
-  os sandbox list | grep -q -e '^owned ' -e '^broken ' || break
+  os sandbox list | grep -q -e '^owned ' -e '^workdir ' -e '^broken ' || break
   sleep 1
 done
 os sandbox list
 [ "$i" -lt 60 ] || fail "a sandbox stays in the list of the gateway"
-echo "the list is free of both after $i s"
+echo "the list is free of each after $i s"
 kubectl-ate get workers 2>/dev/null
 rc=0

@@ -82,6 +82,9 @@ struct Agent {
     /// The uid of this actor. Each request names it, and the agent takes a
     /// reply for it only.
     actor: String,
+    /// The directory that the workload starts in. The agent of the sandbox
+    /// container names it in each question.
+    workdir: Option<String>,
     passes: Arc<Passes>,
 }
 
@@ -94,10 +97,11 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
     // SAFETY: the default action, and no handler.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     // Before the first thread: the phase changes the identity of one thread.
-    let no_phase = match args.root.take().map(|phase| phase.run()) {
-        None | Some(Ok(())) => None,
+    let (workdir, no_phase) = match args.root.take().map(|phase| phase.run()) {
+        None => (None, None),
+        Some(Ok(workdir)) => (Some(workdir), None),
         Some(Err(failure @ (Failure::NotRoot(_) | Failure::Dropped(_)))) => {
-            Some(failure.to_string())
+            (None, Some(failure.to_string()))
         }
         Some(Err(failure @ Failure::AsRoot(_))) => {
             return Err(io::Error::other(failure.to_string()));
@@ -120,6 +124,7 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
         args,
         key,
         actor,
+        workdir,
         passes,
     };
     let report = match no_phase {
@@ -242,6 +247,7 @@ impl Agent {
         let question = SecretKey::generate();
         let request = Request::Ask {
             key: question.public(),
+            workdir: self.workdir.clone(),
         };
         let response = self.post(&request)?;
         // The token of another actor can be on the question when it comes

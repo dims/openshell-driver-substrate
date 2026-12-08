@@ -81,7 +81,7 @@ impl Driver {
                 let request = request.unwrap();
                 assert_eq!(actor, ACTOR, "a request names the actor of the agent");
                 let (status, body) = match (&request, now.lock().unwrap().clone()) {
-                    (Request::Ask { key }, Holds::Part(part)) => {
+                    (Request::Ask { key, .. }, Holds::Part(part)) => {
                         let from = if *forged.lock().unwrap() {
                             &container
                         } else {
@@ -368,10 +368,11 @@ fn the_probe_gets_200_while_the_child_of_the_part_runs() {
     let driver = Driver::start(Holds::NoStart);
     let agent = Agent::start(&driver, "supervisor", &[]);
     // No start is under way: the agent asks again, each time with a new key.
-    let Request::Ask { key } = driver.next() else {
+    let Request::Ask { key, workdir } = driver.next() else {
         panic!("the first request is a question");
     };
-    let Request::Ask { key: again } = driver.next() else {
+    assert_eq!(workdir, None, "the workload starts in the other container");
+    let Request::Ask { key: again, .. } = driver.next() else {
         panic!("the second request is a question");
     };
     assert_ne!(again, key, "each question has its own key");

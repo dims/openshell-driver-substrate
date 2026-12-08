@@ -20,9 +20,20 @@ needs a change upstream and what to fix first here.
    `run_as_group` is another number is refused at validate (`request` in
    `src/shape.rs`), the sandbox's own policy and a global policy alike. The
    name `sandbox` passes: it is the one name the gateway accepts.
-2. **The workload always works in `/sandbox`.** The agent makes that
-   directory for the workload, and the supervisor gets it as the working
-   directory (`src/plan.rs`). The image's `WORKDIR` is not used.
+2. **The `WORKDIR` of an image stays as the image has it.** The workload
+   works in the directory that Substrate starts the sandbox container in,
+   which is the `WORKDIR` of the image: the agent of that container says it
+   to the driver, and the supervisor gets it as the working directory
+   (`agent/src/rootphase.rs`, `src/tickets.rs`). As in OpenShell's Docker
+   driver, nothing changes the owner of that directory, and
+   `openshell-sandbox` refuses one that uid 1000 cannot enter and write. The
+   driver takes it by OpenShell's rule (`resolve_oci_workspace_root`), which
+   refuses a directory under `/proc`, `/sys`, `/dev` or a directory of
+   OpenShell such as `/opt/openshell`, and one that holds such a directory
+   (`/opt`, `/etc`, `/run`, `/var`): the start fails with the reason. A
+   `WORKDIR` that is a link counts as
+   the directory behind the link. Only an image with no `WORKDIR`, or with
+   `/`, gets `/sandbox`, which the agent makes for the workload.
 3. **Two OpenShell images that nothing compares.** The supervisor container
    runs `images.supervisor`, and the sandbox container gets
    `openshell-sandbox` from `images.sandbox` (`src/shape.rs`). Nothing checks
@@ -85,7 +96,8 @@ needs a change upstream and what to fix first here.
    each container made to its root file system, and Substrate discards the
    guest. A start boots a micro-VM with those changes in place, and the
    agents of the boot start both processes (`agent/src/run.rs`). The files
-   that the workload wrote under `/sandbox` are there after the start.
+   that the workload wrote in its working directory are there after the
+   start.
    Its processes and its memory are not. The level is a ceiling in
    Substrate's API: Substrate keeps no more than it, and it can keep less. A
    Substrate-side suspend is a stop for the gateway too: the sandbox shows

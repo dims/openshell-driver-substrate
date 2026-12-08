@@ -54,8 +54,9 @@ pub const SUPERVISOR_CA_DIR: &str = "/run/openshell-supervisor-ca";
 pub const IDENTITY_DIR: &str = "/run/ate";
 pub const ACTOR_UID_FILE: &str = "actor-uid";
 
-/// The workload's working directory and home.
-pub const WORKDIR: &str = "/sandbox";
+/// The workload's working directory and home in an image with no
+/// `WORKDIR`: OpenShell's default.
+pub const WORKDIR: &str = openshell_core::driver_mounts::DEFAULT_WORKSPACE_ROOT;
 
 /// The workload's uid and gid: OpenShell's default. The driver cannot read
 /// the users of an image.

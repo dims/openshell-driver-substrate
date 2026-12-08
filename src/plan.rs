@@ -26,7 +26,7 @@ use wire::{File, Manifest};
 
 use crate::layout::{
     ACTOR_UID_FILE, CONTROL_ADDRESS, IDENTITY_DIR, SANDBOX_BINARY, SANDBOX_DIR, SUPERVISOR_BINARY,
-    SUPERVISOR_DIR, WORKDIR, WORKLOAD_GID, WORKLOAD_UID,
+    SUPERVISOR_DIR, WORKLOAD_GID, WORKLOAD_UID,
 };
 
 /// The gateway as a supervisor reaches it.
@@ -46,8 +46,26 @@ pub struct Launch {
     /// launches of one gateway generation have other keys, so a part of the
     /// first is no part of the second.
     pub generation: String,
+    /// Without the workload's working directory: `supervisor_part` adds it.
     pub supervisor: Manifest,
     pub sandbox: Manifest,
+}
+
+impl Launch {
+    /// The part of the supervisor container, for a workload that starts in
+    /// `workdir`.
+    pub fn supervisor_part(&self, workdir: &str) -> Manifest {
+        let mut part = self.supervisor.clone();
+        part.argv
+            .extend(["--workdir".to_string(), workdir.to_string()]);
+        part
+    }
+}
+
+/// The workspace of a sandbox whose workload starts in `workdir`, by
+/// OpenShell's rule for the working directory of an image.
+pub fn workspace_root(workdir: &str) -> Result<String, String> {
+    openshell_core::driver_mounts::resolve_oci_workspace_root(workdir)
 }
 
 /// The actor UID as the identity volume writes it in the sandbox container.
@@ -247,8 +265,6 @@ fn launch_with(
                 &in_supervisor("runtime-descriptor.json"),
                 "--auth-bundle-file",
                 &in_supervisor("auth.json"),
-                "--workdir",
-                WORKDIR,
             ]),
             wait_listen: None,
         },
@@ -435,7 +451,7 @@ pub(crate) mod tests {
         let launch = planned(&gateway(), "a");
         let actual = format!(
             "== supervisor\n{}\n== sandbox\n{}",
-            text(&launch.supervisor),
+            text(&launch.supervisor_part("/app")),
             text(&launch.sandbox)
         );
         crate::shape::tests::golden("launch.txt", &actual);
@@ -515,6 +531,18 @@ pub(crate) mod tests {
             plan(&serde_json::to_vec(&no_keys).unwrap(), "u1")
                 .starts_with("launch authentication: ")
         );
+    }
+
+    #[test]
+    fn the_workspace_is_the_working_directory_that_openshell_takes() {
+        assert_eq!(workspace_root("/app").unwrap(), "/app");
+        assert_eq!(
+            workspace_root(crate::layout::WORKDIR).unwrap(),
+            crate::layout::WORKDIR
+        );
+        for refused in ["app", "/app/../etc", "/proc/1", "/dev"] {
+            assert!(workspace_root(refused).is_err(), "{refused}");
+        }
     }
 
     // openshell-sandbox makes its directory below the one of the layout.

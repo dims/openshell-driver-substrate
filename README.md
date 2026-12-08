@@ -19,7 +19,7 @@ arm64 and on amd64.
 
 Each start boots the micro-VM and starts a new workload. A stop keeps the
 changes that each container made to its root file system, so the files of
-the workload under `/sandbox` are there after the next start.
+the workload in its working directory are there after the next start.
 Nothing keeps the memory of a workload. The gateway refuses `openshell
 sandbox suspend`, because the driver has no suspend capability. The workload
 runs as uid and gid 1000, whatever `USER` its image names. See
@@ -378,7 +378,9 @@ The `--from` image needs no file of OpenShell or of this repository, and its
 directories can belong to a user that is not root. The sandbox container
 starts as root, whatever `USER` the image names, and the agent drops to uid
 and gid 1000 before it starts `openshell-sandbox`, which runs the workload as
-that identity in `/sandbox`. The image's `WORKDIR` is not used.
+that identity in the `WORKDIR` of the image. The image keeps that directory
+as it is, so uid 1000 must be able to write it. An image with no `WORKDIR`,
+or with `/`, gets `/sandbox`, which the agent makes for the workload.
 
 `OPENSHELL_GATEWAY_INSECURE` is for a person at a shell. A tool that calls
 the CLI, and takes no `OPENSHELL_*` variable or must verify the gateway,
@@ -427,10 +429,11 @@ runs a sandbox: the start waits, and gets the worker of a sandbox that the
 script deletes. With no free worker for two minutes the start fails with
 Substrate's text, the time and the count.
 
-`image-test.sh` builds two images on the helpdesk image. In the first each
+`image-test.sh` builds three images on the helpdesk image. In the first each
 directory belongs to uid 1000, as after a tool gave a root image to another
-user: its sandbox reaches Ready. In the second a file is at `/sandbox`: its
-create fails in seconds with the reason of the agent, and no actor stays.
+user: its sandbox reaches Ready. The second has a `WORKDIR`: its workload
+works there. In the third a file is at `/sandbox`: its create fails in
+seconds with the reason of the agent, and no actor stays.
 
 To tear everything down:
 

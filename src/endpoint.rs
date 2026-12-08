@@ -20,9 +20,14 @@ use axum::routing::post;
 use wire::{Manifest, Request, Role, SecretKey};
 
 use crate::jwt::{self, ActorJwtVerifier};
-use crate::keys;
 use crate::registry::Registry;
 use crate::tickets::{Answer, Tickets};
+use crate::{keys, plan};
+
+/// A question of the supervisor's agent waits this long for the one of the
+/// sandbox container's agent, which says where the workload starts. The
+/// agent asks again after a 503.
+const HOLD: Duration = Duration::from_secs(2);
 
 /// The driver keeps this many characters of a report.
 const TEXT_LIMIT: usize = 1024;
@@ -56,6 +61,11 @@ const NO_SANDBOX: Refusal = (
 const OTHER_ACTOR: Refusal = (
     StatusCode::FORBIDDEN,
     "the token is of another actor of the name",
+);
+
+const NOT_YET: Refusal = (
+    StatusCode::SERVICE_UNAVAILABLE,
+    "the agent of the sandbox container did not ask yet",
 );
 
 async fn agent(State(endpoint): State<Arc<Endpoint>>, headers: HeaderMap, body: Body) -> Response {
@@ -126,8 +136,26 @@ impl Endpoint {
             ));
         }
         match request {
-            Ok(Request::Ask { key }) => {
-                let part = part(&self.tickets, (name, uid.as_str()), role)?;
+            Ok(Request::Ask { key, workdir }) => {
+                let workdir = workdir.as_deref().map(plan::workspace_root).transpose();
+                let workdir = workdir.map_err(|why| {
+                    let text = format!("the {} container: {why}", role.name());
+                    self.report(name, &uid, None, &text);
+                    (
+                        StatusCode::CONFLICT,
+                        "OpenShell refuses the working directory of the container",
+                    )
+                })?;
+                let until = tokio::time::Instant::now() + HOLD;
+                let part = loop {
+                    let changed = self.tickets.changed();
+                    let part = part(&self.tickets, (name, &uid), role, workdir.as_deref());
+                    if part != Err(NOT_YET)
+                        || tokio::time::timeout_at(until, changed).await.is_err()
+                    {
+                        break part?;
+                    }
+                };
                 Ok(part.seal(&uid, role, &key, &self.key))
             }
             Ok(Request::Failed { generation, text }) => {
@@ -156,13 +184,15 @@ impl Endpoint {
 }
 
 /// The part of the launch for the agent of `role` in the actor
-/// `(name, uid)`. A boot that no start of the driver made gets none.
+/// `(name, uid)`. The one of the sandbox container says that the workload
+/// starts in `workdir`. A boot that no start of the driver made gets none.
 pub(crate) fn part(
     tickets: &Tickets,
     (name, uid): (&str, &str),
     role: Role,
+    workdir: Option<&str>,
 ) -> Result<Manifest, Refusal> {
-    match tickets.ask(name, uid, role) {
+    match tickets.ask(name, uid, role, workdir) {
         Answer::Part(manifest) => {
             tracing::info!(
                 actor = name,
@@ -181,6 +211,7 @@ pub(crate) fn part(
             );
             Ok(manifest)
         }
+        Answer::Wait => Err(NOT_YET),
         Answer::NoTicket => Err((StatusCode::NOT_FOUND, "no start of the actor is under way")),
         Answer::OtherActor => Err(OTHER_ACTOR),
         // The report is in the log already.
@@ -290,11 +321,21 @@ mod tests {
 
         /// The question of the agent of `role`, as actor `ws/alice`, and the
         /// part that the agent of that container opens with the key of the
-        /// question.
+        /// question. The workload of the sandbox container starts in `/app`.
         async fn ask(&self, role: Role) -> Result<Manifest, (StatusCode, String)> {
+            let workdir = (role == Role::Sandbox).then_some("/app");
+            self.ask_in(role, workdir).await
+        }
+
+        async fn ask_in(
+            &self,
+            role: Role,
+            workdir: Option<&str>,
+        ) -> Result<Manifest, (StatusCode, String)> {
             let question = SecretKey::generate();
             let request = Request::Ask {
                 key: question.public(),
+                workdir: workdir.map(str::to_string),
             };
             let token = self.idp.token(&claims());
             match self.post(Some(&token), self.sealed(role, &request)).await {
@@ -305,11 +346,11 @@ mod tests {
             }
         }
 
-        /// The driver handed the part of the supervisor container out to
+        /// The driver handed the part of the sandbox container out to
         /// nobody: it does that now.
-        fn has_the_supervisor_part(&self, generation: &str) -> bool {
-            self.tickets.ask("alice", "u1", Role::Supervisor)
-                == Answer::Part(manifest(generation, "supervisor"))
+        fn has_the_sandbox_part(&self, generation: &str) -> bool {
+            self.tickets.ask("alice", "u1", Role::Sandbox, Some("/app"))
+                == Answer::Part(manifest(generation, "sandbox"))
         }
 
         async fn report(&self, text: &str) -> StatusCode {
@@ -329,6 +370,7 @@ mod tests {
         let _start = fixture.tickets.put("alice", "u1", launch("g1")).unwrap();
         let question = Request::Ask {
             key: SecretKey::generate().public(),
+            workdir: Some("/app".to_string()),
         };
         let report = Request::Failed {
             generation: None,
@@ -357,14 +399,14 @@ mod tests {
             ),
         ] {
             for request in [&question, &report] {
-                let sealed = fixture.sealed(Role::Supervisor, request);
+                let sealed = fixture.sealed(Role::Sandbox, request);
                 let (answer, _) = fixture.post(token.as_deref(), sealed).await;
                 assert_eq!(answer, status, "{token:?} {request:?}");
             }
         }
         // None of them made a report or took a part.
         assert_eq!(fixture.tickets.failed("alice", "u1"), None);
-        assert!(fixture.has_the_supervisor_part("g1"));
+        assert!(fixture.has_the_sandbox_part("g1"));
     }
 
     #[tokio::test]
@@ -374,6 +416,7 @@ mod tests {
         let token = fixture.idp.token(&claims());
         let question = Request::Ask {
             key: SecretKey::generate().public(),
+            workdir: Some("/app".to_string()),
         };
         let report = Request::Failed {
             generation: Some("g2".to_string()),
@@ -383,14 +426,14 @@ mod tests {
         // Another process of the actor: the egress puts the token of the
         // actor on its request too, and it has no key of a container.
         let (driver, other) = (fixture.key.public(), SecretKey::generate());
-        let supervisor = container_key(&fixture.key, Role::Supervisor);
+        let sandbox = container_key(&fixture.key, Role::Sandbox);
         for request in [&question, &report] {
             for body in [
-                br#"{"version":7,"actor":"u1","body":{"failed":{"generation":"g2","text":"no child"}}}"#
+                br#"{"version":8,"actor":"u1","body":{"failed":{"generation":"g2","text":"no child"}}}"#
                     .to_vec(),
                 request.seal("u1", &driver, &other),
                 // The box of an agent of another driver.
-                request.seal("u1", &other.public(), &supervisor),
+                request.seal("u1", &other.public(), &sandbox),
                 Vec::new(),
             ] {
                 let (status, said) = fixture.post(Some(&token), body).await;
@@ -403,7 +446,7 @@ mod tests {
         }
         // None of them is a report, and none took a part.
         assert_eq!(fixture.tickets.failed("alice", "u1"), None);
-        assert!(fixture.has_the_supervisor_part("g2"));
+        assert!(fixture.has_the_sandbox_part("g2"));
     }
 
     #[tokio::test]
@@ -413,6 +456,7 @@ mod tests {
         let token = fixture.idp.token(&claims());
         let question = Request::Ask {
             key: SecretKey::generate().public(),
+            workdir: Some("/app".to_string()),
         };
         let report = Request::Failed {
             generation: None,
@@ -422,13 +466,13 @@ mod tests {
         // The keys of the containers are the same in each actor. Somebody
         // sends the request of an agent of actor `u2` again, with the token
         // of this one.
-        let supervisor = container_key(&fixture.key, Role::Supervisor);
+        let sandbox = container_key(&fixture.key, Role::Sandbox);
         let driver = fixture.key.public();
         for sealed in [
-            question.seal("u2", &driver, &supervisor),
-            report.seal("u2", &driver, &supervisor),
+            question.seal("u2", &driver, &sandbox),
+            report.seal("u2", &driver, &sandbox),
             // A box of that agent that holds no request of this version.
-            manifest("g2", "supervisor").seal("u2", Role::Supervisor, &driver, &supervisor),
+            manifest("g2", "sandbox").seal("u2", Role::Sandbox, &driver, &sandbox),
         ] {
             let (status, said) = fixture.post(Some(&token), sealed).await;
             assert_eq!(status, StatusCode::FORBIDDEN);
@@ -438,17 +482,23 @@ mod tests {
             );
         }
         assert_eq!(fixture.tickets.failed("alice", "u1"), None);
-        assert!(fixture.has_the_supervisor_part("g2"));
+        assert!(fixture.has_the_sandbox_part("g2"));
     }
 
     #[tokio::test]
     async fn a_question_gets_the_part_of_its_container_in_a_box_for_its_key() {
         let fixture = fixture().await;
         let _start = fixture.tickets.put("alice", "u1", launch("g2")).unwrap();
+        // The key of the box says which container asks.
+        assert_eq!(
+            fixture.ask(Role::Sandbox).await,
+            Ok(manifest("g2", "sandbox"))
+        );
 
         let question = SecretKey::generate();
         let request = Request::Ask {
             key: question.public(),
+            workdir: None,
         };
         let token = fixture.idp.token(&claims());
         let sealed = fixture.sealed(Role::Supervisor, &request);
@@ -473,21 +523,67 @@ mod tests {
                 "the reply is for the supervisor container of actor u1"
             );
         }
-        assert_eq!(
-            open("u1", Role::Supervisor),
-            Ok(manifest("g2", "supervisor"))
-        );
+        // The part names where the workload of the sandbox container starts.
+        let part = launch("g2").supervisor_part("/app");
+        assert_eq!(open("u1", Role::Supervisor), Ok(part.clone()));
+        // The reply did not come to the agent: it asks again.
+        assert_eq!(fixture.ask(Role::Supervisor).await, Ok(part));
+    }
 
-        // The key of the box says which container asks.
+    #[tokio::test]
+    async fn the_question_of_the_supervisor_waits_for_the_one_of_the_sandbox_container() {
+        let fixture = fixture().await;
+        // The keys of the IdP are there after it: the clock stops then.
+        fixture.ask(Role::Supervisor).await.unwrap_err();
+        tokio::time::pause();
+        let start = fixture.tickets.put("alice", "u1", launch("g1")).unwrap();
+        let began = tokio::time::Instant::now();
+        let not_yet = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the agent of the sandbox container did not ask yet".to_string(),
+        );
+        assert_eq!(fixture.ask(Role::Supervisor).await, Err(not_yet));
+        assert!(began.elapsed() >= HOLD);
+
+        // The question of the sandbox container ends the wait.
+        let began = tokio::time::Instant::now();
+        let supervisor = fixture.ask(Role::Supervisor);
+        tokio::pin!(supervisor);
+        let waits = tokio::time::timeout(HOLD / 2, &mut supervisor).await;
+        assert!(waits.is_err(), "{waits:?}");
         assert_eq!(
             fixture.ask(Role::Sandbox).await,
-            Ok(manifest("g2", "sandbox"))
+            Ok(manifest("g1", "sandbox"))
         );
-        // The reply did not come to the agent: it asks again.
+        assert_eq!(supervisor.await, Ok(launch("g1").supervisor_part("/app")));
+        assert!(began.elapsed() < HOLD);
+
+        // A directory that OpenShell takes as no workspace ends the start.
+        drop(start);
+        let _start = fixture.tickets.put("alice", "u1", launch("g2")).unwrap();
+        let began = tokio::time::Instant::now();
+        let supervisor = fixture.ask(Role::Supervisor);
+        tokio::pin!(supervisor);
+        let waits = tokio::time::timeout(HOLD / 2, &mut supervisor).await;
+        assert!(waits.is_err(), "{waits:?}");
+        let refused = (
+            StatusCode::CONFLICT,
+            "OpenShell refuses the working directory of the container".to_string(),
+        );
         assert_eq!(
-            fixture.ask(Role::Supervisor).await,
-            Ok(manifest("g2", "supervisor"))
+            fixture.ask_in(Role::Sandbox, Some("/proc/1")).await,
+            Err(refused)
         );
+        assert_eq!(
+            fixture.tickets.failed("alice", "u1").unwrap(),
+            "the sandbox container: OCI WorkingDir '/proc/1' conflicts with OCI runtime mount '/proc'"
+        );
+        let over = (
+            StatusCode::CONFLICT,
+            "a container of this start has no child".to_string(),
+        );
+        assert_eq!(supervisor.await, Err(over));
+        assert!(began.elapsed() < HOLD);
     }
 
     #[tokio::test]
@@ -762,6 +858,8 @@ mod tests {
         assert_eq!(agent.probe(), Some(503));
 
         let _start = fixture.tickets.put("alice", "u1", launch).unwrap();
+        // The agent of the sandbox container says where the workload starts.
+        fixture.ask(Role::Sandbox).await.unwrap();
         agent.wake();
         let written = || {
             std::fs::read_to_string(&file)

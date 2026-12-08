@@ -6,10 +6,16 @@
 //! in memory. A start has an end, so a ticket needs no clock: the driver
 //! puts it before the calls of the start, and it ends when they return or
 //! the start is cancelled. An actor has one start at a time.
+//!
+//! The supervisor's part names the directory that the workload starts in.
+//! Only the sandbox container has it, so its agent says it with its
+//! question, and the supervisor's agent gets no part before that.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 use wire::{Manifest, Role};
 
 use crate::plan::Launch;
@@ -18,6 +24,8 @@ use crate::plan::Launch;
 pub struct Tickets {
     /// By actor name.
     actors: Mutex<HashMap<String, Actor>>,
+    /// An agent said something that changes the answer to `Answer::Wait`.
+    changed: Notify,
 }
 
 struct Actor {
@@ -30,6 +38,8 @@ struct Actor {
 
 struct Ticket {
     launch: Launch,
+    /// Where the workload starts, from the agent of the sandbox container.
+    workdir: Option<String>,
     /// The driver handed the part of this container out.
     supervisor: bool,
     sandbox: bool,
@@ -72,6 +82,9 @@ pub enum Answer {
     /// agent waits with it and asks again, the first reply did not come to
     /// the agent, or another one asked for it.
     Again(Manifest),
+    /// The agent of the sandbox container did not say yet where the
+    /// workload starts, and the supervisor's part names it.
+    Wait,
     /// No start of the actor is under way.
     NoTicket,
     /// The token is of another actor of the name.
@@ -101,6 +114,7 @@ impl Tickets {
             uid: uid.to_string(),
             ticket: Some(Ticket {
                 launch,
+                workdir: None,
                 supervisor: false,
                 sandbox: false,
             }),
@@ -115,8 +129,15 @@ impl Tickets {
         self.lock().remove(name);
     }
 
-    /// The answer to the agent of `role`, which asks for its part.
-    pub fn ask(&self, name: &str, uid: &str, role: Role) -> Answer {
+    /// Ends when an agent says something that changes the answer to
+    /// `Answer::Wait`, from the call on.
+    pub fn changed(&self) -> Notified<'_> {
+        self.changed.notified()
+    }
+
+    /// The answer to the agent of `role`, which asks for its part. The one
+    /// of the sandbox container says that the workload starts in `workdir`.
+    pub fn ask(&self, name: &str, uid: &str, role: Role, workdir: Option<&str>) -> Answer {
         let mut actors = self.lock();
         let Some(actor) = actors.get_mut(name) else {
             return Answer::NoTicket;
@@ -132,13 +153,26 @@ impl Tickets {
             return Answer::Refused("a container of this start has no child");
         }
         let (given, manifest) = match role {
-            Role::Supervisor => (&mut ticket.supervisor, &ticket.launch.supervisor),
-            Role::Sandbox => (&mut ticket.sandbox, &ticket.launch.sandbox),
+            Role::Supervisor => match &ticket.workdir {
+                Some(workdir) => (
+                    &mut ticket.supervisor,
+                    ticket.launch.supervisor_part(workdir),
+                ),
+                None => return Answer::Wait,
+            },
+            Role::Sandbox => {
+                if let Some(workdir) = workdir {
+                    // A boot has one such directory.
+                    ticket.workdir.get_or_insert_with(|| workdir.to_string());
+                    self.changed.notify_waiters();
+                }
+                (&mut ticket.sandbox, ticket.launch.sandbox.clone())
+            }
         };
         if std::mem::replace(given, true) {
-            return Answer::Again(manifest.clone());
+            return Answer::Again(manifest);
         }
-        Answer::Part(manifest.clone())
+        Answer::Part(manifest)
     }
 
     /// A container of the actor has no child: the one of generation `about`
@@ -162,6 +196,7 @@ impl Tickets {
             .is_some_and(|ticket| about.is_some_and(|about| about != ticket.launch.generation));
         if !earlier {
             actor.failed.get_or_insert(text);
+            self.changed.notify_waiters();
         }
         true
     }
@@ -200,27 +235,48 @@ pub(crate) mod tests {
         }
     }
 
-    fn part(generation: &str, program: &str) -> Answer {
-        Answer::Part(manifest(generation, program))
+    /// The part of a container of `launch(generation)`. The supervisor's
+    /// names the directory `/app`.
+    fn part_of(generation: &str, role: Role) -> Manifest {
+        match role {
+            Role::Supervisor => launch(generation).supervisor_part("/app"),
+            Role::Sandbox => manifest(generation, "sandbox"),
+        }
     }
 
-    fn again(generation: &str, program: &str) -> Answer {
-        Answer::Again(manifest(generation, program))
+    fn part(generation: &str, role: Role) -> Answer {
+        Answer::Part(part_of(generation, role))
+    }
+
+    fn again(generation: &str, role: Role) -> Answer {
+        Answer::Again(part_of(generation, role))
+    }
+
+    const SUPERVISOR: Role = Role::Supervisor;
+    const SANDBOX: Role = Role::Sandbox;
+
+    impl Tickets {
+        /// The question of the agent of `role` in the actor `a` of uid
+        /// `uid`. The workload of the sandbox container starts in `/app`.
+        fn asks(&self, uid: &str, role: Role) -> Answer {
+            let workdir = (role == SANDBOX).then_some("/app");
+            self.ask("a", uid, role, workdir)
+        }
     }
 
     #[test]
     fn a_start_is_taken_when_both_parts_of_its_launch_went_out() {
         let tickets = Tickets::default();
         let start = tickets.put("a", "u1", launch("g2")).unwrap();
-        let ask = |role| tickets.ask("a", "u1", role);
+        let ask = |role| tickets.asks("u1", role);
 
-        assert_eq!(ask(Role::Sandbox), part("g2", "sandbox"));
+        assert_eq!(ask(SANDBOX), part("g2", SANDBOX));
         assert!(!start.taken());
-        assert_eq!(ask(Role::Supervisor), part("g2", "supervisor"));
+        assert_eq!(ask(SUPERVISOR), part("g2", SUPERVISOR));
         assert!(start.taken());
         // The first reply was lost.
-        assert_eq!(ask(Role::Supervisor), again("g2", "supervisor"));
-        assert_eq!(ask(Role::Sandbox), again("g2", "sandbox"));
+        assert_eq!(ask(SUPERVISOR), again("g2", SUPERVISOR));
+        assert_eq!(ask(SANDBOX), again("g2", SANDBOX));
 
         // No second start of the actor while this one is under way.
         assert!(tickets.put("a", "u1", launch("g3")).is_none());
@@ -228,10 +284,42 @@ pub(crate) mod tests {
         drop(start);
         // The next start of the actor: its own parts.
         let later = tickets.put("a", "u1", launch("g3")).unwrap();
-        assert_eq!(ask(Role::Supervisor), part("g3", "supervisor"));
+        assert_eq!(ask(SANDBOX), part("g3", SANDBOX));
         assert!(!later.taken());
-        assert_eq!(ask(Role::Sandbox), part("g3", "sandbox"));
+        assert_eq!(ask(SUPERVISOR), part("g3", SUPERVISOR));
         assert!(later.taken());
+    }
+
+    #[tokio::test]
+    async fn the_part_of_the_supervisor_waits_for_the_directory_of_the_sandbox_container() {
+        let tickets = Tickets::default();
+        let start = tickets.put("a", "u1", launch("g1")).unwrap();
+        let changed = tickets.changed();
+        assert_eq!(tickets.asks("u1", SUPERVISOR), Answer::Wait);
+        assert!(!start.taken());
+
+        assert_eq!(tickets.asks("u1", SANDBOX), part("g1", SANDBOX));
+        // The one that waits asks again now.
+        changed.await;
+        assert_eq!(tickets.asks("u1", SUPERVISOR), part("g1", SUPERVISOR));
+        assert!(start.taken());
+        // A boot has one directory: a later one changes nothing.
+        let other = tickets.ask("a", "u1", SANDBOX, Some("/other"));
+        assert_eq!(other, again("g1", SANDBOX));
+        assert_eq!(tickets.asks("u1", SUPERVISOR), again("g1", SUPERVISOR));
+
+        // The directory goes with its start.
+        drop(start);
+        let _later = tickets.put("a", "u1", launch("g2")).unwrap();
+        assert_eq!(tickets.asks("u1", SUPERVISOR), Answer::Wait);
+        // A report ends the wait too.
+        let changed = tickets.changed();
+        assert!(tickets.report("a", "u1", None, "not root".to_string()));
+        changed.await;
+        assert_eq!(
+            tickets.asks("u1", SUPERVISOR),
+            Answer::Refused("a container of this start has no child")
+        );
     }
 
     #[test]
@@ -242,10 +330,7 @@ pub(crate) mod tests {
         let later = tickets.put("a", "u2", launch("g2")).unwrap();
         drop(first);
         assert!(!later.taken());
-        assert_eq!(
-            tickets.ask("a", "u2", Role::Supervisor),
-            part("g2", "supervisor")
-        );
+        assert_eq!(tickets.asks("u2", SANDBOX), part("g2", SANDBOX));
     }
 
     #[test]
@@ -258,7 +343,7 @@ pub(crate) mod tests {
         assert!(report(Some("g1"), "the child ended"));
         assert!(report(Some("g1"), "a later text"));
         assert_eq!(tickets.failed("a", "u1").unwrap(), "the child ended");
-        assert_eq!(tickets.ask("a", "u1", Role::Supervisor), refused);
+        assert_eq!(tickets.asks("u1", SANDBOX), refused);
 
         drop(first);
         let _second = tickets.put("a", "u1", launch("g2")).unwrap();
@@ -266,21 +351,20 @@ pub(crate) mod tests {
         // The agent of the boot of g1 says again that its child ended.
         assert!(report(Some("g1"), "the child ended"));
         assert_eq!(tickets.failed("a", "u1"), None);
-        assert_eq!(
-            tickets.ask("a", "u1", Role::Supervisor),
-            part("g2", "supervisor")
-        );
+        assert_eq!(tickets.asks("u1", SANDBOX), part("g2", SANDBOX));
         // A container that can start no child.
         assert!(report(None, "not root"));
         assert_eq!(tickets.failed("a", "u1").unwrap(), "not root");
-        assert_eq!(tickets.ask("a", "u1", Role::Supervisor), refused);
+        assert_eq!(tickets.asks("u1", SANDBOX), refused);
     }
 
     #[test]
     fn a_token_of_another_actor_of_the_name_gets_nothing() {
         let tickets = Tickets::default();
         let start = tickets.put("a", "u2", launch("g1")).unwrap();
-        assert_eq!(tickets.ask("a", "u1", Role::Supervisor), Answer::OtherActor);
+        assert_eq!(tickets.asks("u1", SANDBOX), Answer::OtherActor);
+        // Its directory is not the one of this actor.
+        assert_eq!(tickets.asks("u2", SUPERVISOR), Answer::Wait);
         assert!(!tickets.report("a", "u1", None, "the child ended".to_string()));
         assert_eq!(tickets.failed("a", "u2"), None);
         assert_eq!(tickets.failed("a", "u1"), None);
@@ -289,20 +373,17 @@ pub(crate) mod tests {
         drop(start);
         let _again = tickets.put("a", "u2", launch("g1")).unwrap();
         // A new start: the actor of the token gets its part.
-        assert_eq!(
-            tickets.ask("a", "u2", Role::Supervisor),
-            part("g1", "supervisor")
-        );
+        assert_eq!(tickets.asks("u2", SANDBOX), part("g1", SANDBOX));
     }
 
     #[test]
     fn a_ticket_is_there_from_the_put_to_the_end_of_its_start() {
         let tickets = Tickets::default();
-        let ask = || tickets.ask("a", "u1", Role::Supervisor);
+        let ask = || tickets.asks("u1", SANDBOX);
         assert_eq!(ask(), Answer::NoTicket);
 
         let start = tickets.put("a", "u1", launch("g2")).unwrap();
-        assert_eq!(ask(), part("g2", "supervisor"));
+        assert_eq!(ask(), part("g2", SANDBOX));
         drop(start);
         assert_eq!(ask(), Answer::NoTicket);
     }

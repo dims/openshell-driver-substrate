@@ -1,6 +1,6 @@
 == supervisor
 generation: generation-1-cad5c8625b20ded2
-argv: ["/openshell-supervisor", "--backend-descriptor-file", "/tmp/openshell-supervisor/runtime-descriptor.json", "--auth-bundle-file", "/tmp/openshell-supervisor/auth.json", "--workdir", "/sandbox"]
+argv: ["/openshell-supervisor", "--backend-descriptor-file", "/tmp/openshell-supervisor/runtime-descriptor.json", "--auth-bundle-file", "/tmp/openshell-supervisor/auth.json", "--workdir", "/app"]
 env: OPENSHELL_ADMITTED_ISOLATION_BACKEND=openshell-sandbox
 env: OPENSHELL_ENDPOINT=https://gateway.test:17670
 env: OPENSHELL_GATEWAY_TLS_SERVER_NAME=gateway.test

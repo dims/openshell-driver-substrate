@@ -141,7 +141,7 @@ The modules, each with one job. A module of rules does no I/O:
 | `plan` | The launch of one generation: what the agent of each container writes and runs, from the gateway's launch authentication | Rules |
 | `conditions` | Actor state, and what an agent reported, to gateway conditions | Rules |
 | `lifecycle` | Which calls a start and a stop send, by actor state | Rules |
-| `tickets` | The launch of each start under way, and what the agents reported | State, in memory |
+| `tickets` | The launch of each start under way, where its workload starts, and what the agents reported | State, in memory |
 | `jwt` | The actor that a token names, against the IdP's keys | Effects |
 | `endpoint` | The endpoint of the agents | Effects |
 | `substrate` | The `Control` client: `ActorReader` and `ActorWriter` | Effects |
@@ -314,13 +314,17 @@ no knowledge of OpenShell: it gets its arguments from the template and
 everything else from the driver.
 
 **The agent.** At its start in the sandbox container the agent runs its root
-phase (`agent/src/rootphase.rs`), from its arguments only and before it takes
-any input from the network. It points `/etc/resolv.conf` at the sandbox's DNS
-relay, makes three directories for the workload's identity (one for the files
-of `openshell-sandbox`, one where `openshell-sandbox` puts the supervisor's CA
-for the workload, and the working directory `/sandbox`), empties the
+phase (`agent/src/rootphase.rs`), from its arguments and the directory that
+it starts in, and before it takes any input from the network. It points
+`/etc/resolv.conf` at the sandbox's DNS relay, makes two directories for the
+workload's identity (one for the files of `openshell-sandbox`, one where
+`openshell-sandbox` puts the supervisor's CA for the workload), empties the
 capability bounding set, becomes uid and gid 1000 with no group and no
-capability, sets `no_new_privs`, and enters the working directory. The
+capability, sets `no_new_privs`, and enters the working directory of the
+workload. That is the directory that Substrate starts the container in: the
+`WORKDIR` of the image, which the agent leaves as the image has it. An image
+with no `WORKDIR` starts in `/`: the agent makes `/sandbox` for the
+workload's identity then. The
 template asks Substrate to start the sandbox container as root. One that
 does not start as root cannot do this: the agent starts no
 child there and reports it. It does the same when a step before the drop
@@ -344,6 +348,14 @@ is one boot of its container:
   question fails while no start of the actor is under way. A `409` says
   that the driver has a report for this start, so a container has no child:
   the agent asks no more, and its probe gets 200.
+- The agent of the sandbox container says in each question where the
+  workload starts. The driver takes that directory by OpenShell's rule for
+  the `WORKDIR` of an image (`workspace_root` in `src/plan.rs`), and puts it
+  into the command of the supervisor (`--workdir`). A directory that the rule
+  refuses, such as `/etc` or one under `/proc`, is a report. So a question of the
+  supervisor's agent that comes first waits in the driver for the one of the
+  sandbox container, for 2 s at most, and gets a `503` then
+  (`src/endpoint.rs`).
 - A question is `POST /v1/agent` to the driver through the egress: the uid
   of the actor, which the agent reads from `/run/ate/actor-uid` at its start,
   and the public half of a key that
@@ -393,8 +405,9 @@ is one boot of its container:
   kernel for Landlock, seccomp user notification, socket virtualization,
   loopback confinement and a DNS relay bind. Then it dials its supervisor at
   `169.254.17.2:17777` and serves TLS over that connection. It forks the
-  workload under seccomp and Landlock, as uid and gid 1000 in `/sandbox`, and
-  brokers the workload's network calls.
+  workload under seccomp and Landlock, as uid and gid 1000 in the working
+  directory, and brokers the workload's network calls. It refuses a working
+  directory of an image that this identity cannot enter and write.
 
 The boundary channel runs from the sandbox to the supervisor. OpenShell
 refuses a boundary listener on a loopback address and a supervisor peer whose
@@ -416,14 +429,14 @@ sequenceDiagram
 
   A->>SU: start the agent, role supervisor
   A->>SB: start the agent, role sandbox, as root
-  SB->>SB: root phase: resolver file, three directories, drop to 1000:1000, no_new_privs
+  SB->>SB: root phase: resolver file, directories, drop to 1000:1000, no_new_privs, the working directory
   Note over A,SB: the wakeup probes ask GET /healthz on 17901 and 17902 until each answers 200. An agent answers 503 until its child runs
   SU->>D: ask, in the box of the supervisor container: the actor uid, a key for the question
-  D-->>SU: the supervisor's manifest, in a box for that key
+  SB->>D: ask, in the box of the sandbox container: the actor uid, a key for the question, the working directory
+  D-->>SB: the sandbox's manifest, in a box for the key of that question. It names 169.254.17.2:17777
+  D-->>SU: the supervisor's manifest, in a box for that key. Its command names the working directory
   SU->>SU: write the files, start openshell-supervisor
   SU-->>A: 200 for the supervisor's probe
-  SB->>D: ask, in the box of the sandbox container: the actor uid, a key for the question
-  D-->>SB: the sandbox's manifest, in a box for the key of that question. It names 169.254.17.2:17777
   Note over SU,SB: the supervisor listens on 169.254.17.2:17777, "Runtime-initiated Sandbox Protocol listener ready"
   SB->>SB: the address listens: write the files, start openshell-sandbox
   SB-->>A: 200 for the sandbox's probe
@@ -496,7 +509,7 @@ launch, and starts its child, so each start has a new workload: OpenShell
 (`main` of 2026-12-03) gives a new-generation supervisor no way onto a running
 sandbox (the sandbox keeps its first TLS identity and session id in memory,
 and `openshell-sandbox` does not implement `SuspendBoundary`). The files that
-the workload wrote under `/sandbox` are there after the start.
+the workload wrote in its working directory are there after the start.
 Nothing keeps the memory of a workload.
 
 The agents take a launch at their boot only, and `ResumeActor` does nothing on
@@ -744,12 +757,12 @@ sequenceDiagram
   EG->>D: the same request with Authorization: Bearer <actor JWT>
   Note over D,EG: the EgressPolicy rule replaces the header with the actor JWT, audience = the driver, 600 s
   Note over GW,EG: the driver verifies the JWT against the IdP's JWKS: signature, issuer, audience, expiry, sub = actor/<atespace>/<name>. The uid of the token must be the uid of the ticket and the uid in the box
-  D-->>SU: the supervisor's manifest, in a box from the driver's key to the key of the question. The box names the actor uid and the supervisor container
+  SB->>D: ask, in a box from the key of the sandbox container, with the directory that the workload starts in
+  D-->>SB: the sandbox's manifest, in a box for the key of that question. It names the address 169.254.17.2:17777
+  D-->>SU: the supervisor's manifest, in a box from the driver's key to the key of the question. The box names the actor uid and the supervisor container, and the command names the working directory
   SU->>SU: open the box, check the actor uid and the container, write the files with mode 0600, start openshell-supervisor
   Note over EG,SU: the supervisor's probe gets 200 while openshell-supervisor runs
   SU->>GW: ConnectSupervisor through the egress (tlsPassthrough rule), "supervisor session: accepted"
-  SB->>D: ask, in a box from the key of the sandbox container
-  D-->>SB: the sandbox's manifest, in a box for the key of that question. It names the address 169.254.17.2:17777
   SB->>SB: wait until 169.254.17.2:17777 listens, write the files, start openshell-sandbox, which checks the claim against /run/ate/actor-uid
   Note over SU,SB: the sandbox's probe gets 200 while openshell-sandbox runs
   Note over GW,D: ResumeActor returns. The driver checks that it handed out both parts of the launch, and drops the ticket
