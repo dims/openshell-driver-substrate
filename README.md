@@ -179,6 +179,9 @@ harness/
   scripts/client-config.sh a configuration home for a client that verifies the gateway's certificate
   scripts/gateway-test.sh two sandboxes through the gateway, start to finish
   scripts/soak.sh       gateway-test.sh N times in a row
+  scripts/pool-test.sh  a pool with no free worker: the create race, a start that waits for room
+  scripts/image-test.sh an image whose directories belong to uid 1000, and a start that fails in the actor
+  scripts/gateway-lib.sh the functions of the three test scripts
   scripts/conformance.sh OpenShell's conformance tests against the gateway
   scripts/render.sh     renders a .tmpl from the environment
 ```
@@ -208,7 +211,8 @@ root workspace builds the agent and runs it against the driver's endpoint
 (`src/endpoint.rs`).
 
 Needs rustc ≥ 1.95 (OpenShell's floor). The cluster tests are
-`harness/scripts/gateway-test.sh`, `soak.sh` and `conformance.sh` below.
+`harness/scripts/gateway-test.sh`, `soak.sh`, `pool-test.sh`, `image-test.sh`
+and `conformance.sh` below.
 
 The Substrate client is generated from `api/ateapi/v1/ateapi.proto` at the
 commit in `substrate.rev`. `build.rs` reads the file with `git show` from the
@@ -370,10 +374,11 @@ takes `--env OPENAI_BASE_URL=http://ollama.ate-openshell-microvm.svc.cluster.loc
 The policy file matters: without one, the gateway's default Landlock rules do
 not cover `/opt/helpdesk` and the workload exits with `Permission denied`.
 
-The `--from` image needs no file of OpenShell or of this repository. The
-sandbox container starts as root, whatever `USER` the image names, and the
-agent drops to uid and gid 1000 before it starts `openshell-sandbox`, which runs the
-workload as that identity in `/sandbox`. The image's `WORKDIR` is not used.
+The `--from` image needs no file of OpenShell or of this repository, and its
+directories can belong to a user that is not root. The sandbox container
+starts as root, whatever `USER` the image names, and the agent drops to uid
+and gid 1000 before it starts `openshell-sandbox`, which runs the workload as
+that identity in `/sandbox`. The image's `WORKDIR` is not used.
 
 `OPENSHELL_GATEWAY_INSECURE` is for a person at a shell. A tool that calls
 the CLI, and takes no `OPENSHELL_*` variable or must verify the gateway,
@@ -397,6 +402,8 @@ directory, and it fails when nothing listens on the port. Knobs: `WORK`,
 ```sh
 harness/scripts/gateway-test.sh    # about two and a half minutes
 harness/scripts/soak.sh 10         # the same, ten times in a row
+harness/scripts/pool-test.sh       # about three minutes
+harness/scripts/image-test.sh      # less than a minute
 ```
 
 `gateway-test.sh` drives two sandboxes through the gateway: create to Ready,
@@ -411,6 +418,19 @@ Substrate-side resume, which ends when its wakeup probes time out. With
 `WITH_MODEL=1` the
 chats go to the model endpoint. `soak.sh` keeps one log per run under
 `SOAK_LOGS` (default `$WORK/logs/soak-<time>`).
+
+`pool-test.sh` needs a pool that runs no sandbox. `ROUNDS` times (default 3)
+it starts two more creates than the pool has workers at the same time: one
+sandbox for each worker reaches Ready, and each other create fails with
+Substrate's no-room text. Then a stopped sandbox starts while each worker
+runs a sandbox: the start waits, and gets the worker of a sandbox that the
+script deletes. With no free worker for two minutes the start fails with
+Substrate's text, the time and the count.
+
+`image-test.sh` builds two images on the helpdesk image. In the first each
+directory belongs to uid 1000, as after a tool gave a root image to another
+user: its sandbox reaches Ready. In the second a file is at `/sandbox`: its
+create fails in seconds with the reason of the agent, and no actor stays.
 
 To tear everything down:
 

@@ -139,8 +139,10 @@ needs a change upstream and what to fix first here.
    (`agent/src/run.rs`, `src/driver.rs`). The agent of the sandbox
    container that waits for the supervisor's address asks the driver each
    5 s. The driver then reverts the actor: it is `SUSPENDED` at its last
-   snapshot and holds no worker, and the next `start` boots it. What the
-   gateway shows for it is not tested. When the revert fails, the error
+   snapshot and holds no worker, and the next `start` boots it. After a
+   `create` that fails so, the gateway deletes the sandbox
+   (`harness/scripts/image-test.sh`). What it shows after a `start` that
+   fails so is not tested. When the revert fails, the error
    says so, the actor runs with no child in a container and holds its
    worker until a `stop` or a `delete`, and the gateway shows Error. The
    way out is then `stop`, then `start`. Three failures still take the whole
@@ -158,10 +160,11 @@ needs a change upstream and what to fix first here.
    2 s for 120 s, then fails with that text, the time and the count
    (`resume` in `src/driver.rs`). Starts that wait get a worker in no
    order. The watch sends the platform event `WaitingForRoom` one time for
-   such a start. What the gateway shows for the sandbox in that time is
-   not tested. A `create` that finds no room fails at once, and the gateway
-   compensates with `delete_sandbox`. After `ResourceExhausted` a sandbox
-   whose actor has a snapshot stays Stopped. Known from the code only: one
+   such a start. The gateway shows the sandbox as Starting in that time
+   (`harness/scripts/pool-test.sh`). A `create` that finds no room fails at
+   once, and the gateway compensates with `delete_sandbox`. After
+   `ResourceExhausted` a sandbox whose actor has a snapshot stays Stopped.
+   Known from the code only: one
    whose actor has none (it crashed before the first `stop`, and a `stop`
    reverted it) shows Starting, and the gateway then takes a `start` and
    refuses a `stop`. `Aborted` comes back for a concurrent operation or a
