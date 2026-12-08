@@ -4,20 +4,20 @@
 //! The `ComputeDriver` service: each call of the gateway as `ateapi.Control`
 //! calls. Which calls a start and a stop send is in `lifecycle`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use openshell_core::proto::compute::v1::{
     AuthenticateSandboxRequest, AuthenticateSandboxResponse, CpuResourceCapabilities,
     CreateSandboxRequest, CreateSandboxResponse, DeleteSandboxRequest, DeleteSandboxResponse,
-    DeleteWorkspaceRequest, DeleteWorkspaceResponse, DriverSandbox, EnsureWorkspaceRequest,
-    EnsureWorkspaceResponse, GetCapabilitiesRequest, GetCapabilitiesResponse, GetSandboxRequest,
-    GetSandboxResponse, ListSandboxesRequest, ListSandboxesResponse, MemoryResourceCapabilities,
-    ResourceCapabilities, StartSandboxRequest, StartSandboxResponse, StopSandboxRequest,
-    StopSandboxResponse, SuspendSandboxRequest, SuspendSandboxResponse,
-    ValidateSandboxCreateRequest, ValidateSandboxCreateResponse, WatchSandboxesRequest,
-    compute_driver_server::ComputeDriver,
+    DeleteWorkspaceRequest, DeleteWorkspaceResponse, DriverPlatformEvent, DriverSandbox,
+    EnsureWorkspaceRequest, EnsureWorkspaceResponse, GetCapabilitiesRequest,
+    GetCapabilitiesResponse, GetSandboxRequest, GetSandboxResponse, ListSandboxesRequest,
+    ListSandboxesResponse, MemoryResourceCapabilities, ResourceCapabilities, StartSandboxRequest,
+    StartSandboxResponse, StopSandboxRequest, StopSandboxResponse, SuspendSandboxRequest,
+    SuspendSandboxResponse, ValidateSandboxCreateRequest, ValidateSandboxCreateResponse,
+    WatchSandboxesPlatformEvent, WatchSandboxesRequest, compute_driver_server::ComputeDriver,
 };
 use tokio::sync::broadcast;
 use tonic::{Request, Response, Status};
@@ -30,8 +30,8 @@ use crate::substrate::ActorWriter;
 use crate::tickets::Tickets;
 use crate::{ateapi, lifecycle, registry, shape, watch};
 
-/// How many deletes a watch loop can fall behind between two polls.
-const DELETING_CHANNEL_BUFFER: usize = 1024;
+/// How many notices a watch loop can fall behind between two polls.
+const NOTICE_CHANNEL_BUFFER: usize = 1024;
 
 const DRIVER_NAME: &str = "substrate";
 
@@ -71,10 +71,11 @@ pub struct SubstrateComputeDriver {
     tickets: Arc<Tickets>,
     /// The gateway's name for each sandbox.
     registry: Arc<registry::Registry>,
-    /// The sandboxes `delete_sandbox` was asked to delete, for the watch
-    /// loops: one created and deleted between two polls is in no snapshot,
-    /// and the gateway waits for its deleted event.
-    deleting: broadcast::Sender<String>,
+    /// For the watch loops. The sandboxes `delete_sandbox` was asked to
+    /// delete: one created and deleted between two polls is in no snapshot,
+    /// and the gateway waits for its deleted event. And the platform events
+    /// of a resume.
+    notices: broadcast::Sender<watch::Notice>,
     /// True from `close_watches` on.
     closing: tokio::sync::watch::Sender<bool>,
 }
@@ -104,7 +105,7 @@ impl SubstrateComputeDriver {
             control,
             tickets,
             registry,
-            deleting: broadcast::channel(DELETING_CHANNEL_BUFFER).0,
+            notices: broadcast::channel(NOTICE_CHANNEL_BUFFER).0,
             closing: tokio::sync::watch::channel(false).0,
         }
     }
@@ -113,6 +114,26 @@ impl SubstrateComputeDriver {
     /// stream ends only with its client, and the drain waits for it.
     pub fn close_watches(&self) {
         self.closing.send_replace(true);
+    }
+
+    /// A platform event of the sandbox of `actor`, to the watch loops.
+    fn notice(&self, actor: &str, reason: &str, message: String) {
+        let event = DriverPlatformEvent {
+            event_time: openshell_core::time::timestamp_from_millis(openshell_core::time::now_ms())
+                .ok(),
+            source: DRIVER_NAME.to_string(),
+            r#type: "Normal".to_string(),
+            reason: reason.to_string(),
+            message,
+            metadata: HashMap::new(),
+        };
+        // No watch loop is an error to ignore.
+        let _ = self
+            .notices
+            .send(watch::Notice::Platform(WatchSandboxesPlatformEvent {
+                sandbox_id: actor.to_string(),
+                event: Some(event),
+            }));
     }
 
     /// The launch of a start of `sandbox` in the actor as `read` has it.
@@ -314,6 +335,7 @@ impl SubstrateComputeDriver {
                             status.message()
                         )));
                     }
+                    self.notice(&actor.name, "ClaimLost", status.message().to_string());
                 }
                 Err(status)
                     if status.code() == tonic::Code::ResourceExhausted
@@ -330,6 +352,12 @@ impl SubstrateComputeDriver {
                     }
                     if full == 1 {
                         tracing::info!(actor = actor.name, "a start waits for a worker with room");
+                        let message = format!(
+                            "{}; the start waits up to {} s",
+                            status.message(),
+                            room.as_secs()
+                        );
+                        self.notice(&actor.name, "WaitingForRoom", message);
                     }
                     lost = 0;
                     tokio::time::sleep(ROOM_POLL).await;
@@ -730,7 +758,9 @@ impl ComputeDriver for SubstrateComputeDriver {
         let actor_name = require_actor_name(&req.sandbox_id, &req.name)?;
         // Before the delete, so the poll that finds the actor gone already
         // knows the sandbox. No watch loop is an error to ignore.
-        let _ = self.deleting.send(actor_name.clone());
+        let _ = self
+            .notices
+            .send(watch::Notice::Deleting(actor_name.clone()));
         // Substrate deletes a running or a suspended actor alike. The
         // template stays: other actors may share it.
         let result = self
@@ -766,7 +796,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             self.tickets.clone(),
             // Here and not in the watch's task: a delete can end before the
             // task runs.
-            self.deleting.subscribe(),
+            self.notices.subscribe(),
             self.closing.subscribe(),
         )))
     }

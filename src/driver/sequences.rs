@@ -22,7 +22,7 @@ use crate::fake::{CRASH_MESSAGE, FakeControl};
 use crate::plan::tests::launch_authentication;
 use crate::registry::Registry;
 use crate::tickets::{Answer, Tickets};
-use crate::watch::WatchStream;
+use crate::watch::{Notice, WatchStream};
 use crate::{SubstrateComputeDriver, endpoint, plan, shape, substrate};
 
 struct Fixture {
@@ -961,11 +961,11 @@ async fn delete_removes_the_actor_and_the_report() {
             .report("s1", "uid-1", None, "no child".to_string())
     );
     f.fake.take_calls();
-    let mut deleting = f.driver.deleting.subscribe();
+    let mut notices = f.driver.notices.subscribe();
 
     assert!(f.delete("s1").await.unwrap());
     assert_eq!(f.fake.take_calls(), ["DeleteActor s1"]);
-    assert_eq!(deleting.try_recv().unwrap(), "s1");
+    assert!(matches!(notices.try_recv(), Ok(Notice::Deleting(id)) if id == "s1"));
     assert_eq!(f.state("s1"), None);
     assert_eq!(f.tickets.failed("s1", "uid-1"), None);
     assert!(!f.driver.registry.holds("s1"));
@@ -977,12 +977,12 @@ async fn delete_removes_the_actor_and_the_report() {
 async fn a_failed_delete_names_the_sandbox_to_the_watch_loops_and_keeps_its_entry() {
     let f = fixture();
     f.create("s1").await.unwrap();
-    let mut deleting = f.driver.deleting.subscribe();
+    let mut notices = f.driver.notices.subscribe();
     f.fake
         .fail_next("DeleteActor", Status::unavailable("no connection"));
     let err = f.delete("s1").await.unwrap_err();
     assert_eq!(err.code(), Code::Unavailable);
-    assert_eq!(deleting.try_recv().unwrap(), "s1");
+    assert!(matches!(notices.try_recv(), Ok(Notice::Deleting(id)) if id == "s1"));
     assert!(f.driver.registry.holds("s1"));
 }
 
@@ -1133,6 +1133,44 @@ async fn watch_reports_a_new_a_changed_and_a_deleted_sandbox_of_the_driver() {
         next(&mut events).await,
         Payload::Deleted(deleted) if deleted.sandbox_id == "s1"
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn watch_reports_a_start_that_waits_for_room_and_a_lost_claim() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    let mut events = f.watch().await;
+    f.fake.fail_next("ResumeActor", no_room());
+    f.fake.fail_next("ResumeActor", lost_claim());
+    f.start("s1", "generation-2").await.unwrap();
+
+    let mut platform = Vec::new();
+    while platform.len() < 2 {
+        if let Payload::PlatformEvent(of) = next(&mut events).await {
+            let event = of.event.unwrap();
+            assert!(event.event_time.is_some());
+            assert_eq!(
+                (of.sandbox_id.as_str(), event.source.as_str()),
+                ("s1", "substrate")
+            );
+            platform.push((event.reason, event.message));
+        }
+    }
+    assert_eq!(
+        platform,
+        [
+            (
+                "WaitingForRoom".to_string(),
+                "no worker has room for the actor; the start waits up to 120 s".to_string()
+            ),
+            (
+                "ClaimLost".to_string(),
+                "concurrent update conflict, please retry: persistence: version conflict"
+                    .to_string()
+            ),
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]

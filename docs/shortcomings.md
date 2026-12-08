@@ -157,7 +157,8 @@ needs a change upstream and what to fix first here.
    actor`) while each worker has an actor. A `start` calls it again each
    2 s for 120 s, then fails with that text, the time and the count
    (`resume` in `src/driver.rs`). Starts that wait get a worker in no
-   order. What the gateway shows for a sandbox while its start waits is
+   order. The watch sends the platform event `WaitingForRoom` one time for
+   such a start. What the gateway shows for the sandbox in that time is
    not tested. A `create` that finds no room fails at once, and the gateway
    compensates with `delete_sandbox`. After `ResourceExhausted` a sandbox
    whose actor has a snapshot stays Stopped. Known from the code only: one

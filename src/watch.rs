@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openshell_core::proto::compute::v1::{
-    DriverSandbox, WatchSandboxesDeletedEvent, WatchSandboxesEvent, WatchSandboxesSandboxEvent,
-    watch_sandboxes_event,
+    DriverSandbox, WatchSandboxesDeletedEvent, WatchSandboxesEvent, WatchSandboxesPlatformEvent,
+    WatchSandboxesSandboxEvent, watch_sandboxes_event,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::{Stream, wrappers::ReceiverStream};
@@ -41,6 +41,15 @@ type Seen = (i64, DriverSandbox);
 pub(crate) type WatchStream =
     Pin<Box<dyn Stream<Item = Result<WatchSandboxesEvent, Status>> + Send>>;
 
+/// What the calls of the driver tell each watch loop.
+#[derive(Clone)]
+pub(crate) enum Notice {
+    /// `delete_sandbox` was asked to delete the sandbox of this id.
+    Deleting(String),
+    /// An event of a call that is under way.
+    Platform(WatchSandboxesPlatformEvent),
+}
+
 /// The actors of `oshl-` templates: this driver's.
 pub(crate) async fn driver_actors(
     reader: &dyn ActorReader,
@@ -56,14 +65,14 @@ pub(crate) async fn driver_actors(
 }
 
 /// A stream of the changes to the driver's sandboxes, from a loop that ends
-/// when the stream is dropped or `closing` turns true. `deleting` names the
-/// sandboxes `delete_sandbox` was asked to delete.
+/// when the stream is dropped or `closing` turns true. A poll sends the
+/// platform events of `notices` first.
 pub(crate) fn stream(
     reader: Arc<dyn ActorReader>,
     atespace: String,
     registry: Arc<Registry>,
     tickets: Arc<Tickets>,
-    mut deleting: broadcast::Receiver<String>,
+    mut notices: broadcast::Receiver<Notice>,
     mut closing: watch::Receiver<bool>,
 ) -> WatchStream {
     let (tx, rx) = mpsc::channel(CHANNEL_BUFFER);
@@ -93,9 +102,13 @@ pub(crate) fn stream(
                 })
                 .collect();
 
+            let mut platform = Vec::new();
             loop {
-                match deleting.try_recv() {
-                    Ok(id) => {
+                match notices.try_recv() {
+                    Ok(Notice::Platform(event)) => platform.push(WatchSandboxesEvent {
+                        payload: Some(watch_sandboxes_event::Payload::PlatformEvent(event)),
+                    }),
+                    Ok(Notice::Deleting(id)) => {
                         prior.entry(id.clone()).or_insert_with(|| {
                             let named = DriverSandbox {
                                 id,
@@ -105,12 +118,13 @@ pub(crate) fn stream(
                         });
                     }
                     Err(broadcast::error::TryRecvError::Lagged(missed)) => {
-                        tracing::warn!(missed, "the watch loop missed deleted sandboxes");
+                        tracing::warn!(missed, "the watch loop missed notices");
                     }
                     Err(_) => break,
                 }
             }
-            for evt in events(&prior, &current) {
+            platform.extend(events(&prior, &current));
+            for evt in platform {
                 if tx.send(Ok(evt)).await.is_err() {
                     return;
                 }
