@@ -19,8 +19,10 @@
 # OPENSHELL_CLI_DIR (a directory with the CLI tarball and
 # openshell-checksums-sha256.txt, in place of the download), MODEL_HOST and
 # MODEL_PORT (default the Ollama Service examples/helpdesk/model-up.sh deploys
-# in the atespace, 11434): the one host the egress rules let a workload reach
-# besides the gateway and the driver, DEFAULT_IMAGE (the image of a sandbox
+# in the atespace, 11434): a host the egress rules let a workload reach
+# besides the gateway and the driver, EGRESS_HOSTS (more such hosts, each as
+# host:port, or host:port:tls for one that speaks TLS, with spaces between;
+# default none), DEFAULT_IMAGE (the image of a sandbox
 # that names none, by digest; default the image of harness/conformance/build.sh
 # when out/conformance.env exists, otherwise the one of out/helpdesk.env),
 # LARGEST_MEMORY (the memory of the largest sandbox the driver accepts,
@@ -51,6 +53,12 @@ fail() { echo "FAILED: $*" >&2; exit 1; }
 
 step "tools"
 for t in docker kubectl kubectl-ate cargo go openssl curl python3; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
+printf -v egress '{ host = "%s", port = %s }' "$MODEL_HOST" "$MODEL_PORT"
+for entry in ${EGRESS_HOSTS:-}; do
+  IFS=: read -r host port tls <<<"$entry"
+  [[ -n $host && $port =~ ^[0-9]+$ && ${tls:-tls} == tls ]] || fail "EGRESS_HOSTS: $entry is not host:port or host:port:tls"
+  printf -v egress '%s, { host = "%s", port = %s%s }' "$egress" "$host" "$port" "${tls:+, tls = true}"
+done
 # shellcheck source=/dev/null  # CONFORMANCE_IMAGE
 [ ! -f "$REPO/out/conformance.env" ] || . "$REPO/out/conformance.env"
 # shellcheck source=/dev/null  # SANDBOX_IMAGE
@@ -164,7 +172,7 @@ step "configuration and pod"
 # The configuration last, with the restart: conformance.sh reads it as what
 # the driver runs with.
 render "$REPO/harness/gateway/gateway.toml.tmpl" > "$DIR/gateway.toml"
-render "$REPO/harness/gateway/driver.toml.tmpl" > "$DIR/driver.toml"
+EGRESS="$egress" render "$REPO/harness/gateway/driver.toml.tmpl" > "$DIR/driver.toml"
 kubectl -n "$ATESPACE" create configmap openshell-gateway-config --from-file=gateway.toml="$DIR/gateway.toml" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n "$ATESPACE" create configmap openshell-driver-config --from-file=driver.toml="$DIR/driver.toml" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 render "$REPO/harness/gateway/deployment.yaml.tmpl" | kubectl apply -f - >/dev/null

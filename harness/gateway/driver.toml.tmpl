@@ -31,8 +31,8 @@ launch_key_file = "/etc/openshell-driver-key/launch.key"
 gateway_host = "${GATEWAY_HOST}"
 gateway_port = ${GATEWAY_PORT}
 gateway_ca_file = "/etc/openshell-gateway-ca/ca.crt"
-# The model endpoint of examples/helpdesk.
-egress = [{ host = "${MODEL_HOST}", port = ${MODEL_PORT} }]
+# The model endpoint of examples/helpdesk, then EGRESS_HOSTS of gateway-up.sh.
+egress = [${EGRESS}]
 
 [tokens]
 issuer = "https://idp.ate-system.svc"

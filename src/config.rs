@@ -269,10 +269,9 @@ pub(crate) mod tests {
             ),
             ("GATEWAY_PORT", "17670"),
             (
-                "MODEL_HOST",
-                "ollama.ate-openshell-microvm.svc.cluster.local",
+                "EGRESS",
+                r#"{ host = "ollama.ate-openshell-microvm.svc.cluster.local", port = 11434 }"#,
             ),
-            ("MODEL_PORT", "11434"),
             ("LARGEST_MEMORY", "1Gi"),
         ] {
             text = text.replace(&format!("${{{var}}}"), value);
@@ -297,6 +296,10 @@ pub(crate) mod tests {
         );
         assert_eq!(config.network.launch_port, 17790);
         assert!(!config.network.egress[0].tls);
+        // With one host of EGRESS_HOSTS.
+        let more = r#"port = 11434 }, { host = "api.example.com", port = 443, tls = true }]"#;
+        let config = parse(&example_text().replace("port = 11434 }]", more)).unwrap();
+        assert!(config.network.egress[1].tls);
         assert_eq!(config.control.client_cert_file, None);
     }
 

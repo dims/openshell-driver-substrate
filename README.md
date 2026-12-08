@@ -315,7 +315,9 @@ driver's state directory are on volumes, and the supervisors reconnect. Only
 this platform's manifest of an OpenShell image is mirrored, so run it on the
 architecture the cluster runs. Knobs: `WORK`, `REGISTRY`, `ATESPACE`,
 `SUBSTRATE_DIR`, `OPENSHELL_VERSION`, `OPENSHELL_REGISTRY`,
-`OPENSHELL_CLI_DIR`, `MODEL_HOST`, `MODEL_PORT`, `DEFAULT_IMAGE`,
+`OPENSHELL_CLI_DIR`, `MODEL_HOST`, `MODEL_PORT`, `EGRESS_HOSTS` (more hosts
+for `network.egress`, each as `host:port`, or `host:port:tls` for one that
+speaks TLS), `DEFAULT_IMAGE`,
 `LARGEST_MEMORY` (the memory of the largest sandbox the driver accepts,
 default `1Gi`; `2Gi` runs on workers with `WORKER_MEMORY=4Gi`).
 
