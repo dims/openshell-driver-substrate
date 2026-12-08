@@ -77,7 +77,7 @@ impl RootPhase {
         let prepared = self.prepare();
         let dropped = drop_to(self.uid, self.gid);
         ended(prepared, dropped, || {
-            std::env::set_current_dir(&self.workdir)
+            std::env::set_current_dir(&self.workdir).map_err(|e| at(&self.workdir, e))
         })
     }
 
@@ -85,7 +85,7 @@ impl RootPhase {
     fn prepare(&self) -> io::Result<()> {
         write_resolver(&self.resolver, &self.nameserver)?;
         if let Some(parent) = self.private.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(|e| at(parent, e))?;
         }
         own_dir(&self.private, 0o700, self.uid, self.gid)?;
         own_dir(&self.public, 0o755, self.uid, self.gid)?;
@@ -110,23 +110,30 @@ fn ended(
     prepared.and_then(|()| enter()).map_err(Failure::Dropped)
 }
 
+/// `e` with the path of the step that failed.
+fn at(path: &Path, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+}
+
 /// A new file takes the place of `resolver`, so a link there is replaced
 /// and not followed.
 fn write_resolver(resolver: &Path, nameserver: &str) -> io::Result<()> {
     let mut new = OsString::from(resolver);
     new.push(".openshell");
+    let new = PathBuf::from(new);
     match fs::remove_file(&new) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        Err(e) => return Err(at(&new, e)),
     }
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o644)
-        .open(&new)?;
-    writeln!(file, "nameserver {nameserver}")?;
-    fs::rename(&new, resolver)
+        .open(&new)
+        .map_err(|e| at(&new, e))?;
+    writeln!(file, "nameserver {nameserver}").map_err(|e| at(&new, e))?;
+    fs::rename(&new, resolver).map_err(|e| at(resolver, e))
 }
 
 /// `dir` exists as a directory of `uid:gid`. A new one gets `mode`; one that
@@ -136,15 +143,15 @@ fn own_dir(dir: &Path, mode: u32, uid: u32, gid: u32) -> io::Result<()> {
     match DirBuilder::new().mode(mode).create(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
+        Err(e) => return Err(at(dir, e)),
     }
-    if !fs::symlink_metadata(dir)?.is_dir() {
+    if !fs::symlink_metadata(dir).map_err(|e| at(dir, e))?.is_dir() {
         return Err(io::Error::other(format!(
             "{} is not a directory",
             dir.display()
         )));
     }
-    std::os::unix::fs::lchown(dir, Some(uid), Some(gid))
+    std::os::unix::fs::lchown(dir, Some(uid), Some(gid)).map_err(|e| at(dir, e))
 }
 
 /// The sequence of `enter_capability_free_identity` in openshell-sandbox:
@@ -278,6 +285,23 @@ mod tests {
         std::os::unix::fs::symlink(&made, &link).unwrap();
         own_dir(&link, 0o700, uid, gid).unwrap_err();
         own_dir(&made.join("kept"), 0o700, uid, gid).unwrap_err();
+    }
+
+    #[test]
+    fn a_failed_step_names_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("none");
+        for error in [
+            write_resolver(&missing.join("resolv.conf"), "127.0.0.53").unwrap_err(),
+            own_dir(&missing.join("sandbox"), 0o700, 1000, 1000).unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            let text = error.to_string();
+            assert!(
+                text.starts_with(&format!("{}/", missing.display())),
+                "{text}"
+            );
+        }
     }
 
     #[test]
