@@ -186,7 +186,10 @@ fn launch_with(
         ),
         private(SUPERVISOR_DIR, "auth.json", json(supervisor)?),
     ];
-    let log_level = spec.map(|s| s.log_level.as_str()).unwrap_or_default();
+    let log_level = match spec.map(|s| s.log_level.as_str()) {
+        None | Some("") => "info",
+        Some(level) => level,
+    };
     let mut env: BTreeMap<String, String> = [
         (
             sandbox_env::ADMITTED_ISOLATION_BACKEND,
@@ -195,14 +198,7 @@ fn launch_with(
         (sandbox_env::ENDPOINT, &gateway.endpoint),
         (sandbox_env::SANDBOX_ID, &sandbox.id),
         (sandbox_env::SANDBOX, &sandbox.name),
-        (
-            sandbox_env::LOG_LEVEL,
-            if log_level.is_empty() {
-                "info"
-            } else {
-                log_level
-            },
-        ),
+        (sandbox_env::LOG_LEVEL, log_level),
         (
             sandbox_env::NETWORK_RUNTIME_CAPABILITIES,
             sandbox_env::POLICY_DNS_TRANSPARENT_TCP_CAPABILITY,
@@ -269,7 +265,7 @@ fn launch_with(
                 "--bootstrap",
                 &format!("{SANDBOX_DIR}/bootstrap.json"),
                 "--log-level",
-                "info",
+                log_level,
             ]),
             // The sandbox dials the supervisor here when it starts.
             wait_listen: Some(CONTROL_ADDRESS),
@@ -443,6 +439,22 @@ pub(crate) mod tests {
             text(&launch.sandbox)
         );
         crate::shape::tests::golden("launch.txt", &actual);
+    }
+
+    #[test]
+    fn the_log_level_of_the_spec_reaches_both_processes() {
+        let mut sandbox = sandbox();
+        sandbox.spec.as_mut().unwrap().log_level = "debug".to_string();
+        let launch = launch_with(
+            &sandbox,
+            &launch_authentication("generation-1"),
+            &gateway(),
+            "u1",
+            tls("a"),
+        )
+        .unwrap();
+        assert_eq!(launch.supervisor.env[sandbox_env::LOG_LEVEL], "debug");
+        assert_eq!(launch.sandbox.argv[3..], ["--log-level", "debug"]);
     }
 
     #[test]
