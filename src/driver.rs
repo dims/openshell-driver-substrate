@@ -635,9 +635,11 @@ impl ComputeDriver for SubstrateComputeDriver {
             )));
         }
         // Before the first resume: the egress caches a missing policy.
+        let of_sandbox = sandbox.spec.as_ref().and_then(|s| s.policy.as_ref());
+        let (rules, skipped) = shape::egress_rules(&self.config, of_sandbox);
         let policy = |metadata| ateapi::EgressPolicy {
             metadata: Some(metadata),
-            rules: shape::egress_rules(&self.config),
+            rules: rules.clone(),
         };
         match control
             .create_actor_egress_policy(ateapi::CreateActorEgressPolicyRequest {
@@ -668,6 +670,15 @@ impl ComputeDriver for SubstrateComputeDriver {
                     .await?;
             }
             Err(status) => return Err(status),
+        }
+        if !skipped.is_empty() {
+            let message = format!(
+                "the egress policy of the actor has no rule for: {}",
+                skipped.join(", ")
+            );
+            tracing::warn!(actor = actor_name, "{message}");
+            self.notices
+                .event(&actor_name, "Warning", "EgressSkipped", message);
         }
         let launch = self.plan(&actor, &sandbox, &launch_authentication)?;
         // The gateway deletes a sandbox whose create failed, and a client

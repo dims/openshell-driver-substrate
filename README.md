@@ -81,7 +81,7 @@ Substrate's actor lifecycle:
 | `stop_sandbox` | `SuspendActor` with synchronous durability; `RevertActor` for a `CRASHED` or `REVERTING` actor |
 | `delete_sandbox` | name the sandbox to the watch loop, `DeleteActor`, drop what the driver holds for the actor |
 | `get_sandbox` / `list_sandboxes` | `GetActor` / `ListActors`, the actors of `oshl-` templates |
-| `watch_sandboxes` | polls `ListActors` every 2 s (Substrate has no watch RPC); reports a sandbox `delete_sandbox` named as deleted when no list holds it, also one that no poll saw; reports a sandbox whose actor changed between two polls, also when its conditions are the same; sends a platform event when a start begins to wait for room (`WaitingForRoom`), when a resume lost the claim of a worker (`ClaimLost`), and for the first report of an agent since a start (`NoChild`) |
+| `watch_sandboxes` | polls `ListActors` every 2 s (Substrate has no watch RPC); reports a sandbox `delete_sandbox` named as deleted when no list holds it, also one that no poll saw; reports a sandbox whose actor changed between two polls, also when its conditions are the same; sends a platform event when a start begins to wait for room (`WaitingForRoom`), when a resume lost the claim of a worker (`ClaimLost`), for the first report of an agent since a start (`NoChild`), and for the hosts of a policy that got no egress rule at a create (`EgressSkipped`) |
 | `ensure_workspace` | `GetAtespace`, then `CreateAtespace` when it is missing |
 | `delete_workspace` | no-op: one atespace serves every workspace |
 
@@ -118,7 +118,10 @@ and the driver's key, the gateway's address, more hosts a workload may
 reach, the token settings, and the uid and gid of the workloads
 (`[workload]`, 1000 for both when the file has no such table). Every actor
 gets its egress rules from it before its first resume: the agents' endpoint,
-the gateway and those hosts.
+the gateway and those hosts. With `network.egress_from_policy = true`, an
+actor also gets a rule for each host and port of its sandbox's policy, as
+the gateway sends it with the create. The default is false: a workload then
+reaches the hosts of the file only, whatever its policy allows.
 Each path in the file is absolute. A supervisor reaches the gateway over TLS
 at `network.gateway_host`, with that name on the gateway's certificate. With
 no `images.default`, a spec must name its image.
@@ -339,7 +342,8 @@ architecture the cluster runs. Knobs: `WORK`, `REGISTRY`, `ATESPACE`,
 `SUBSTRATE_DIR`, `OPENSHELL_VERSION`, `OPENSHELL_REGISTRY`,
 `OPENSHELL_CLI_DIR`, `MODEL_HOST`, `MODEL_PORT`, `EGRESS_HOSTS` (more hosts
 for `network.egress`, each as `host:port`, or `host:port:tls` for one that
-speaks TLS), `DEFAULT_IMAGE`,
+speaks TLS), `EGRESS_FROM_POLICY` (`true` for `network.egress_from_policy`,
+default `false`), `DEFAULT_IMAGE`,
 `LARGEST_MEMORY` (the memory of the largest sandbox the driver accepts,
 default `1Gi`; `2Gi` runs on workers with `WORKER_MEMORY=4Gi`),
 `WORKLOAD_UID` and `WORKLOAD_GID` (the identity of the workload in each

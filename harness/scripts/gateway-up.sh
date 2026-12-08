@@ -22,7 +22,9 @@
 # in the atespace, 11434): a host the egress rules let a workload reach
 # besides the gateway and the driver, EGRESS_HOSTS (more such hosts, each as
 # host:port, or host:port:tls for one that speaks TLS, with spaces between;
-# default none), DEFAULT_IMAGE (the image of a sandbox
+# default none), EGRESS_FROM_POLICY (true: an actor also gets egress rules
+# for the hosts of its sandbox's policy; default false), DEFAULT_IMAGE (the
+# image of a sandbox
 # that names none, by digest; default the image of harness/conformance/build.sh
 # when out/conformance.env exists, otherwise the one of out/helpdesk.env),
 # LARGEST_MEMORY (the memory of the largest sandbox the driver accepts,
@@ -45,6 +47,7 @@ export GATEWAY_PORT=17670 GATEWAY_HEALTH_PORT=17671 LAUNCH_PORT=17790 LAUNCH_AUD
 export GATEWAY_HOST=openshell-gateway.${ATESPACE}.svc.cluster.local LAUNCH_HOST=openshell-driver.${ATESPACE}.svc.cluster.local
 export MODEL_HOST=${MODEL_HOST:-ollama.${ATESPACE}.svc.cluster.local} MODEL_PORT=${MODEL_PORT:-11434}
 export LARGEST_MEMORY=${LARGEST_MEMORY:-1Gi}
+export EGRESS_FROM_POLICY=${EGRESS_FROM_POLICY:-false}
 export WORKLOAD_UID=${WORKLOAD_UID:-1000}
 export WORKLOAD_GID=${WORKLOAD_GID:-$WORKLOAD_UID}
 mkdir -p "$DIR/pki" "$WORK/bin"

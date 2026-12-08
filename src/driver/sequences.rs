@@ -307,7 +307,7 @@ async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_acto
         port: 443,
         tls: true,
     });
-    let rules = shape::egress_rules(&config);
+    let rules = shape::egress_rules(&config, None).0;
     let driver = SubstrateComputeDriver::new(
         config,
         plan::Gateway::default(),
@@ -344,6 +344,47 @@ async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_acto
     assert_eq!(err.code(), Code::AlreadyExists);
     assert_eq!(f.fake.take_calls().last().unwrap(), "GetActor s2");
     assert_eq!(f.state("s2"), Some(ActorState::Suspended));
+}
+
+#[tokio::test]
+async fn create_gives_the_actor_the_hosts_of_its_policy_when_the_configuration_says_so() {
+    let f = fixture();
+    let mut config = config();
+    config.network.egress_from_policy = true;
+    let notices = Notices::default();
+    let mut events = notices.subscribe();
+    let driver = SubstrateComputeDriver::new(
+        config.clone(),
+        plan::Gateway::default(),
+        shape::tests::key(),
+        f.fake.clone(),
+        f.tickets.clone(),
+        f.driver.registry.clone(),
+        notices,
+    );
+    let policy = shape::tests::policy(&[("pypi.org", 443, &[]), ("**.example.com", 443, &[])]);
+    let mut sandbox = sandbox("s1");
+    sandbox.spec.as_mut().unwrap().policy = Some(policy.clone());
+    let request = CreateSandboxRequest {
+        sandbox: Some(sandbox),
+    };
+    driver.create_sandbox(Request::new(request)).await.unwrap();
+
+    let (rules, _) = shape::egress_rules(&config, Some(&policy));
+    assert_eq!(rules.len(), shape::egress_rules(&config, None).0.len() + 1);
+    assert_eq!(f.fake.policy_rules("s1"), Some(rules));
+    let Ok(Notice::Platform(of)) = events.try_recv() else {
+        panic!("a platform event");
+    };
+    let event = of.event.unwrap();
+    assert_eq!(
+        [&of.sandbox_id, &event.r#type, &event.reason],
+        ["s1", "Warning", "EgressSkipped"]
+    );
+    assert_eq!(
+        event.message,
+        r#"the egress policy of the actor has no rule for: "**.example.com":443"#
+    );
 }
 
 #[tokio::test]

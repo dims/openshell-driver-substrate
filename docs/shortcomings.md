@@ -66,12 +66,25 @@ needs a change upstream and what to fix first here.
 7. **Two egress policies, two owners.** Every actor gets the rules of the
    driver's configuration file (`egress_rules` in `src/shape.rs`), written
    at create under the name `default`. The sandbox policy's
-   `network_policies` reach the supervisor only. A host the sandbox policy
+   `network_policies` reach the supervisor, and reach Substrate only with
+   `network.egress_from_policy`. Without it, a host the sandbox policy
    allows but `network.egress` does not name ends in a 403 from
    atenet-egress, which the workload sees as a dropped connection;
-   `--env OPENAI_BASE_URL` pointing at another model host fails that way. A
-   changed file reaches new actors only. An extra host is plain HTTP or TLS
-   that passes through; the file has no form for another rule.
+   `--env OPENAI_BASE_URL` pointing at another model host fails that way.
+   With it, the actor also gets a rule for each host and port of the
+   policy that the gateway sends with the create: plain HTTP on port 80
+   and TLS that passes through on each other port, because the policy does
+   not say which of the two a host speaks. A host that speaks neither on
+   its port does not get through. A host and port that the file names
+   keeps the rule of the file. The driver writes no rule for a host that
+   Substrate has no pattern for: a `**.` name, a wildcard in another label
+   than the first, an address, or an endpoint with no host. It logs each
+   one and sends the platform event `EgressSkipped`. A Cedar policy gives
+   no rule. The rules are those of the create: a policy change of a
+   sandbox that exists reaches the supervisor only, and a start does not
+   write the rules again. A changed file reaches new actors only. An extra
+   host of the file is plain HTTP or TLS that passes through; the file has
+   no form for another rule.
 8. **One atespace for every workspace.** `ensure_workspace` creates one
    configured atespace and `delete_workspace` does nothing, because the trait
    carries workspace identity only on create. Gateway workspaces give no

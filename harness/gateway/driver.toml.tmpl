@@ -33,6 +33,8 @@ gateway_port = ${GATEWAY_PORT}
 gateway_ca_file = "/etc/openshell-gateway-ca/ca.crt"
 # The model endpoint of examples/helpdesk, then EGRESS_HOSTS of gateway-up.sh.
 egress = [${EGRESS}]
+# EGRESS_FROM_POLICY of gateway-up.sh.
+egress_from_policy = ${EGRESS_FROM_POLICY}
 
 [tokens]
 issuer = "https://idp.ate-system.svc"

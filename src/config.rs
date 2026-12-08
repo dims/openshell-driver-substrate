@@ -130,6 +130,11 @@ pub struct Network {
     /// More hosts a workload may reach.
     #[serde(default)]
     pub egress: Vec<EgressHost>,
+    /// An actor also gets egress rules for the hosts of its sandbox's
+    /// policy. Without it a workload reaches the hosts of this file only,
+    /// whatever its policy allows.
+    #[serde(default)]
+    pub egress_from_policy: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -304,6 +309,7 @@ pub(crate) mod tests {
                 r#"{ host = "ollama.ate-openshell-microvm.svc.cluster.local", port = 11434 }"#,
             ),
             ("LARGEST_MEMORY", "1Gi"),
+            ("EGRESS_FROM_POLICY", "false"),
             ("WORKLOAD_UID", "1000"),
             ("WORKLOAD_GID", "1001"),
         ] {
@@ -333,6 +339,16 @@ pub(crate) mod tests {
         let more = r#"port = 11434 }, { host = "api.example.com", port = 443, tls = true }]"#;
         let config = parse(&example_text().replace("port = 11434 }]", more)).unwrap();
         assert!(config.network.egress[1].tls);
+        assert!(!config.network.egress_from_policy);
+        let (off, on) = (
+            "egress_from_policy = false\n",
+            "egress_from_policy = true\n",
+        );
+        let config = parse(&example_text().replace(off, on)).unwrap();
+        assert!(config.network.egress_from_policy);
+        // A file without the key: the hosts of the file only.
+        let config = parse(&example_text().replace(off, "")).unwrap();
+        assert!(!config.network.egress_from_policy);
         assert_eq!(config.control.client_cert_file, None);
         let workload = Workload {
             uid: 1000,

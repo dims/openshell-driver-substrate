@@ -13,7 +13,10 @@
 //! the launch of each start (`plan`). The one secret of a template is the
 //! key of each container's agent (`keys`), which opens the launch.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use openshell_core::proto::compute::v1::DriverSandbox;
+use openshell_core::proto::sandbox::v1::SandboxPolicy;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use tonic::Status;
@@ -361,10 +364,34 @@ pub fn name(template: &ateapi::ActorTemplate) -> String {
     format!("{NAME_PREFIX}{hex}")
 }
 
-/// The egress rules of every actor: the endpoint of the agents, with the
-/// actor's JWT put on the request; the gateway, whose TLS passes through;
-/// and the hosts the operator lets the workloads reach.
-pub fn egress_rules(config: &Config) -> Vec<ateapi::EgressRule> {
+/// Whether Substrate takes `host` as a hostname pattern: a lowercase DNS
+/// name, or one with `*.` in place of its leftmost label. No address.
+fn is_pattern(host: &str) -> bool {
+    let name = host.strip_prefix("*.").unwrap_or(host);
+    let label = |label: &str| {
+        let inner = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(inner)
+    };
+    let last = name.rsplit('.').next().unwrap_or_default();
+    name.len() <= 253 && name.split('.').all(label) && !last.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The egress rules of an actor, and the hosts of `policy` that get none.
+/// Every actor gets the endpoint of the agents, with the actor's JWT put on
+/// the request; the gateway, whose TLS passes through; and the hosts the
+/// operator lets the workloads reach. With `network.egress_from_policy` an
+/// actor also gets the hosts of its sandbox's policy: port 80 as plain
+/// HTTP, each other port as TLS that passes through, because the policy
+/// does not say which of the two a host speaks. Substrate refuses two rules
+/// for one name and port, so a host of the configuration keeps its rule.
+pub fn egress_rules(
+    config: &Config,
+    policy: Option<&SandboxPolicy>,
+) -> (Vec<ateapi::EgressRule>, Vec<String>) {
     let network = &config.network;
     let ports = |port: u16| {
         Some(ateapi::Ports {
@@ -372,17 +399,17 @@ pub fn egress_rules(config: &Config) -> Vec<ateapi::EgressRule> {
             ..Default::default()
         })
     };
-    let http = |host: &str, port, effects| ateapi::EgressRule {
+    let http = |hostnames: &[String], port, effects| ateapi::EgressRule {
         http: Some(ateapi::HttpRule {
-            hostnames: vec![host.to_string()],
+            hostnames: hostnames.to_vec(),
             ports: ports(port),
             effects,
         }),
         ..Default::default()
     };
-    let tls = |host: &str, port| ateapi::EgressRule {
+    let tls = |hostnames: &[String], port| ateapi::EgressRule {
         tls_passthrough: Some(ateapi::TlsPassthroughRule {
-            hostnames: vec![host.to_string()],
+            hostnames: hostnames.to_vec(),
             ports: ports(port),
         }),
         ..Default::default()
@@ -398,18 +425,69 @@ pub fn egress_rules(config: &Config) -> Vec<ateapi::EgressRule> {
             ..Default::default()
         }],
     };
+    let one = std::slice::from_ref::<String>;
     let mut rules = vec![
-        http(&network.launch_host, network.launch_port, Some(actor_jwt)),
-        tls(&network.gateway_host, network.gateway_port),
+        http(
+            one(&network.launch_host),
+            network.launch_port,
+            Some(actor_jwt),
+        ),
+        tls(one(&network.gateway_host), network.gateway_port),
     ];
     rules.extend(network.egress.iter().map(|e| {
         if e.tls {
-            tls(&e.host, e.port)
+            tls(one(&e.host), e.port)
         } else {
-            http(&e.host, e.port, None)
+            http(one(&e.host), e.port, None)
         }
     }));
-    rules
+    let Some(policy) = policy.filter(|_| network.egress_from_policy) else {
+        return (rules, Vec::new());
+    };
+    let configured: BTreeSet<(&str, u16)> = [
+        (network.launch_host.as_str(), network.launch_port),
+        (network.gateway_host.as_str(), network.gateway_port),
+    ]
+    .into_iter()
+    .chain(network.egress.iter().map(|e| (e.host.as_str(), e.port)))
+    .collect();
+    let mut hosts: BTreeMap<u16, BTreeSet<String>> = BTreeMap::new();
+    let mut skipped = BTreeSet::new();
+    if policy.cedar_policy.is_some() {
+        skipped.insert("the hosts of the Cedar policy".to_string());
+    }
+    for endpoint in policy.network_policies.values().flat_map(|r| &r.endpoints) {
+        let host = endpoint.host.to_ascii_lowercase();
+        let numbers = if endpoint.ports.is_empty() {
+            std::slice::from_ref(&endpoint.port)
+        } else {
+            &endpoint.ports[..]
+        };
+        for &number in numbers {
+            match u16::try_from(number) {
+                Ok(port) if port != 0 && is_pattern(&host) => {
+                    if !configured.contains(&(host.as_str(), port)) {
+                        hosts.entry(port).or_default().insert(host.clone());
+                    }
+                }
+                _ => {
+                    skipped.insert(format!("{:?}:{number}", endpoint.host));
+                }
+            }
+        }
+    }
+    for (port, names) in hosts {
+        let names: Vec<String> = names.into_iter().collect();
+        // Substrate takes 256 hostnames in a rule.
+        for names in names.chunks(256) {
+            rules.push(if port == 80 {
+                http(names, port, None)
+            } else {
+                tls(names, port)
+            });
+        }
+    }
+    (rules, skipped.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -420,7 +498,7 @@ pub(crate) mod tests {
         DriverResourceRequirements, DriverSandboxSpec, DriverSandboxTemplate,
         GpuResourceRequirements, ResourceRequirements, WorkloadIdentityRequest,
     };
-    use openshell_core::proto::sandbox::v1::{ProcessPolicy, SandboxPolicy};
+    use openshell_core::proto::sandbox::v1::{NetworkEndpoint, NetworkPolicyRule, ProcessPolicy};
     use tonic::Code;
 
     use super::*;
@@ -470,8 +548,123 @@ pub(crate) mod tests {
         golden("template.txt", &format!("{built:#?}\n"));
         golden(
             "egress-rules.txt",
-            &format!("{:#?}\n", egress_rules(&config)),
+            &format!("{:#?}\n", egress_rules(&config, None).0),
         );
+    }
+
+    /// A policy with one rule of these endpoints, each as host, `port` and
+    /// `ports`.
+    pub(crate) fn policy(endpoints: &[(&str, u32, &[u32])]) -> SandboxPolicy {
+        let endpoints = endpoints
+            .iter()
+            .map(|&(host, port, ports)| NetworkEndpoint {
+                host: host.to_string(),
+                port,
+                ports: ports.to_vec(),
+                ..Default::default()
+            });
+        let rule = NetworkPolicyRule {
+            endpoints: endpoints.collect(),
+            ..Default::default()
+        };
+        SandboxPolicy {
+            network_policies: [("rule".to_string(), rule)].into(),
+            ..Default::default()
+        }
+    }
+
+    /// `rule` as its kind, its ports and its hostnames.
+    fn brief(rule: &ateapi::EgressRule) -> String {
+        let (kind, names, ports) = match (&rule.http, &rule.tls_passthrough) {
+            (Some(http), _) => ("http", &http.hostnames, &http.ports),
+            (_, Some(tls)) => ("tls", &tls.hostnames, &tls.ports),
+            _ => panic!("{rule:?}"),
+        };
+        let numbers = &ports.as_ref().unwrap().numbers;
+        format!("{kind} {numbers:?} {}", names.join(" "))
+    }
+
+    #[test]
+    fn the_hosts_of_a_policy_get_one_rule_for_each_port_when_the_configuration_says_so() {
+        let mut config = example();
+        let policy = policy(&[
+            ("pypi.org", 443, &[]),
+            ("Files.PythonHosted.org", 443, &[]),
+            ("*.github.com", 0, &[443, 22]),
+            // `ports` goes before `port`.
+            ("example.com", 443, &[80, 8080]),
+            // The configuration has a rule for each of these two.
+            ("ollama.ate-openshell-microvm.svc.cluster.local", 11434, &[]),
+            (
+                "openshell-gateway.ate-openshell-microvm.svc.cluster.local",
+                17670,
+                &[],
+            ),
+            // Substrate has no pattern for these, and no port 0 or 65536.
+            ("**.example.com", 443, &[]),
+            ("*", 443, &[]),
+            ("", 443, &[]),
+            ("10.0.0.1", 443, &[]),
+            ("example.com", 0, &[]),
+            ("example.com", 65536, &[]),
+        ]);
+        let base = egress_rules(&config, None).0;
+        assert_eq!(
+            egress_rules(&config, Some(&policy)),
+            (base.clone(), Vec::new())
+        );
+
+        config.network.egress_from_policy = true;
+        let (rules, skipped) = egress_rules(&config, Some(&policy));
+        assert_eq!(rules[..base.len()], base[..]);
+        let added: Vec<String> = rules[base.len()..].iter().map(brief).collect();
+        assert_eq!(
+            added,
+            [
+                "tls [22] *.github.com",
+                "http [80] example.com",
+                "tls [443] *.github.com files.pythonhosted.org pypi.org",
+                "tls [8080] example.com",
+            ]
+        );
+        assert_eq!(
+            skipped,
+            [
+                "\"\":443",
+                r#""*":443"#,
+                r#""**.example.com":443"#,
+                r#""10.0.0.1":443"#,
+                r#""example.com":0"#,
+                r#""example.com":65536"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rule_of_a_policy_has_at_most_256_hosts_and_a_cedar_policy_gives_none() {
+        let mut config = example();
+        config.network.egress_from_policy = true;
+        let base = egress_rules(&config, None).0.len();
+        let names: Vec<String> = (0..300).map(|n| format!("h{n}.example.com")).collect();
+        let endpoints: Vec<(&str, u32, &[u32])> = names
+            .iter()
+            .map(|name| (name.as_str(), 443, &[][..]))
+            .collect();
+        let (rules, skipped) = egress_rules(&config, Some(&policy(&endpoints)));
+        let sizes: Vec<usize> = rules[base..]
+            .iter()
+            .map(|rule| rule.tls_passthrough.as_ref().unwrap().hostnames.len())
+            .collect();
+        assert_eq!(sizes, [256, 44]);
+        assert!(skipped.is_empty());
+
+        let cedar = SandboxPolicy {
+            cedar_policy: Some(Default::default()),
+            ..Default::default()
+        };
+        let (rules, skipped) = egress_rules(&config, Some(&cedar));
+        assert_eq!(rules.len(), base);
+        assert_eq!(skipped, ["the hosts of the Cedar policy"]);
     }
 
     // Pinned: a change to what a template contains renames every template,
@@ -527,7 +720,7 @@ pub(crate) mod tests {
     fn an_egress_host_with_tls_passes_through() {
         let mut config = example();
         config.network.egress[0].tls = true;
-        let rules = egress_rules(&config);
+        let rules = egress_rules(&config, None).0;
         assert_eq!(rules.len(), 3);
         let rule = rules[2].tls_passthrough.as_ref().unwrap();
         assert_eq!(rule.hostnames, [config.network.egress[0].host.clone()]);
