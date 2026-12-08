@@ -38,7 +38,7 @@ chats of this workload. A start of the sandbox boots a new workload, so
 ## Build
 
 ```sh
-REGISTRY=localhost:5001 examples/helpdesk/build.sh
+examples/helpdesk/build.sh
 ```
 
 Builds `helpdesk-sandbox`, a stock Python image plus `agent.py`, pushes it
@@ -46,7 +46,7 @@ and writes its digest to `out/helpdesk.env` as `SANDBOX_IMAGE`. The image
 holds no file of OpenShell, and its `USER` is not root: the driver starts the
 sandbox container as root, puts the agent and `openshell-sandbox` into the
 actor, and the workload runs as uid and gid 1000.
-Knob: `REGISTRY` (required).
+Knob: `REGISTRY` (default `localhost:5001`).
 
 ## The model, optional
 

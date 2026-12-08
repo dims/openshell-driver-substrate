@@ -2,10 +2,12 @@
 # Build the image OpenShell's conformance tests run their sandboxes from, and
 # write its digest to out/conformance.env.
 #
-#   REGISTRY=localhost:5001 harness/conformance/build.sh
+#   harness/conformance/build.sh
+#
+# Environment: REGISTRY (default localhost:5001, the registry of kind-up.sh).
 set -o errexit -o nounset -o pipefail
 shopt -s inherit_errexit
-REGISTRY=${REGISTRY:?e.g. localhost:5001}
+REGISTRY=${REGISTRY:-localhost:5001}
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "${HERE}/../.." && pwd)
 OUT=${REPO}/out

@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Build the helpdesk image, and write its digest to out/helpdesk.env.
 #
-#   REGISTRY=localhost:5001 examples/helpdesk/build.sh
+#   examples/helpdesk/build.sh
+#
+# Environment: REGISTRY (default localhost:5001, the registry of kind-up.sh).
 set -o errexit -o nounset -o pipefail
 shopt -s inherit_errexit
 # Same inputs, same digest: BuildKit stamps the build time into the image and
 # records file mtimes, and a new digest means a new template.
 export SOURCE_DATE_EPOCH=0
-REGISTRY=${REGISTRY:?e.g. localhost:5001}
+REGISTRY=${REGISTRY:-localhost:5001}
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "${HERE}/../.." && pwd)

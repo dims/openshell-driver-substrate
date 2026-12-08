@@ -240,7 +240,8 @@ pool below makes two. 16 GB of RAM is the floor, 32 GB is comfortable, and the
 clone, the builds and the images want about 30 GB of free disk. Everything
 cloned or pulled is public; no credentials are needed. Run every step as the
 same user; the walkthrough below assumes root, which is where `prep-host.sh`
-installs Rust.
+installs Rust. It links `/usr/local/bin/cargo` and `rustc` to the Rust of the
+`HOME` that it runs with, so a run with another `HOME` moves the links.
 
 ```sh
 harness/scripts/prep-host.sh      # packages, Docker, Go, kind, kubectl, Rust; idempotent
@@ -251,6 +252,19 @@ egress, and the install then looks like a slow registry. `kind-up.sh` checks
 the node's egress before installing anything, and runs `POST_KIND_HOOK` after
 the cluster exists so a site script can open the kind bridge. `ufw` in its
 default configuration is fine.
+
+A host firewall whose `INPUT` chain accepts the host's own interfaces only
+is another fault, and the hook is too late for it. The reply of a container
+to a connection that the host opened comes in on a Docker bridge and is
+rejected. So the host cannot reach a published port, and the kind cluster,
+whose API server is one, is not made. Accept those replies before
+`kind-up.sh`. The rules accept replies only, so a container still cannot
+open a connection to the host:
+
+```sh
+iptables -I INPUT -i docker0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -I INPUT -i br-+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+```
 
 ### 1. Substrate on kind
 
@@ -283,13 +297,14 @@ for it, so the agent of the sandbox container sets it itself.
 ### 2. Build the example
 
 ```sh
-REGISTRY=localhost:5001 examples/helpdesk/build.sh
+examples/helpdesk/build.sh
 ```
 
 This builds the helpdesk image, a stock Python image plus `agent.py`, pushes
 it and writes its digest to `out/helpdesk.env`. Substrate's API requires image
 digests, and Docker's own `RepoDigests` name the upstream index for a mirrored
-tag, so the digest comes from the registry. Knob: `REGISTRY` (required).
+tag, so the digest comes from the registry. Knob: `REGISTRY` (default
+`localhost:5001`, the registry of `kind-up.sh`).
 
 ### 3. The gateway and the driver
 
@@ -325,7 +340,10 @@ default `1Gi`; `2Gi` runs on workers with `WORKER_MEMORY=4Gi`).
 hash of a main build, which is the default. A main build has images for both
 architectures, but its CLI is only in the rolling `dev` release until the
 next push to main. Save that tarball and `openshell-checksums-sha256.txt`
-when you take a pin, and name the directory in `OPENSHELL_CLI_DIR`.
+when you take a pin, and name the directory in `OPENSHELL_CLI_DIR`. With no
+saved copy the default fails at the CLI when OpenShell's `main` has moved.
+A release has its CLI for good: `OPENSHELL_VERSION=0.1.11` passes
+`gateway-test.sh` with this driver.
 
 Then, with a port-forward to the gateway:
 
@@ -368,7 +386,7 @@ env -u OPENSHELL_GATEWAY_ENDPOINT -u OPENSHELL_GATEWAY_INSECURE XDG_CONFIG_HOME=
 ```
 
 The directory holds the harness CA and a client pair from it, under the
-gateway name `substrate`. The CLI wants the pair for an https endpoint; the
+gateway name `substrate`. The CLI reads the pair for an https endpoint; the
 gateway asks for none. The script ends with a `gateway info` through the
 directory, and it fails when nothing listens on the port. Knobs: `WORK`,
 `GATEWAY_LOCAL_PORT`, `GATEWAY_NAME`, and the directory as the one argument
@@ -408,9 +426,9 @@ and a lifecycle run with it.
 ### 5. OpenShell's conformance tests
 
 ```sh
-REGISTRY=localhost:5001 harness/conformance/build.sh   # the image the tests start their sandboxes from
-harness/scripts/gateway-up.sh                          # again: that image is now the gateway's default image
-harness/scripts/conformance.sh                         # about seven minutes
+harness/conformance/build.sh      # the image the tests start their sandboxes from
+harness/scripts/gateway-up.sh     # again: that image is now the gateway's default image
+harness/scripts/conformance.sh    # about seven minutes
 ```
 
 `conformance.sh` builds OpenShell's `openshell-conformance` program at the

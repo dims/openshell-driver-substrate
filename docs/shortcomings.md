@@ -399,9 +399,9 @@ needs a change upstream and what to fix first here.
    log.
 8. **The harness gateway is open.** `allow_unauthenticated_users = true`, no
    NetworkPolicy on the gateway or the driver's Service, the whole namespace
-   labelled for API access, the CLI running with `--gateway-insecure` because
-   verified TLS in this CLI needs a client certificate the harness does not
-   mint, the TLS and signing keys and the driver's key copied into the
+   labelled for API access, the CLI of the walkthrough and of
+   `gateway-test.sh` not verifying the gateway (`client-config.sh` makes a
+   configuration home that does), the TLS and signing keys and the driver's key copied into the
    `last-applied` annotation by `kubectl apply`, and `ttl_secs` omitted so
    session tokens never expire
    (`harness/gateway/gateway.toml.tmpl`, `gateway-up.sh`).
