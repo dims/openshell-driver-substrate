@@ -237,7 +237,7 @@ The shape is code, and a change to a template field needs a driver build:
 
 | Part | What it is |
 |---|---|
-| `sandbox` container | The request's image, unchanged. Its command is the agent with the role `sandbox`. It starts as root, whatever `USER` the image names (`run_as_user` 0), with `CHOWN`, `SETGID`, `SETPCAP` and `SETUID` and no other capability; the agent uses them for its root phase and drops them. |
+| `sandbox` container | The request's image, unchanged. Its command is the agent with the role `sandbox`. It starts as root, whatever `USER` the image names (`run_as_user` 0), with `CHOWN`, `DAC_OVERRIDE`, `SETGID`, `SETPCAP` and `SETUID` and no other capability; the agent uses them for its root phase and drops them. |
 | `supervisor` container | OpenShell's supervisor image, unchanged (`images.supervisor`). Its command is the agent with the role `supervisor`. It drops all capabilities. |
 | Environment | One variable in each container, `OPENSHELL_SUBSTRATE_AGENT_KEY`: the key of that container's agent. |
 | `agent` volume | The agent image (`images.agent`): one static binary, at `/opt/openshell-substrate` in both containers. |

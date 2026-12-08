@@ -266,7 +266,9 @@ pub fn template(
                 image,
                 layout::SANDBOX_PROBE_PORT,
                 // The agent starts as root, makes these for the workload,
-                // and drops to the workload's identity for good.
+                // and drops to the workload's identity for good. The
+                // directories of an image can belong to another user, and
+                // Substrate gives root no DAC_OVERRIDE by default.
                 &[
                     "--uid",
                     &layout::WORKLOAD_UID.to_string(),
@@ -288,7 +290,7 @@ pub fn template(
                     (RUNTIME_VOLUME, layout::RUNTIME_DIR),
                     (IDENTITY_VOLUME, layout::IDENTITY_DIR),
                 ],
-                &["CHOWN", "SETGID", "SETPCAP", "SETUID"],
+                &["CHOWN", "DAC_OVERRIDE", "SETGID", "SETPCAP", "SETUID"],
             ),
             container(
                 Role::Supervisor,
@@ -473,7 +475,7 @@ pub(crate) mod tests {
     fn name_is_stable_and_dns_safe_and_covers_each_input() {
         let config = example();
         let base = name(&template(&config, &key(), IMAGE, config.size.default));
-        assert_eq!(base, "oshl-e5450a1877ba79b1");
+        assert_eq!(base, "oshl-74894eb429c8ebcc");
         assert!(is_ours(&base));
         assert!(
             base.chars()

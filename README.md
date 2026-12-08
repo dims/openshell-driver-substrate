@@ -98,8 +98,8 @@ image volume of the sandbox container, and an identity volume gives both
 containers the actor's uid. The environment of each container holds the key of
 its agent. The driver makes that key from its own, and it is the same in each
 sandbox of the driver. The supervisor container drops all capabilities. The
-sandbox container starts as root with `CHOWN`, `SETGID`, `SETPCAP` and
-`SETUID` only, and its agent drops to uid and gid 1000 with no capability
+sandbox container starts as root with `CHOWN`, `DAC_OVERRIDE`, `SETGID`,
+`SETPCAP` and `SETUID` only, and its agent drops to uid and gid 1000 with no capability
 before it starts anything. The template asks for rootfs snapshots and has no
 golden snapshot, so each create and each start boots a micro-VM. Its limits
 are the

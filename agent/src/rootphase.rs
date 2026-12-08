@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The root phase of the sandbox container. The container starts as uid 0
-//! with CHOWN, SETGID, SETPCAP and SETUID, for five things that an
-//! unchanged image needs: the resolver file in a root-owned `/etc`, a
-//! directory for the agent's files, a directory that the child fills for
-//! the workload, a working directory for the workload, and the drop to the
-//! workload's identity.
+//! with CHOWN, DAC_OVERRIDE, SETGID, SETPCAP and SETUID, for five things
+//! that an unchanged image needs: the resolver file in `/etc`, a directory
+//! for the agent's files, a directory that the child fills for the
+//! workload, a working directory for the workload, and the drop to the
+//! workload's identity. DAC_OVERRIDE is for an image whose `/etc`, `/run`
+//! or `/` belongs to another user than root.
 //!
 //! The phase reads its arguments only: it ends before the agent takes any
 //! input from the network. It follows no link and changes the owner of
@@ -137,8 +138,7 @@ fn write_resolver(resolver: &Path, nameserver: &str) -> io::Result<()> {
 }
 
 /// `dir` exists as a directory of `uid:gid`. A new one gets `mode`; one that
-/// is there keeps its mode, and what is in it keeps its owner. The process
-/// needs CAP_CHOWN only: it reads no directory that another user closed.
+/// is there keeps its mode, and what is in it keeps its owner.
 fn own_dir(dir: &Path, mode: u32, uid: u32, gid: u32) -> io::Result<()> {
     match DirBuilder::new().mode(mode).create(dir) {
         Ok(()) => {}
