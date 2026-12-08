@@ -21,7 +21,8 @@ use wire::{Manifest, Request, Role, SecretKey};
 
 use crate::jwt::{self, ActorJwtVerifier};
 use crate::registry::Registry;
-use crate::tickets::{Answer, Tickets};
+use crate::tickets::{Answer, Reported, Tickets};
+use crate::watch::Notices;
 use crate::{keys, plan};
 
 /// A question of the supervisor's agent waits this long for the one of the
@@ -31,6 +32,8 @@ const HOLD: Duration = Duration::from_secs(2);
 
 /// The driver keeps this many characters of a report.
 const TEXT_LIMIT: usize = 1024;
+/// The reason of the platform event for a report.
+const NO_CHILD: &str = "NoChild";
 /// The driver reads this many bytes of a request. A message is much shorter.
 const BODY_LIMIT: usize = 64 * 1024;
 
@@ -39,6 +42,8 @@ pub struct Endpoint {
     pub verifier: ActorJwtVerifier,
     pub registry: Arc<Registry>,
     pub tickets: Arc<Tickets>,
+    /// The watch loops get the first report of a start as a platform event.
+    pub notices: Notices,
     /// Each agent has the public half: it seals each request to it and
     /// takes a reply from it only. The key of each container's agent is
     /// made from it.
@@ -160,9 +165,11 @@ impl Endpoint {
             }
             Ok(Request::Failed { generation, text }) => {
                 let text = format!("the {} container: {text}", role.name());
-                self.report(name, &uid, generation.as_deref(), &text)
-                    .then(Vec::new)
-                    .ok_or(OTHER_ACTOR)
+                let reported = self.report(name, &uid, generation.as_deref(), &text);
+                if reported == Reported::OtherActor {
+                    return Err(OTHER_ACTOR);
+                }
+                Ok(Vec::new())
             }
             // An agent of another version says so here, and the driver
             // shows it as the reason that the start fails.
@@ -176,10 +183,14 @@ impl Endpoint {
         }
     }
 
-    fn report(&self, name: &str, uid: &str, about: Option<&str>, text: &str) -> bool {
+    fn report(&self, name: &str, uid: &str, about: Option<&str>, text: &str) -> Reported {
         let text: String = text.chars().take(TEXT_LIMIT).collect();
         tracing::warn!(actor = name, text, "a container has no child");
-        self.tickets.report(name, uid, about, text)
+        let reported = self.tickets.report(name, uid, about, text.clone());
+        if reported == Reported::First {
+            self.notices.event(name, "Warning", NO_CHILD, text);
+        }
+        reported
     }
 }
 
@@ -240,6 +251,7 @@ mod tests {
     use crate::jwt::tests::{Idp, claims, with};
     use crate::plan::Launch;
     use crate::tickets::tests::{launch, manifest};
+    use crate::watch::Notice;
     use crate::{layout, shape};
 
     /// The key in the environment of the container of `role`, in a template
@@ -260,6 +272,7 @@ mod tests {
     struct Fixture {
         app: Router,
         tickets: Arc<Tickets>,
+        notices: Notices,
         /// The driver's key.
         key: SecretKey,
         idp: Idp,
@@ -275,6 +288,7 @@ mod tests {
         let registry = Arc::new(Registry::open(dir.path().to_path_buf()).unwrap());
         registry.put("alice", "name-of-alice").unwrap();
         let tickets = Arc::new(Tickets::default());
+        let notices = Notices::default();
         let key = SecretKey::generate();
         Fixture {
             key: key.clone(),
@@ -283,9 +297,11 @@ mod tests {
                 verifier: idp.verifier(),
                 registry,
                 tickets: tickets.clone(),
+                notices: notices.clone(),
                 key,
             })),
             tickets,
+            notices,
             idp,
             _dir: dir,
         }
@@ -603,9 +619,23 @@ mod tests {
     async fn a_report_is_why_the_container_has_no_child() {
         let fixture = fixture().await;
         let failed = || fixture.tickets.failed("alice", "u1");
+        let mut notices = fixture.notices.subscribe();
         let start = fixture.tickets.put("alice", "u1", launch("g1")).unwrap();
         assert_eq!(fixture.report("the child ended").await, StatusCode::OK);
         assert_eq!(failed().unwrap(), "the sandbox container: the child ended");
+        // The watch loops have the first report of the start, one time.
+        assert_eq!(fixture.report("a later text").await, StatusCode::OK);
+        let Ok(Notice::Platform(of)) = notices.try_recv() else {
+            panic!("a platform event");
+        };
+        let event = of.event.unwrap();
+        assert!(event.event_time.is_some());
+        assert_eq!(
+            [&of.sandbox_id, &event.source, &event.r#type, &event.reason],
+            ["alice", "substrate", "Warning", "NoChild"]
+        );
+        assert_eq!(event.message, "the sandbox container: the child ended");
+        assert!(notices.try_recv().is_err());
         // The agent of the other container ends the wakeup at a 409.
         let over = (
             StatusCode::CONFLICT,

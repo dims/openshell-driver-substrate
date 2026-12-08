@@ -7,7 +7,8 @@
 //! changed between two polls is a change, also when it maps to the same
 //! sandbox as before: the gateway saw its supervisor come and go, and waits
 //! for the driver. The loop holds the reader only, so it cannot change an
-//! actor.
+//! actor. It also sends on what the calls of the driver and the endpoint of
+//! the agents tell it (`Notices`).
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -15,14 +16,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openshell_core::proto::compute::v1::{
-    DriverSandbox, WatchSandboxesDeletedEvent, WatchSandboxesEvent, WatchSandboxesPlatformEvent,
-    WatchSandboxesSandboxEvent, watch_sandboxes_event,
+    DriverPlatformEvent, DriverSandbox, WatchSandboxesDeletedEvent, WatchSandboxesEvent,
+    WatchSandboxesPlatformEvent, WatchSandboxesSandboxEvent, watch_sandboxes_event,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::Status;
 
 use crate::conditions::actor_to_driver_sandbox;
+use crate::driver::DRIVER_NAME;
 use crate::registry::Registry;
 use crate::substrate::{self, ActorReader};
 use crate::tickets::Tickets;
@@ -34,6 +36,9 @@ pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Bounded channel capacity for the watch stream.
 const CHANNEL_BUFFER: usize = 64;
 
+/// How many notices a watch loop can fall behind between two polls.
+const NOTICE_CHANNEL_BUFFER: usize = 1024;
+
 /// What a poll saw of a sandbox: the version of its actor, which Substrate
 /// increases at each write, and the sandbox that the gateway gets.
 type Seen = (i64, DriverSandbox);
@@ -41,13 +46,54 @@ type Seen = (i64, DriverSandbox);
 pub(crate) type WatchStream =
     Pin<Box<dyn Stream<Item = Result<WatchSandboxesEvent, Status>> + Send>>;
 
-/// What the calls of the driver tell each watch loop.
 #[derive(Clone)]
 pub(crate) enum Notice {
     /// `delete_sandbox` was asked to delete the sandbox of this id.
     Deleting(String),
-    /// An event of a call that is under way.
+    /// An event of a call that is under way, or of an agent.
     Platform(WatchSandboxesPlatformEvent),
+}
+
+/// What the calls of the driver and the endpoint of the agents tell each
+/// watch loop. No watch loop is an error to ignore.
+#[derive(Clone)]
+pub struct Notices(broadcast::Sender<Notice>);
+
+impl Default for Notices {
+    fn default() -> Self {
+        Self(broadcast::channel(NOTICE_CHANNEL_BUFFER).0)
+    }
+}
+
+impl Notices {
+    /// `delete_sandbox` was asked to delete the sandbox of this id. One
+    /// created and deleted between two polls is in no snapshot, and the
+    /// gateway waits for its deleted event.
+    pub(crate) fn deleting(&self, id: &str) {
+        let _ = self.0.send(Notice::Deleting(id.to_string()));
+    }
+
+    /// A platform event of the sandbox of `actor`: `Normal` for a step of a
+    /// call that is under way, `Warning` for a fault.
+    pub(crate) fn event(&self, actor: &str, r#type: &str, reason: &str, message: String) {
+        let event = DriverPlatformEvent {
+            event_time: openshell_core::time::timestamp_from_millis(openshell_core::time::now_ms())
+                .ok(),
+            source: DRIVER_NAME.to_string(),
+            r#type: r#type.to_string(),
+            reason: reason.to_string(),
+            message,
+            metadata: HashMap::new(),
+        };
+        let _ = self.0.send(Notice::Platform(WatchSandboxesPlatformEvent {
+            sandbox_id: actor.to_string(),
+            event: Some(event),
+        }));
+    }
+
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Notice> {
+        self.0.subscribe()
+    }
 }
 
 /// The actors of `oshl-` templates: this driver's.

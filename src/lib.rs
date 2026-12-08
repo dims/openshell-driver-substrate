@@ -14,6 +14,7 @@
 
 pub use driver::SubstrateComputeDriver;
 pub use substrate::{ActorReader, ActorWriter, ApiControl};
+pub use watch::Notices;
 
 /// Generated tonic client for Substrate's `ateapi.Control` service.
 /// `build.rs` compiles it from the proto at the commit in `substrate.rev`.

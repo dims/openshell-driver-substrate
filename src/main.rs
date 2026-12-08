@@ -13,7 +13,7 @@ use std::sync::Arc;
 use clap::Parser;
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
 use openshell_driver_substrate::{
-    ApiControl, SubstrateComputeDriver, config, endpoint, jwt, plan, registry, tickets,
+    ApiControl, Notices, SubstrateComputeDriver, config, endpoint, jwt, plan, registry, tickets,
 };
 
 #[derive(Parser)]
@@ -58,6 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.state_dir.join("sandboxes"),
     )?);
     let tickets = Arc::new(tickets::Tickets::default());
+    let notices = Notices::default();
     let key: wire::SecretKey = read(&network.launch_key_file)?
         .trim()
         .parse()
@@ -73,14 +74,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         verifier,
         registry: registry.clone(),
         tickets: tickets.clone(),
+        notices: notices.clone(),
         key: key.clone(),
     });
     let endpoint_listener = tokio::net::TcpListener::bind(&network.launch_listen).await?;
     tracing::info!(listen = %network.launch_listen, "serving the endpoint of the agents");
 
     let control = ApiControl::new(&config.control)?;
-    let driver =
-        SubstrateComputeDriver::new(config, gateway, key, Arc::new(control), tickets, registry);
+    let driver = SubstrateComputeDriver::new(
+        config,
+        gateway,
+        key,
+        Arc::new(control),
+        tickets,
+        registry,
+        notices,
+    );
     match driver.reap_orphans().await {
         Ok(0) => {}
         Ok(n) => tracing::info!(

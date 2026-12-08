@@ -141,7 +141,10 @@ needs a change upstream and what to fix first here.
 5. **A dead supervisor or sandbox is reported, not restarted.** When the
    child of a container ends, its agent tells the driver, and the driver
    reports the sandbox as not ready with the agent's text (`agent/src/run.rs`,
-   `src/conditions.rs`), which the gateway shows as Error. Nothing starts a
+   `src/conditions.rs`), which the gateway shows as Error. The watch sends
+   the first report since a start as the platform event `NoChild`. The CLI
+   at the pin shows such an event only in the progress display of an
+   interactive `sandbox create`. Nothing starts a
    child again before the next start: `stop`, then `start`. The report is
    in the driver's memory: after a driver restart the sandbox shows Ready
    until the agent repeats the report, 30 s later at most. The end of the

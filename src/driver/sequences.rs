@@ -21,8 +21,8 @@ use crate::config::{self, Config};
 use crate::fake::{CRASH_MESSAGE, FakeControl};
 use crate::plan::tests::launch_authentication;
 use crate::registry::Registry;
-use crate::tickets::{Answer, Tickets};
-use crate::watch::{Notice, WatchStream};
+use crate::tickets::{Answer, Reported, Tickets};
+use crate::watch::{Notice, Notices, WatchStream};
 use crate::{SubstrateComputeDriver, endpoint, plan, shape, substrate};
 
 struct Fixture {
@@ -60,6 +60,7 @@ fn fixture() -> Fixture {
         fake.clone(),
         tickets.clone(),
         registry,
+        Notices::default(),
     );
     Fixture {
         _dir: dir,
@@ -314,6 +315,7 @@ async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_acto
         f.fake.clone(),
         f.tickets.clone(),
         f.driver.registry.clone(),
+        Notices::default(),
     );
     let request = CreateSandboxRequest {
         sandbox: Some(sandbox("s1")),
@@ -760,7 +762,7 @@ async fn a_failed_start_says_what_an_agent_reported() {
     let tickets = f.tickets.clone();
     f.fake.before("ResumeActor", move |_| {
         let text = "the sandbox container: no child".to_string();
-        assert!(tickets.report("s1", "uid-1", None, text));
+        assert_eq!(tickets.report("s1", "uid-1", None, text), Reported::First);
     });
     f.fake.fail_next(
         "ResumeActor",
@@ -784,7 +786,8 @@ fn a_child_ends_at_the_next_boot(f: &Fixture, text: &'static str) -> Arc<Mutex<O
         move |name, uid| {
             let mut ended = ended.lock().unwrap();
             if let (Some(generation), None) = (agents(&tickets, name, uid), &*ended) {
-                assert!(tickets.report(name, uid, Some(&generation), text.to_string()));
+                let reported = tickets.report(name, uid, Some(&generation), text.to_string());
+                assert_eq!(reported, Reported::First);
                 *ended = Some(generation);
             }
         }
@@ -822,7 +825,8 @@ async fn a_start_with_a_report_fails_and_frees_the_worker() {
     let tickets = f.tickets.clone();
     f.fake.before("ResumeActor", move |_| {
         let generation = ended.lock().unwrap().clone().unwrap();
-        assert!(tickets.report("s1", "uid-1", Some(&generation), text.to_string()));
+        let reported = tickets.report("s1", "uid-1", Some(&generation), text.to_string());
+        assert_eq!(reported, Reported::Known);
     });
     f.start("s1", "generation-3").await.unwrap();
     assert_eq!(f.fake.take_calls(), ["GetActor s1", "ResumeActor s1"]);
@@ -897,7 +901,8 @@ async fn a_running_sandbox_whose_agent_reports_no_child_is_not_ready_until_its_n
         let tickets = f.tickets.clone();
         move || {
             let text = "the supervisor container: the child ended".to_string();
-            assert!(tickets.report("s1", "uid-1", Some(&generation), text));
+            let reported = tickets.report("s1", "uid-1", Some(&generation), text);
+            assert_ne!(reported, Reported::OtherActor);
         }
     };
     report();
@@ -959,10 +964,10 @@ async fn delete_removes_the_actor_and_the_report() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
-    assert!(
-        f.tickets
-            .report("s1", "uid-1", None, "no child".to_string())
-    );
+    let reported = f
+        .tickets
+        .report("s1", "uid-1", None, "no child".to_string());
+    assert_eq!(reported, Reported::First);
     f.fake.take_calls();
     let mut notices = f.driver.notices.subscribe();
 
