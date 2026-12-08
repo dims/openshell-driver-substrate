@@ -445,7 +445,7 @@ mod tests {
         let sandbox = container_key(&fixture.key, Role::Sandbox);
         for request in [&question, &report] {
             for body in [
-                br#"{"version":8,"actor":"u1","body":{"failed":{"generation":"g2","text":"no child"}}}"#
+                br#"{"version":9,"actor":"u1","body":{"failed":{"generation":"g2","text":"no child"}}}"#
                     .to_vec(),
                 request.seal("u1", &driver, &other),
                 // The box of an agent of another driver.

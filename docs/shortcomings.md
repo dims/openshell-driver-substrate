@@ -167,12 +167,12 @@ needs a change upstream and what to fix first here.
    fails so is not tested. When the revert fails, the error
    says so, the actor runs with no child in a container and holds its
    worker until a `stop` or a `delete`, and the gateway shows Error. The
-   way out is then `stop`, then `start`. Three failures still take the whole
-   probe timeout, 120 s
-   after the activation began (`PROBE_TIMEOUT_SECS` in `src/shape.rs`),
-   and leave the actor `CRASHED`. A supervisor that neither ends nor
-   listens: the agent of the sandbox container waits for the address with
-   no deadline. A report that the driver does not take (State 7). And a
+   way out is then `stop`, then `start`. A supervisor that neither ends
+   nor listens is a report after 60 s: the agent of the sandbox container
+   waits that long for the address (`LISTEN_WAIT_SECS` in `src/shape.rs`).
+   Two failures still take the whole probe timeout, 120 s after the
+   activation began (`PROBE_TIMEOUT_SECS` in `src/shape.rs`), and leave the
+   actor `CRASHED`. A report that the driver does not take (State 7). And a
    root phase whose drop fails: the agent ends as root, with its reason in
    the worker pod log only. Another step of the root phase that fails is a
    report, which the agent sends after the drop (`agent/src/rootphase.rs`).

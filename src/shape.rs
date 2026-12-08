@@ -33,6 +33,11 @@ const IDENTITY_VOLUME: &str = "identity";
 /// of the start: the supervisor to its listener, then the sandbox.
 const PROBE_TIMEOUT_SECS: i32 = 120;
 
+/// Seconds of them that the supervisor has to listen. The agent of the
+/// sandbox container reports it then, so the start fails with the reason
+/// and not at the end of the probe's time.
+pub(crate) const LISTEN_WAIT_SECS: u32 = 60;
+
 /// What a sandbox asks of the shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {

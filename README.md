@@ -518,8 +518,8 @@ question that failed
 (`the lookup of <host>`, `the request to <host>`, `<host> answered 401`,
 `403`, `404`, `409` or `503` with the driver's reason, or a reply that is for
 another container), `the child ended (<status>)`, `the wait for <address>
-ended: <why>` when the other container has no child, and `the report: <why>`
-when a report got no 200. A text that repeats is one line.
+ended: <why>` when the other container has no child or nothing listens there
+after 60 s, and `the report: <why>` when a report got no 200. A text that repeats is one line.
 An agent asks again one second after a question that failed, and no more
 after a `409`. The driver logs `part
 of a launch handed out` for each part, and `part of a launch handed out

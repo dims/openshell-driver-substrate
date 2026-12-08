@@ -143,10 +143,12 @@ impl Driver {
 
     /// The next report of the agent.
     fn report(&self) -> Request {
+        let begin = Instant::now();
         loop {
             if let report @ Request::Failed { .. } = self.next() {
                 return report;
             }
+            assert!(begin.elapsed() < LIMIT, "the agent sends a report");
         }
     }
 
@@ -495,11 +497,16 @@ fn an_agent_with_no_part_lets_the_wakeup_end_when_the_start_has_a_report() {
 fn a_part_that_waits_for_its_address_ends_when_the_start_has_a_report() {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
+    use wire::Listen;
+
     let driver = Driver::start(Holds::NoStart);
     let agent = Agent::start(&driver, "supervisor", &[]);
     let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_port());
     let mut manifest = agent.manifest("1");
-    manifest.wait_listen = Some(address);
+    manifest.wait_listen = Some(Listen {
+        address,
+        seconds: 60,
+    });
     driver.hold(Holds::Part(manifest));
     until("the agent has its part", || driver.given() == 1);
 
@@ -523,15 +530,50 @@ fn a_part_that_waits_for_its_address_ends_when_the_start_has_a_report() {
 // The agent reads the kernel's table of Linux.
 #[cfg(target_os = "linux")]
 #[test]
+fn a_part_that_waits_for_its_address_ends_when_nothing_listens_in_its_time() {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    use wire::Listen;
+
+    let driver = Driver::start(Holds::NoStart);
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_port());
+    let mut manifest = agent.manifest("1");
+    manifest.wait_listen = Some(Listen {
+        address,
+        seconds: 1,
+    });
+    driver.hold(Holds::Part(manifest));
+    // The child of the other container runs and does not listen.
+    assert_eq!(
+        driver.report(),
+        Request::Failed {
+            generation: Some("1".to_string()),
+            text: format!("the wait for {address} ended: nothing listens there after 1 s"),
+        }
+    );
+    agent.wake();
+    assert_eq!(read(&agent.token()), None);
+    assert_eq!(agent.child("1"), None);
+}
+
+// The agent reads the kernel's table of Linux.
+#[cfg(target_os = "linux")]
+#[test]
 fn a_part_that_waits_for_its_address_gives_way_to_the_part_of_a_later_start() {
     use std::net::{Ipv4Addr, SocketAddrV4};
+
+    use wire::Listen;
 
     let driver = Driver::start(Holds::NoStart);
     let agent = Agent::start(&driver, "supervisor", &[]);
     let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_port());
     let waits = |generation| {
         let mut manifest = agent.manifest(generation);
-        manifest.wait_listen = Some(address);
+        manifest.wait_listen = Some(Listen {
+            address,
+            seconds: 60,
+        });
         Holds::Part(manifest)
     };
     driver.hold(waits("1"));
@@ -555,11 +597,16 @@ fn a_part_that_waits_for_its_address_gives_way_to_the_part_of_a_later_start() {
 fn a_part_starts_when_the_address_of_its_manifest_listens() {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
+    use wire::Listen;
+
     let driver = Driver::start(Holds::NoStart);
     let agent = Agent::start(&driver, "supervisor", &[]);
     let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_port());
     let mut manifest = agent.manifest("1");
-    manifest.wait_listen = Some(address);
+    manifest.wait_listen = Some(Listen {
+        address,
+        seconds: 60,
+    });
     driver.hold(Holds::Part(manifest));
     // The agent has its part and nothing listens: no file and no child.
     until("the agent has its part", || driver.given() == 1);

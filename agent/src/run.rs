@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use wire::{Manifest, Request, SecretKey};
+use wire::{Listen, Manifest, Request, SecretKey};
 
 use crate::args::Args;
 use crate::child::{self, Pid};
@@ -268,22 +268,29 @@ impl Agent {
 
     /// Write the files and start the child, when the address of the
     /// manifest listens. The part of a later start of this boot takes the
-    /// place of `manifest` while the agent waits.
+    /// place of `manifest` while the agent waits, and its wait begins then.
     fn start(&self, manifest: &mut Manifest) -> Result<Pid, String> {
         let mut asked = Instant::now();
+        let mut began = asked;
         let mut waits = None;
-        while let Some(address) = manifest.wait_listen {
+        while let Some(Listen { address, seconds }) = manifest.wait_listen {
             if waits.as_ref() != Some(&manifest.generation) {
                 self.log(format_args!(
                     "generation {}: the wait for {address}",
                     manifest.generation
                 ));
                 waits = Some(manifest.generation.clone());
+                began = Instant::now();
             }
             let table =
                 fs::read_to_string(listen::TABLE).map_err(|e| format!("{}: {e}", listen::TABLE))?;
             if listen::listens(&table, address) {
                 break;
+            }
+            if began.elapsed() >= Duration::from_secs(seconds.into()) {
+                return Err(format!(
+                    "the wait for {address} ended: nothing listens there after {seconds} s"
+                ));
             }
             if asked.elapsed() >= CHECK {
                 match self.ask() {

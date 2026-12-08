@@ -60,7 +60,7 @@ gateway ca
 == sandbox
 generation: generation-1-cad5c8625b20ded2
 argv: ["/.openshell/runtime/openshell-sandbox", "--bootstrap", "/.openshell/channel/sandbox/bootstrap.json", "--log-level", "info"]
-wait_listen: Some(169.254.17.2:17777)
+wait_listen: Some(Listen { address: 169.254.17.2:17777, seconds: 60 })
 file: /.openshell/channel/sandbox/bootstrap.json 600
 {
   "auth_epoch": 1,

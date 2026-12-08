@@ -22,13 +22,14 @@ use openshell_sandbox_backend::boundary_protocol::{
     generate_sandbox_tls_material,
 };
 use sha2::{Digest, Sha256};
-use wire::{File, Manifest};
+use wire::{File, Listen, Manifest};
 
 use crate::config::Workload;
 use crate::layout::{
     ACTOR_UID_FILE, CONTROL_ADDRESS, IDENTITY_DIR, SANDBOX_BINARY, SANDBOX_DIR, SUPERVISOR_BINARY,
     SUPERVISOR_DIR,
 };
+use crate::shape::LISTEN_WAIT_SECS;
 
 /// The gateway as a supervisor reaches it.
 #[derive(Clone, Debug, Default)]
@@ -289,7 +290,10 @@ fn launch_with(
                 log_level,
             ]),
             // The sandbox dials the supervisor here when it starts.
-            wait_listen: Some(CONTROL_ADDRESS),
+            wait_listen: Some(Listen {
+                address: CONTROL_ADDRESS,
+                seconds: LISTEN_WAIT_SECS,
+            }),
         },
         generation,
     })

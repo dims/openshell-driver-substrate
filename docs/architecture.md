@@ -370,7 +370,9 @@ is one boot of its container:
   supervisor listens. The agent waits until that address listens, writes the
   files and starts the command. Then it asks no more. While it waits, it
   asks each 5 s: it takes the part of a later start of the same boot, and a
-  `409` ends the wait with a report. So the
+  `409` ends the wait with a report. The manifest names the time of the
+  wait, 60 s (`LISTEN_WAIT_SECS` in `src/shape.rs`): when nothing listens
+  after it, the container gets no child, and that is a report too. So the
   probe of the supervisor container passes when `openshell-supervisor` is
   started, and the probe of the sandbox container when `openshell-sandbox`
   is started, after the supervisor listens.
