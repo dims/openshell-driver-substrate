@@ -626,6 +626,71 @@ async fn a_start_whose_launch_the_agents_did_not_take_fails() {
     f.start("s1", "generation-3").await.unwrap();
 }
 
+/// Substrate's answer to a resume that lost each claim of a worker.
+fn lost_claim() -> Status {
+    Status::aborted("concurrent update conflict, please retry: persistence: version conflict")
+}
+
+#[tokio::test]
+async fn a_resume_goes_again_while_substrate_loses_the_claim_of_a_worker() {
+    let f = fixture();
+    for _ in 0..2 {
+        f.fake.fail_next("ResumeActor", lost_claim());
+    }
+    f.create("s1").await.unwrap();
+    let calls = f.fake.take_calls();
+    assert_eq!(calls[calls.len() - 3..], ["ResumeActor s1"; 3], "{calls:?}");
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
+    f.took_one("generation-1");
+
+    f.stop("s1").await.unwrap();
+    f.fake.take_calls();
+    for _ in 0..3 {
+        f.fake.fail_next("ResumeActor", lost_claim());
+    }
+    f.start("s1", "generation-2").await.unwrap();
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            "GetActor s1",
+            "ResumeActor s1",
+            "ResumeActor s1",
+            "ResumeActor s1",
+            "ResumeActor s1"
+        ]
+    );
+    f.took_one("generation-2");
+}
+
+#[tokio::test]
+async fn a_resume_stops_at_the_fourth_lost_claim() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    f.fake.take_calls();
+    for _ in 0..4 {
+        f.fake.fail_next("ResumeActor", lost_claim());
+    }
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::Aborted);
+    assert_eq!(
+        err.message(),
+        "concurrent update conflict, please retry: persistence: version conflict; 4 resumes lost the claim of a worker"
+    );
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            "GetActor s1",
+            "ResumeActor s1",
+            "ResumeActor s1",
+            "ResumeActor s1",
+            "ResumeActor s1"
+        ]
+    );
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+    assert_eq!(generation_of(&f.tickets, "s1"), None);
+}
+
 #[tokio::test]
 async fn a_failed_start_says_what_an_agent_reported() {
     let f = fixture();

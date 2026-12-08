@@ -147,10 +147,13 @@ needs a change upstream and what to fix first here.
    no deadline. A report that the driver does not take (State 7). And a
    root phase that fails as root: the agent ends, with its reason in the
    worker pod log only.
-7. **No capacity handling, one retry.** `ResumeActor` returns
+7. **No capacity handling, two retries.** `ResumeActor` returns
    `ResourceExhausted` when no worker has room; `Aborted` comes back for a
    concurrent operation or a guard that does not match. A `stop` reads the
-   actor and tries one more time after `Aborted`. The
+   actor and tries one more time after `Aborted`. A resume that lost each
+   claim of a worker to another actor (`Aborted`, `concurrent update
+   conflict`) goes again, four calls at most, and the failure then says the
+   count (`resume` in `src/driver.rs`). The
    driver retries nothing else and does not queue. A `create` fails and the
    gateway compensates with `delete_sandbox`; a `start` fails with that
    error. After `ResourceExhausted` a sandbox whose actor has a snapshot

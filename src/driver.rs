@@ -34,6 +34,16 @@ const DELETING_CHANNEL_BUFFER: usize = 1024;
 
 const DRIVER_NAME: &str = "substrate";
 
+/// In Substrate's `ABORTED` for a resume that lost each claim of a worker to
+/// another actor (`assignWorker` in
+/// `cmd/ateapi/internal/controlapi/workflow_resume.go`). Its `ABORTED` for a
+/// guard that does not match or for a held lease has other text, and a second
+/// call gets the same answer.
+const LOST_CLAIM: &str = "concurrent update conflict";
+
+/// How many resumes of one actor in a row may lose the claim of a worker.
+const LOST_CLAIM_TRIES: u32 = 4;
+
 /// Driver entry point.
 #[derive(Clone)]
 pub struct SubstrateComputeDriver {
@@ -188,17 +198,7 @@ impl SubstrateComputeDriver {
         let metadata = read.metadata.clone().unwrap_or_default();
         for call in calls {
             match call {
-                lifecycle::Call::Resume => {
-                    self.control
-                        .resume_actor(ateapi::ResumeActorRequest {
-                            actor: Some(actor.clone()),
-                            options: Some(ateapi::resume_actor_request::Options {
-                                uid: metadata.uid.clone(),
-                                ..Default::default()
-                            }),
-                        })
-                        .await?;
-                }
+                lifecycle::Call::Resume => self.resume(actor, &metadata.uid).await?,
                 lifecycle::Call::Suspend => {
                     self.control
                         .suspend_actor(ateapi::SuspendActorRequest {
@@ -225,6 +225,44 @@ impl SubstrateComputeDriver {
             }
         }
         Ok(())
+    }
+
+    /// `ResumeActor` for the actor of `uid`. A resume that lost each claim
+    /// of a worker goes again at once: Substrate waited between its claims.
+    async fn resume(&self, actor: &ateapi::ObjectRef, uid: &str) -> Result<(), Status> {
+        let mut lost = 0;
+        loop {
+            let result = self
+                .control
+                .resume_actor(ateapi::ResumeActorRequest {
+                    actor: Some(actor.clone()),
+                    options: Some(ateapi::resume_actor_request::Options {
+                        uid: uid.to_string(),
+                        ..Default::default()
+                    }),
+                })
+                .await;
+            match result {
+                Err(status)
+                    if status.code() == tonic::Code::Aborted
+                        && status.message().contains(LOST_CLAIM) =>
+                {
+                    lost += 1;
+                    tracing::warn!(
+                        actor = actor.name,
+                        lost,
+                        "a resume lost the claim of a worker"
+                    );
+                    if lost == LOST_CLAIM_TRIES {
+                        return Err(Status::aborted(format!(
+                            "{}; {lost} resumes lost the claim of a worker",
+                            status.message()
+                        )));
+                    }
+                }
+                result => return result,
+            }
+        }
     }
 
     /// Create `template` under `name` when it is not there.
