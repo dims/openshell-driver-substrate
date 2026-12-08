@@ -176,6 +176,7 @@ harness/
   scripts/prep-host.sh  packages, Docker, Go, kind, kubectl and Rust on Ubuntu 24.04
   scripts/kind-up.sh    Substrate on kind, the pool and the atespace
   scripts/gateway-up.sh the stock gateway and this driver in the cluster, the images of an actor, the openshell CLI
+  scripts/client-config.sh a configuration home for a client that verifies the gateway's certificate
   scripts/gateway-test.sh two sandboxes through the gateway, start to finish
   scripts/soak.sh       gateway-test.sh N times in a row
   scripts/conformance.sh OpenShell's conformance tests against the gateway
@@ -353,6 +354,23 @@ The `--from` image needs no file of OpenShell or of this repository. The
 sandbox container starts as root, whatever `USER` the image names, and the
 agent drops to uid and gid 1000 before it starts `openshell-sandbox`, which runs the
 workload as that identity in `/sandbox`. The image's `WORKDIR` is not used.
+
+`OPENSHELL_GATEWAY_INSECURE` is for a person at a shell. A tool that calls
+the CLI, and takes no `OPENSHELL_*` variable or must verify the gateway,
+needs a configuration home. With the port-forward up:
+
+```sh
+harness/scripts/client-config.sh "$HOME/openshell-client"    # last line: CLIENT_CONFIG_HOME=<the directory>
+env -u OPENSHELL_GATEWAY_ENDPOINT -u OPENSHELL_GATEWAY_INSECURE XDG_CONFIG_HOME=$HOME/openshell-client \
+  openshell --gateway-endpoint https://127.0.0.1:17670 sandbox list
+```
+
+The directory holds the harness CA and a client pair from it, under the
+gateway name `substrate`. The CLI wants the pair for an https endpoint; the
+gateway asks for none. The script ends with a `gateway info` through the
+directory, and it fails when nothing listens on the port. Knobs: `WORK`,
+`GATEWAY_LOCAL_PORT`, `GATEWAY_NAME`, and the directory as the one argument
+(default `$WORK/client-config`).
 
 ### 4. The lifecycle test
 
