@@ -144,7 +144,8 @@ impl SubstrateComputeDriver {
         launch_authentication: &[u8],
     ) -> Result<Launch, Status> {
         let uid = read.metadata.as_ref().map_or("", |m| m.uid.as_str());
-        plan::launch(sandbox, launch_authentication, &self.gateway, uid)
+        let workload = self.config.workload;
+        plan::launch(sandbox, launch_authentication, &self.gateway, workload, uid)
             .map_err(Status::failed_precondition)
     }
 
@@ -533,7 +534,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             .into_inner()
             .sandbox
             .ok_or_else(|| Status::invalid_argument("sandbox is required"))?;
-        shape::request(&sandbox, &self.config.size)?;
+        shape::request(&sandbox, &self.config)?;
         Ok(Response::new(ValidateSandboxCreateResponse {}))
     }
 
@@ -590,7 +591,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             .into_inner()
             .sandbox
             .ok_or_else(|| Status::invalid_argument("sandbox is required"))?;
-        let request = shape::request(&sandbox, &self.config.size)?;
+        let request = shape::request(&sandbox, &self.config)?;
         let actor_name = require_actor_name(&sandbox.id, &sandbox.name)?;
         let launch_authentication = sandbox
             .spec

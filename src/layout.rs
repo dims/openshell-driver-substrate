@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Paths, ports, addresses and identities inside the actor. The agent gets
-//! each of them from the driver, in its arguments or in a manifest, so no
-//! image has a copy.
+//! Paths, ports and addresses inside the actor. The agent gets each of them
+//! from the driver, in its arguments or in a manifest, so no image has a
+//! copy.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -57,8 +57,3 @@ pub const ACTOR_UID_FILE: &str = "actor-uid";
 /// The workload's working directory and home in an image with no
 /// `WORKDIR`: OpenShell's default.
 pub const WORKDIR: &str = openshell_core::driver_mounts::DEFAULT_WORKSPACE_ROOT;
-
-/// The workload's uid and gid: OpenShell's default. The driver cannot read
-/// the users of an image.
-pub const WORKLOAD_UID: u32 = openshell_core::sandbox_env::DEFAULT_SANDBOX_UID;
-pub const WORKLOAD_GID: u32 = openshell_core::sandbox_env::DEFAULT_SANDBOX_GID;

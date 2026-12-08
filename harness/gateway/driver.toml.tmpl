@@ -39,3 +39,8 @@ issuer = "https://idp.ate-system.svc"
 audience = "${LAUNCH_AUDIENCE}"
 jwks_url = "https://idp.ate-system.svc/openid/v1/jwks"
 jwks_ca_file = "/etc/ate/ctb.crt"
+
+# WORKLOAD_UID and WORKLOAD_GID of gateway-up.sh.
+[workload]
+uid = ${WORKLOAD_UID}
+gid = ${WORKLOAD_GID}

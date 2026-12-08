@@ -27,7 +27,7 @@ ActorTemplate {
                 "--uid",
                 "1000",
                 "--gid",
-                "1000",
+                "1001",
                 "--resolver-file",
                 "/etc/resolv.conf",
                 "--nameserver",

@@ -7,10 +7,12 @@ needs a change upstream and what to fix first here.
 
 ## What a gateway user loses
 
-1. **The workload identity is fixed.** Every launch names uid and gid 1000,
-   OpenShell's default (`src/layout.rs`, `src/plan.rs`), and the driver never
-   reads the users of an image. The `USER` of an image is not used: the
-   template starts the sandbox container as root (`run_as_user` in
+1. **One workload identity for each sandbox of a driver.** Every launch
+   names the uid and gid of the configuration file (`workload` in
+   `src/config.rs`), 1000 for both when the file names none, which is
+   OpenShell's default. The driver never reads the users of an image, so
+   images of two users need two gateways. The `USER` of an image is not
+   used: the template starts the sandbox container as root (`run_as_user` in
    `src/shape.rs`), and the agent drops to that identity
    (`agent/src/rootphase.rs`). The image needs no file of OpenShell, no
    Python and no user with a given id. It does need a `--policy` that names
@@ -19,15 +21,20 @@ needs a change upstream and what to fix first here.
    (`examples/helpdesk/data.yaml.tmpl`). A policy whose `run_as_user` or
    `run_as_group` is another number is refused at validate (`request` in
    `src/shape.rs`), the sandbox's own policy and a global policy alike. The
-   name `sandbox` passes: it is the one name the gateway accepts.
+   name `sandbox` passes: it is the one name the gateway accepts. A sandbox
+   keeps the identity of its create in its template. Known from the code
+   only: after a change of `workload`, a start of an older sandbox fails,
+   because `openshell-sandbox` ends when the launch names another identity
+   than its own (`sandbox identity does not match resolved workload` in the
+   worker pod log). Delete such a sandbox and create it again.
 2. **The `WORKDIR` of an image stays as the image has it.** The workload
    works in the directory that Substrate starts the sandbox container in,
    which is the `WORKDIR` of the image: the agent of that container says it
    to the driver, and the supervisor gets it as the working directory
    (`agent/src/rootphase.rs`, `src/tickets.rs`). As in OpenShell's Docker
    driver, nothing changes the owner of that directory, and
-   `openshell-sandbox` refuses one that uid 1000 cannot enter and write. The
-   driver takes it by OpenShell's rule (`resolve_oci_workspace_root`), which
+   `openshell-sandbox` refuses one that the workload's identity cannot enter
+   and write. The driver takes it by OpenShell's rule (`resolve_oci_workspace_root`), which
    refuses a directory under `/proc`, `/sys`, `/dev` or a directory of
    OpenShell such as `/opt/openshell`, and one that holds such a directory
    (`/opt`, `/etc`, `/run`, `/var`): the start fails with the reason. A
@@ -374,8 +381,8 @@ needs a change upstream and what to fix first here.
    The next start writes a new pair in the place of the old one. A template
    holds the keys of the agents (item 2) and no credential of a sandbox.
 4. **In the sandbox container the agent and the workload are one uid.** After
-   its root phase the agent is uid 1000 with no capability, as the workload
-   is. What keeps the workload from the agent, from `openshell-sandbox` and
+   its root phase the agent has the uid of the workload and no capability.
+   What keeps the workload from the agent, from `openshell-sandbox` and
    from the files in `/.openshell/channel/sandbox` is OpenShell's confinement
    of the workload: the Landlock ruleset built from the `--policy` the user
    passes, seccomp, and the brokered network. Under the helpdesk policy the

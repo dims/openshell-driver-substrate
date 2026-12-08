@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use openshell_core::sandbox_env::{DEFAULT_SANDBOX_GID, DEFAULT_SANDBOX_UID};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 
@@ -24,6 +25,28 @@ pub struct Config {
     pub size: Sizes,
     pub network: Network,
     pub tokens: Tokens,
+    #[serde(default)]
+    pub workload: Workload,
+}
+
+/// The identity of the workload in each sandbox. The driver cannot read the
+/// users of an image, so the operator names one for the deployment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workload {
+    /// Not 0: a workload does not run as root.
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl Default for Workload {
+    /// OpenShell's default.
+    fn default() -> Self {
+        Self {
+            uid: DEFAULT_SANDBOX_UID,
+            gid: DEFAULT_SANDBOX_GID,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -169,6 +192,14 @@ pub fn parse(text: &str) -> Result<Config, String> {
     {
         return Err("size.default is above size.largest".to_string());
     }
+    for (key, id) in [
+        ("workload.uid", config.workload.uid),
+        ("workload.gid", config.workload.gid),
+    ] {
+        if id == 0 {
+            return Err(format!("{key} is 0: a workload does not run as root"));
+        }
+    }
     let selector = &config.substrate.worker_selector;
     if selector.is_empty() {
         return Err("substrate.worker_selector names no label".to_string());
@@ -273,6 +304,8 @@ pub(crate) mod tests {
                 r#"{ host = "ollama.ate-openshell-microvm.svc.cluster.local", port = 11434 }"#,
             ),
             ("LARGEST_MEMORY", "1Gi"),
+            ("WORKLOAD_UID", "1000"),
+            ("WORKLOAD_GID", "1001"),
         ] {
             text = text.replace(&format!("${{{var}}}"), value);
         }
@@ -301,6 +334,23 @@ pub(crate) mod tests {
         let config = parse(&example_text().replace("port = 11434 }]", more)).unwrap();
         assert!(config.network.egress[1].tls);
         assert_eq!(config.control.client_cert_file, None);
+        let workload = Workload {
+            uid: 1000,
+            gid: 1001,
+        };
+        assert_eq!(config.workload, workload);
+        // A file that names no identity: OpenShell's default.
+        let text = example_text();
+        let (before, table) = text.split_once("[workload]").unwrap();
+        assert!(
+            table.ends_with("gid = 1001\n"),
+            "the last table of the file"
+        );
+        let default = Workload {
+            uid: 1000,
+            gid: 1000,
+        };
+        assert_eq!(parse(before).unwrap().workload, default);
     }
 
     #[test]
@@ -367,6 +417,24 @@ pub(crate) mod tests {
                 "launch_port = 17790",
                 "launch_port = 0",
                 "the port of network.launch_host",
+            ),
+            (
+                "a workload that runs as root",
+                "uid = 1000",
+                "uid = 0",
+                "workload.uid is 0",
+            ),
+            (
+                "a workload of the group of root",
+                "gid = 1001",
+                "gid = 0",
+                "workload.gid is 0",
+            ),
+            (
+                "a workload with no gid",
+                "gid = 1001",
+                "",
+                "missing field `gid`",
             ),
             (
                 "an empty worker selector",
@@ -450,6 +518,7 @@ pub(crate) mod tests {
             ("[network]", "[network]\nextra = 1"),
             ("egress = [{ host", "egress = [{ extra = 1, host"),
             ("[tokens]", "[tokens]\nextra = 1"),
+            ("[workload]", "[workload]\nextra = 1"),
         ] {
             assert_eq!(text.matches(from).count(), 1, "{from}");
             let err = parse(&text.replace(from, to)).unwrap_err();

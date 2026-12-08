@@ -22,7 +22,8 @@ changes that each container made to its root file system, so the files of
 the workload in its working directory are there after the next start.
 Nothing keeps the memory of a workload. The gateway refuses `openshell
 sandbox suspend`, because the driver has no suspend capability. The workload
-runs as uid and gid 1000, whatever `USER` its image names. See
+runs as the uid and gid of the driver's configuration, 1000 unless the
+operator names another, whatever `USER` its image names. See
 [Known gaps](#known-gaps).
 
 ---
@@ -99,8 +100,8 @@ containers the actor's uid. The environment of each container holds the key of
 its agent. The driver makes that key from its own, and it is the same in each
 sandbox of the driver. The supervisor container drops all capabilities. The
 sandbox container starts as root with `CHOWN`, `DAC_OVERRIDE`, `SETGID`,
-`SETPCAP` and `SETUID` only, and its agent drops to uid and gid 1000 with no capability
-before it starts anything. The template asks for rootfs snapshots and has no
+`SETPCAP` and `SETUID` only, and its agent drops to the uid and gid of the
+workload with no capability before it starts anything. The template asks for rootfs snapshots and has no
 golden snapshot, so each create and each start boots a micro-VM. Its limits
 are the
 sandbox template's `cpu_limit` and `memory_limit` (Kubernetes quantities), or
@@ -114,8 +115,10 @@ selector, the `Control` address and credentials, the images (the agent,
 OpenShell's supervisor and sandbox images, and the image of a spec that names
 none), the default and the largest size, the address of the agents' endpoint
 and the driver's key, the gateway's address, more hosts a workload may
-reach, and the token settings. Every actor gets its egress rules from it
-before its first resume: the agents' endpoint, the gateway and those hosts.
+reach, the token settings, and the uid and gid of the workloads
+(`[workload]`, 1000 for both when the file has no such table). Every actor
+gets its egress rules from it before its first resume: the agents' endpoint,
+the gateway and those hosts.
 Each path in the file is absolute. A supervisor reaches the gateway over TLS
 at `network.gateway_host`, with that name on the gateway's certificate. With
 no `images.default`, a spec must name its image.
@@ -338,7 +341,10 @@ architecture the cluster runs. Knobs: `WORK`, `REGISTRY`, `ATESPACE`,
 for `network.egress`, each as `host:port`, or `host:port:tls` for one that
 speaks TLS), `DEFAULT_IMAGE`,
 `LARGEST_MEMORY` (the memory of the largest sandbox the driver accepts,
-default `1Gi`; `2Gi` runs on workers with `WORKER_MEMORY=4Gi`).
+default `1Gi`; `2Gi` runs on workers with `WORKER_MEMORY=4Gi`),
+`WORKLOAD_UID` and `WORKLOAD_GID` (the identity of the workload in each
+sandbox, default 1000 and the uid; the test scripts and the helpdesk policy
+need the default).
 
 `OPENSHELL_VERSION` is an image tag: a release version, or the full commit
 hash of a main build, which is the default. A main build has images for both
@@ -376,10 +382,11 @@ not cover `/opt/helpdesk` and the workload exits with `Permission denied`.
 
 The `--from` image needs no file of OpenShell or of this repository, and its
 directories can belong to a user that is not root. The sandbox container
-starts as root, whatever `USER` the image names, and the agent drops to uid
-and gid 1000 before it starts `openshell-sandbox`, which runs the workload as
-that identity in the `WORKDIR` of the image. The image keeps that directory
-as it is, so uid 1000 must be able to write it. An image with no `WORKDIR`,
+starts as root, whatever `USER` the image names, and the agent drops to the
+uid and gid of the configuration (1000 by default) before it starts
+`openshell-sandbox`, which runs the workload as that identity in the
+`WORKDIR` of the image. The image keeps that directory as it is, so that
+identity must be able to write it. An image with no `WORKDIR`,
 or with `/`, gets `/sandbox`, which the agent makes for the workload.
 
 `OPENSHELL_GATEWAY_INSECURE` is for a person at a shell. A tool that calls
@@ -481,7 +488,7 @@ gate ends the sandbox, and the worker pod log names it.
 
 | # | Gate | What it needs |
 |---|---|---|
-| 1 | non-root UID **and** GID | the agent's drop to 1000:1000; the template starts the container as root (`run_as_user`) |
+| 1 | non-root UID **and** GID | the agent's drop to the uid and gid of the workload; the template starts the container as root (`run_as_user`) |
 | 2 | all five capability sets empty | the agent empties the bounding set as root, and the other sets after it changed its identity |
 | 3 | `no_new_privs == 1` | the agent sets it; Substrate has no field for it |
 | 4 | same-UID task-memory probe | nothing; stock kata passes |

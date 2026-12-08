@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use tonic::Status;
 use wire::{Role, SecretKey};
 
-use crate::config::{Config, Sizes};
+use crate::config::Config;
 use crate::limits::{self, Size};
 use crate::{ateapi, keys, layout};
 
@@ -63,7 +63,7 @@ impl From<Refusal> for Status {
 /// The image and the size that `sandbox` asks for, or why the driver does
 /// not run it. Validate and create both call it, so the gateway gets a
 /// refusal before any platform state is touched.
-pub fn request(sandbox: &DriverSandbox, sizes: &Sizes) -> Result<Request, Refusal> {
+pub fn request(sandbox: &DriverSandbox, config: &Config) -> Result<Request, Refusal> {
     let invalid = |text: &str| Refusal::Invalid(text.to_string());
     let unsupported = |text: &str| Refusal::Unsupported(text.to_string());
     let spec = sandbox
@@ -110,13 +110,14 @@ pub fn request(sandbox: &DriverSandbox, sizes: &Sizes) -> Result<Request, Refusa
             "the substrate driver does not support template.platform_config",
         ));
     }
-    // Every launch names this uid and gid, and the sandbox runs the workload
-    // as them whatever the policy says. The gateway takes workload_identity
-    // from the sandbox's own policy and then puts the effective policy in
-    // the spec, so a global policy shows only there.
+    // Every launch names the uid and gid of the configuration, and the
+    // sandbox runs the workload as them whatever the policy says. The
+    // gateway takes workload_identity from the sandbox's own policy and then
+    // puts the effective policy in the spec, so a global policy shows only
+    // there.
     let identity = spec.workload_identity.as_ref();
     let process = spec.policy.as_ref().and_then(|p| p.process.as_ref());
-    let (uid, gid) = (layout::WORKLOAD_UID, layout::WORKLOAD_GID);
+    let (uid, gid) = (config.workload.uid, config.workload.gid);
     for (field, selector, id) in [
         ("run_as_user", identity.map_or("", |i| i.user.trim()), uid),
         ("run_as_group", identity.map_or("", |i| i.group.trim()), gid),
@@ -153,8 +154,8 @@ pub fn request(sandbox: &DriverSandbox, sizes: &Sizes) -> Result<Request, Refusa
     let size = limits::size(
         resources.map_or("", |r| r.cpu_limit.trim()),
         resources.map_or("", |r| r.memory_limit.trim()),
-        sizes.default,
-        sizes.largest,
+        config.size.default,
+        config.size.largest,
     )
     .map_err(|e| Refusal::Invalid(format!("invalid sandbox spec: {e}")))?;
     Ok(Request {
@@ -271,9 +272,9 @@ pub fn template(
                 // Substrate gives root no DAC_OVERRIDE by default.
                 &[
                     "--uid",
-                    &layout::WORKLOAD_UID.to_string(),
+                    &config.workload.uid.to_string(),
                     "--gid",
-                    &layout::WORKLOAD_GID.to_string(),
+                    &config.workload.gid.to_string(),
                     "--resolver-file",
                     layout::RESOLVER_FILE,
                     "--nameserver",
@@ -475,7 +476,7 @@ pub(crate) mod tests {
     fn name_is_stable_and_dns_safe_and_covers_each_input() {
         let config = example();
         let base = name(&template(&config, &key(), IMAGE, config.size.default));
-        assert_eq!(base, "oshl-74894eb429c8ebcc");
+        assert_eq!(base, "oshl-fcd457b94e1fa986");
         assert!(is_ours(&base));
         assert!(
             base.chars()
@@ -508,6 +509,13 @@ pub(crate) mod tests {
             base,
             name(&template(&other_pool, &key(), IMAGE, config.size.default))
         );
+        let mut other_identity = config.clone();
+        other_identity.workload.uid = 1234;
+        let other_identity = template(&other_identity, &key(), IMAGE, config.size.default);
+        assert_ne!(base, name(&other_identity));
+        let agent = &other_identity.containers[0].command;
+        let uid = agent.iter().position(|word| word == "--uid").unwrap();
+        assert_eq!(agent[uid + 1..uid + 4], ["1234", "--gid", "1001"]);
     }
 
     #[test]
@@ -524,7 +532,8 @@ pub(crate) mod tests {
 
     #[test]
     fn request_takes_the_limits_of_the_spec_and_the_default_size_for_the_rest() {
-        let sizes = example().size;
+        let config = example();
+        let sizes = &config.size;
         let with_limits = |cpu: &'static str, memory: &'static str| {
             let mut sb = sandbox(IMAGE, |_| {});
             sb.spec
@@ -538,10 +547,10 @@ pub(crate) mod tests {
                 memory_limit: memory.to_string(),
                 ..Default::default()
             });
-            request(&sb, &sizes)
+            request(&sb, &config)
         };
         assert_eq!(
-            request(&sandbox(IMAGE, |_| {}), &sizes).unwrap(),
+            request(&sandbox(IMAGE, |_| {}), &config).unwrap(),
             Request {
                 image: IMAGE.to_string(),
                 size: sizes.default,
@@ -575,16 +584,33 @@ pub(crate) mod tests {
 
     #[test]
     fn request_refuses_what_the_driver_does_not_run() {
-        let sizes = example().size;
-        // The one name the gateway accepts, and the uid of every launch.
-        for selector in ["sandbox", "1000"] {
+        let config = example();
+        // The one name the gateway accepts, and the identity of every launch.
+        for (user, group) in [("sandbox", "sandbox"), ("1000", "1001")] {
             let mut sb = sandbox("img@sha256:abc", |_| {});
             sb.spec.as_mut().unwrap().workload_identity = Some(WorkloadIdentityRequest {
-                user: selector.to_string(),
-                group: selector.to_string(),
+                user: user.to_string(),
+                group: group.to_string(),
             });
-            assert!(request(&sb, &sizes).is_ok(), "{selector}");
+            assert!(request(&sb, &config).is_ok(), "{user}:{group}");
         }
+        // The identity is the one of the configuration.
+        let mut other = config.clone();
+        other.workload.uid = 1234;
+        let mut sb = sandbox("img@sha256:abc", |_| {});
+        let identity = |user: &str| {
+            Some(WorkloadIdentityRequest {
+                user: user.to_string(),
+                group: String::new(),
+            })
+        };
+        sb.spec.as_mut().unwrap().workload_identity = identity("1234");
+        assert!(request(&sb, &other).is_ok());
+        sb.spec.as_mut().unwrap().workload_identity = identity("1000");
+        assert_eq!(
+            request(&sb, &other).unwrap_err().to_string(),
+            "the substrate driver runs the workload as 1234:1001; the policy's run_as_user is 1000"
+        );
         // Each refusal names what it refuses.
         for (code, what, sb) in [
             (
@@ -693,7 +719,7 @@ pub(crate) mod tests {
                 }),
             ),
         ] {
-            let status = Status::from(request(&sb, &sizes).unwrap_err());
+            let status = Status::from(request(&sb, &config).unwrap_err());
             assert_eq!(status.code(), code, "{what}: {status}");
             assert!(status.message().contains(what), "{what}: {status}");
         }

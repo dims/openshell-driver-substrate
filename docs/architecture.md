@@ -60,7 +60,7 @@ flowchart TB
   end
 
   subgraph vm["one actor, one micro-VM, 169.254.17.2"]
-    sbx["sandbox container<br/>agent → openshell-sandbox → workload<br/>uid 1000, no capabilities, Landlock, seccomp"]
+    sbx["sandbox container<br/>agent → openshell-sandbox → workload<br/>not root, no capabilities, Landlock, seccomp"]
     sup["supervisor container<br/>agent → openshell-supervisor<br/>boundary on :17777, OPA, policy DNS, proxy, audit"]
     sbx -- "boundary, TLS" --> sup
   end
@@ -158,7 +158,7 @@ and the box around each of them. `agent/` is a workspace of its own and depends 
 | ComputeDriver call | What the driver does |
 |---|---|
 | `get_capabilities` | Checks the gateway's extension metadata, names itself `substrate` and advertises no capability beside the compute contract, so the gateway refuses `openshell sandbox suspend` and `resume`; `gateway_manages_lifecycle`, `supports_sandbox_authentication` and `driver_reports_runtime_readiness` are false; CPU and memory limits are supported, GPUs are not. |
-| `validate_sandbox_create` | Requires `spec.template.image` with an `@sha256:` digest (ate-api-server rejects an unpinned image; the check saves a round trip) and resource limits that parse as Kubernetes quantities and are not above the operator's largest size; rejects GPU requests, `user_namespaces`, `agent_socket_path`, `platform_config`, resource requests and a policy whose `run_as_user` or `run_as_group` is a number other than 1000, each by name. |
+| `validate_sandbox_create` | Requires `spec.template.image` with an `@sha256:` digest (ate-api-server rejects an unpinned image; the check saves a round trip) and resource limits that parse as Kubernetes quantities and are not above the operator's largest size; rejects GPU requests, `user_namespaces`, `agent_socket_path`, `platform_config`, resource requests and a policy whose `run_as_user` or `run_as_group` is a number other than the uid or the gid of the configuration, each by name. |
 | `create_sandbox` | Names the template, `CreateActorTemplate` (an `AlreadyExists` is fine: the same name means the same template), the sandbox's name into the registry (before the actor exists: the gateway takes the name from every snapshot), `CreateActor` (an `AlreadyExists` for an actor of the same template is a retried create and is fine), one `GetActor` for the actor's template and uid, `CreateActorEgressPolicy` with the configured rules (before the first resume: the egress caches a missing policy; on a retried create, `GetActorEgressPolicy` and `UpdateActorEgressPolicy` put the configured rules into the policy that exists), then a start (below) with the launch from `spec.launch_authentication`. Refused without launch authentication. |
 | `start_sandbox` | `GetActor` for the uid, the name into the registry again, the launch of the new generation from the request's launch authentication, then a start: the launch into `tickets` for the agents of the actor, and `ResumeActor` with that uid as its guard, which boots the actor. A resume that lost each claim of a worker to another actor (`Aborted`, `concurrent update conflict`) goes again, four calls at most. One that finds no worker with room (`ResourceExhausted`) goes again each 2 s for 120 s; the resume of a create does not. A `RUNNING` or `SUSPENDING` actor gets `SuspendActor` first and a `CRASHED` or `REVERTING` one `RevertActor`: the agents take a launch at their boot only, and each call finishes what an earlier one left under way. The start fails with `FailedPrecondition` and the text of an agent's report when the resume returns and an agent sent one, after a `GetActor` and a `RevertActor` that take the actor off its worker, with `Unavailable` when the driver did not hand out both parts of the launch, and with the text of an agent's report when a call failed and an agent sent one. `Aborted` when the name has a later actor, and while another start of the actor is under way. |
 | `stop_sandbox` | `GetActor`, then `SuspendActor` with synchronous durability: checkpoint, upload, free the worker, keep the snapshot. A `CRASHED` actor gets `RevertActor` instead, back to its last snapshot, and so does a `REVERTING` one, whose revert an earlier call left under way. Each write carries the uid that the read saw, and the revert the version too, so a revert cannot discard the state of an actor that runs again. After `Aborted` the driver reads and decides one more time. |
@@ -250,8 +250,8 @@ The shape is code, and a change to a template field needs a driver build:
 The agent's arguments are in the template too, so the agent holds no path and
 no address of its own: the driver's endpoint and public key, Substrate's
 resolver in the actor, the probe port, and for the sandbox role the workload's
-uid and gid, the resolver file and the directories of the root phase
-(`src/layout.rs`). A worker selector names the pool that decides the sandbox
+uid and gid (`workload` in the configuration file), the resolver file and the
+directories of the root phase (`src/layout.rs`). A worker selector names the pool that decides the sandbox
 class (micro-VM in the harness). Substrate mounts a tmpfs at `/tmp`, where the
 Landlock probe writes and where the supervisor's files are.
 
@@ -319,8 +319,8 @@ it starts in, and before it takes any input from the network. It points
 `/etc/resolv.conf` at the sandbox's DNS relay, makes two directories for the
 workload's identity (one for the files of `openshell-sandbox`, one where
 `openshell-sandbox` puts the supervisor's CA for the workload), empties the
-capability bounding set, becomes uid and gid 1000 with no group and no
-capability, sets `no_new_privs`, and enters the working directory of the
+capability bounding set, becomes the workload's uid and gid with no group
+and no capability, sets `no_new_privs`, and enters the working directory of the
 workload. That is the directory that Substrate starts the container in: the
 `WORKDIR` of the image, which the agent leaves as the image has it. An image
 with no `WORKDIR` starts in `/`: the agent makes `/sandbox` for the
@@ -401,11 +401,12 @@ is one boot of its container:
   `169.254.17.2:17777` listens.
   `openshell-sandbox` reads its bootstrap and unlinks it, checks the
   `substrate.actor_uid` claim against `/run/ate/actor-uid`, refuses to run
-  unless it is non-root, capability-free and `no_new_privs`, and probes the
+  unless it is non-root, capability-free and `no_new_privs` and has the uid
+  and gid that the launch names, and probes the
   kernel for Landlock, seccomp user notification, socket virtualization,
   loopback confinement and a DNS relay bind. Then it dials its supervisor at
   `169.254.17.2:17777` and serves TLS over that connection. It forks the
-  workload under seccomp and Landlock, as uid and gid 1000 in the working
+  workload under seccomp and Landlock, as its own uid and gid in the working
   directory, and brokers the workload's network calls. It refuses a working
   directory of an image that this identity cannot enter and write.
 
@@ -429,7 +430,7 @@ sequenceDiagram
 
   A->>SU: start the agent, role supervisor
   A->>SB: start the agent, role sandbox, as root
-  SB->>SB: root phase: resolver file, directories, drop to 1000:1000, no_new_privs, the working directory
+  SB->>SB: root phase: resolver file, directories, drop to the uid and gid of the workload, no_new_privs, the working directory
   Note over A,SB: the wakeup probes ask GET /healthz on 17901 and 17902 until each answers 200. An agent answers 503 until its child runs
   SU->>D: ask, in the box of the supervisor container: the actor uid, a key for the question
   SB->>D: ask, in the box of the sandbox container: the actor uid, a key for the question, the working directory

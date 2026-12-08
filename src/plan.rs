@@ -24,9 +24,10 @@ use openshell_sandbox_backend::boundary_protocol::{
 use sha2::{Digest, Sha256};
 use wire::{File, Manifest};
 
+use crate::config::Workload;
 use crate::layout::{
     ACTOR_UID_FILE, CONTROL_ADDRESS, IDENTITY_DIR, SANDBOX_BINARY, SANDBOX_DIR, SUPERVISOR_BINARY,
-    SUPERVISOR_DIR, WORKLOAD_GID, WORKLOAD_UID,
+    SUPERVISOR_DIR,
 };
 
 /// The gateway as a supervisor reaches it.
@@ -73,16 +74,19 @@ pub fn workspace_root(workdir: &str) -> Result<String, String> {
 const ACTOR_UID_CLAIM: &str = "substrate.actor_uid";
 
 /// The launch of `sandbox` in the actor `actor_uid`, with new key material.
+/// Its workload runs as `workload`.
 pub fn launch(
     sandbox: &DriverSandbox,
     launch_authentication: &[u8],
     gateway: &Gateway,
+    workload: Workload,
     actor_uid: &str,
 ) -> Result<Launch, String> {
     launch_with(
         sandbox,
         launch_authentication,
         gateway,
+        workload,
         actor_uid,
         |session| generate_sandbox_tls_material(session).map_err(|e| e.to_string()),
     )
@@ -93,6 +97,7 @@ fn launch_with(
     sandbox: &DriverSandbox,
     launch_authentication: &[u8],
     gateway: &Gateway,
+    workload: Workload,
     actor_uid: &str,
     tls: impl FnOnce(SandboxSessionId) -> Result<SandboxTlsMaterial, String>,
 ) -> Result<Launch, String> {
@@ -114,8 +119,8 @@ fn launch_with(
         .map(|t| t.image.clone())
         .unwrap_or_default();
     let workload_identity = ResolvedWorkloadIdentity::new(
-        WORKLOAD_UID,
-        WORKLOAD_GID,
+        workload.uid,
+        workload.gid,
         Vec::new(),
         "image".to_string(),
         image,
@@ -420,6 +425,7 @@ pub(crate) mod tests {
             &sandbox(),
             &launch_authentication("generation-1"),
             gateway,
+            Workload::default(),
             "u1",
             tls(mark),
         )
@@ -465,12 +471,41 @@ pub(crate) mod tests {
             &sandbox,
             &launch_authentication("generation-1"),
             &gateway(),
+            Workload::default(),
             "u1",
             tls("a"),
         )
         .unwrap();
         assert_eq!(launch.supervisor.env[sandbox_env::LOG_LEVEL], "debug");
         assert_eq!(launch.sandbox.argv[3..], ["--log-level", "debug"]);
+    }
+
+    #[test]
+    fn the_workload_of_a_launch_runs_as_the_identity_of_the_configuration() {
+        let workload = Workload {
+            uid: 1234,
+            gid: 1235,
+        };
+        let launch = launch_with(
+            &sandbox(),
+            &launch_authentication("generation-1"),
+            &gateway(),
+            workload,
+            "u1",
+            tls("a"),
+        )
+        .unwrap();
+        // The supervisor's descriptor and the bootstrap of the sandbox.
+        for file in [&launch.supervisor.files[0], &launch.sandbox.files[0]] {
+            let json: Value = serde_json::from_str(&file.data).unwrap();
+            let identity = &json["workload_identity"];
+            assert_eq!(
+                (&identity["uid"], &identity["gid"]),
+                (&Value::from(1234), &Value::from(1235)),
+                "{}",
+                file.path
+            );
+        }
     }
 
     #[test]
@@ -516,7 +551,16 @@ pub(crate) mod tests {
     #[test]
     fn a_launch_needs_the_actor_uid_and_a_valid_authentication() {
         let plan = |authentication: &[u8], actor_uid: &str| {
-            launch_with(&sandbox(), authentication, &gateway(), actor_uid, tls("a")).unwrap_err()
+            let workload = Workload::default();
+            launch_with(
+                &sandbox(),
+                authentication,
+                &gateway(),
+                workload,
+                actor_uid,
+                tls("a"),
+            )
+            .unwrap_err()
         };
         assert_eq!(
             plan(&launch_authentication("generation-1"), ""),
