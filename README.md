@@ -412,10 +412,10 @@ harness/scripts/conformance.sh                         # about seven minutes
 ```
 
 `conformance.sh` builds OpenShell's `openshell-conformance` program at the
-pinned commit, registers the harness gateway in a CLI config directory of
-its own, and runs the suite one test at a time: 66 of the 92 run. The other
-26 are named in `harness/conformance/unsupported.txt` and are reported as
-skipped. Each starts a server on the test machine that the sandbox must reach
+pinned commit, registers the harness gateway with `client-config.sh` in a CLI
+config directory of its own, and runs the suite one test at a time: 66 of the
+92 run. The other 26 are named in `harness/conformance/unsupported.txt` and
+are reported as skipped. Each starts a server on the test machine that the sandbox must reach
 as `host.openshell.internal`, and this driver gives a sandbox no route to it
 ([`docs/shortcomings.md`](docs/shortcomings.md)). An argument is a filter
 and runs a part of the suite: `harness/scripts/conformance.sh smoke::`. The
