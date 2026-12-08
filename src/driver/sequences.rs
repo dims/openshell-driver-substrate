@@ -691,21 +691,67 @@ async fn a_resume_stops_at_the_fourth_lost_claim() {
     assert_eq!(generation_of(&f.tickets, "s1"), None);
 }
 
+/// Substrate's answer to a resume while each worker has an actor.
+fn no_room() -> Status {
+    Status::resource_exhausted("no worker has room for the actor")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_waits_for_a_worker_with_room_and_a_create_does_not() {
+    let f = fixture();
+    let began = tokio::time::Instant::now();
+    f.fake.fail_next("ResumeActor", no_room());
+    let err = f.create("s1").await.unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+    assert_eq!(err.message(), "no worker has room for the actor");
+    assert_eq!(began.elapsed(), Duration::ZERO);
+    f.fake.take_calls();
+
+    for _ in 0..3 {
+        f.fake.fail_next("ResumeActor", no_room());
+    }
+    f.start("s1", "generation-2").await.unwrap();
+    assert_eq!(began.elapsed(), Duration::from_secs(6));
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            "GetActor s1",
+            "ResumeActor s1",
+            "ResumeActor s1",
+            "ResumeActor s1",
+            "ResumeActor s1"
+        ]
+    );
+    f.took_one("generation-2");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_that_finds_no_room_in_two_minutes_fails_with_substrates_text() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    f.fake.take_calls();
+    for _ in 0..61 {
+        f.fake.fail_next("ResumeActor", no_room());
+    }
+    let began = tokio::time::Instant::now();
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(began.elapsed(), Duration::from_secs(120));
+    assert_eq!(err.code(), Code::ResourceExhausted);
+    assert_eq!(
+        err.message(),
+        "no worker has room for the actor; waited 120 s in 61 resumes"
+    );
+    assert_eq!(f.fake.take_calls().len(), 62);
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+    assert_eq!(generation_of(&f.tickets, "s1"), None);
+}
+
 #[tokio::test]
 async fn a_failed_start_says_what_an_agent_reported() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
-    f.fake.fail_next(
-        "ResumeActor",
-        Status::resource_exhausted("no worker has room"),
-    );
-    let err = f.start("s1", "generation-2").await.unwrap_err();
-    assert_eq!(err.code(), Code::ResourceExhausted);
-    assert_eq!(err.message(), "no worker has room");
-    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
-    assert_eq!(generation_of(&f.tickets, "s1"), None);
-
     // The agent of the sandbox container has no child, and Substrate's
     // probe then ends the resume.
     let tickets = f.tickets.clone();
@@ -717,7 +763,7 @@ async fn a_failed_start_says_what_an_agent_reported() {
         "ResumeActor",
         Status::deadline_exceeded("the wakeup probe got no 200"),
     );
-    let err = f.start("s1", "generation-3").await.unwrap_err();
+    let err = f.start("s1", "generation-2").await.unwrap_err();
     assert_eq!(err.code(), Code::DeadlineExceeded);
     assert_eq!(
         err.message(),

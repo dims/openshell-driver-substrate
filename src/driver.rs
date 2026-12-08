@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use openshell_core::proto::compute::v1::{
     AuthenticateSandboxRequest, AuthenticateSandboxResponse, CpuResourceCapabilities,
@@ -43,6 +44,17 @@ const LOST_CLAIM: &str = "concurrent update conflict";
 
 /// How many resumes of one actor in a row may lose the claim of a worker.
 const LOST_CLAIM_TRIES: u32 = 4;
+
+/// Substrate's `RESOURCE_EXHAUSTED` for a resume while each worker has an
+/// actor (`errNoWorkerRoom` in `workflow_resume.go`).
+const NO_ROOM: &str = "no worker has room for the actor";
+
+/// How long a start waits for a worker with room. One is free again when
+/// another sandbox stops or is deleted.
+const START_ROOM_WAIT: Duration = Duration::from_secs(120);
+
+/// The time between two resumes of a start that waits for room.
+const ROOM_POLL: Duration = Duration::from_secs(2);
 
 /// Driver entry point.
 #[derive(Clone)]
@@ -120,19 +132,21 @@ impl SubstrateComputeDriver {
     /// boots the actor and returns when each agent runs a part, or when an
     /// agent reported that a container has no child. A start with a report
     /// fails, and so does one whose launch the agents did not take. A
-    /// failure carries what an agent reported.
+    /// failure carries what an agent reported. The resume waits `room` for
+    /// a worker with room.
     async fn start(
         &self,
         actor: &ateapi::ObjectRef,
         read: &ateapi::Actor,
         launch: Launch,
+        room: Duration,
     ) -> Result<(), Status> {
         let name = &actor.name;
         let uid = read.metadata.as_ref().map_or("", |m| m.uid.as_str());
         let start = self.tickets.put(name, uid, launch).ok_or_else(|| {
             Status::aborted(format!("another start of actor {name} is under way"))
         })?;
-        self.send(actor, read, lifecycle::start(state_of(read)))
+        self.send(actor, read, lifecycle::start(state_of(read)), room)
             .await
             .map_err(|status| match self.tickets.failed(name, uid) {
                 Some(report) => Status::new(
@@ -180,25 +194,31 @@ impl SubstrateComputeDriver {
                 actor: Some(actor.clone()),
             })
             .await?;
-        self.send(actor, &read, lifecycle::stop(state_of(&read)))
-            .await
+        self.send(
+            actor,
+            &read,
+            lifecycle::stop(state_of(&read)),
+            Duration::ZERO,
+        )
+        .await
     }
 
     /// Send `calls` for the actor as `read` has it. Each call names the uid
     /// of the read, so it cannot reach a later actor of the name. A revert
     /// names the version too: RevertActor on an actor that runs again
     /// discards its state. A suspend ends with the snapshot in durable
-    /// storage.
+    /// storage. A resume waits `room` for a worker with room.
     async fn send(
         &self,
         actor: &ateapi::ObjectRef,
         read: &ateapi::Actor,
         calls: &[lifecycle::Call],
+        room: Duration,
     ) -> Result<(), Status> {
         let metadata = read.metadata.clone().unwrap_or_default();
         for call in calls {
             match call {
-                lifecycle::Call::Resume => self.resume(actor, &metadata.uid).await?,
+                lifecycle::Call::Resume => self.resume(actor, &metadata.uid, room).await?,
                 lifecycle::Call::Suspend => {
                     self.control
                         .suspend_actor(ateapi::SuspendActorRequest {
@@ -229,8 +249,16 @@ impl SubstrateComputeDriver {
 
     /// `ResumeActor` for the actor of `uid`. A resume that lost each claim
     /// of a worker goes again at once: Substrate waited between its claims.
-    async fn resume(&self, actor: &ateapi::ObjectRef, uid: &str) -> Result<(), Status> {
-        let mut lost = 0;
+    /// One that found no worker with room goes again each `ROOM_POLL`, until
+    /// `room` passed.
+    async fn resume(
+        &self,
+        actor: &ateapi::ObjectRef,
+        uid: &str,
+        room: Duration,
+    ) -> Result<(), Status> {
+        let began = tokio::time::Instant::now();
+        let (mut lost, mut full) = (0, 0);
         loop {
             let result = self
                 .control
@@ -259,6 +287,25 @@ impl SubstrateComputeDriver {
                             status.message()
                         )));
                     }
+                }
+                Err(status)
+                    if status.code() == tonic::Code::ResourceExhausted
+                        && status.message().contains(NO_ROOM)
+                        && !room.is_zero() =>
+                {
+                    full += 1;
+                    if began.elapsed() >= room {
+                        return Err(Status::resource_exhausted(format!(
+                            "{}; waited {} s in {full} resumes",
+                            status.message(),
+                            room.as_secs()
+                        )));
+                    }
+                    if full == 1 {
+                        tracing::info!(actor = actor.name, "a start waits for a worker with room");
+                    }
+                    lost = 0;
+                    tokio::time::sleep(ROOM_POLL).await;
                 }
                 result => return result,
             }
@@ -589,7 +636,10 @@ impl ComputeDriver for SubstrateComputeDriver {
             Err(status) => return Err(status),
         }
         let launch = self.plan(&actor, &sandbox, &launch_authentication)?;
-        self.start(&actor_ref, &actor, launch).await?;
+        // The gateway deletes a sandbox whose create failed, and a client
+        // reads Substrate's text: no wait for room.
+        self.start(&actor_ref, &actor, launch, Duration::ZERO)
+            .await?;
 
         Ok(Response::new(CreateSandboxResponse::default()))
     }
@@ -621,7 +671,8 @@ impl ComputeDriver for SubstrateComputeDriver {
             .put(&actor_name, &sandbox.name)
             .map_err(|e| registry_error(&actor_name, &e))?;
         let launch = self.plan(&read, sandbox, &req.launch_authentication)?;
-        self.start(&actor_ref, &read, launch).await?;
+        self.start(&actor_ref, &read, launch, START_ROOM_WAIT)
+            .await?;
         Ok(Response::new(StartSandboxResponse::default()))
     }
 

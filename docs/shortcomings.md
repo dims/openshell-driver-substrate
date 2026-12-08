@@ -105,7 +105,8 @@ needs a change upstream and what to fix first here.
    again. Known from the gateway's code only: a second start that finds
    Ready does nothing, and one that finds Provisioning is refused. The
    suspend frees the worker. When another actor
-   takes it in a full pool, the resume fails with `ResourceExhausted`, and
+   takes it in a full pool, the resume waits for room (item 7). When none
+   comes, it fails with `ResourceExhausted`, and
    the driver reports the sandbox that ran as Stopped.
 4. **A Substrate-side resume of a stopped sandbox gets no launch, and holds a
    worker for the probe time.** `kubectl-ate resume`, or a connection through
@@ -147,24 +148,28 @@ needs a change upstream and what to fix first here.
    no deadline. A report that the driver does not take (State 7). And a
    root phase that fails as root: the agent ends, with its reason in the
    worker pod log only.
-7. **No capacity handling, two retries.** `ResumeActor` returns
-   `ResourceExhausted` when no worker has room; `Aborted` comes back for a
-   concurrent operation or a guard that does not match. A `stop` reads the
-   actor and tries one more time after `Aborted`. A resume that lost each
-   claim of a worker to another actor (`Aborted`, `concurrent update
-   conflict`) goes again, four calls at most, and the failure then says the
-   count (`resume` in `src/driver.rs`). The
-   driver retries nothing else and does not queue. A `create` fails and the
-   gateway compensates with `delete_sandbox`; a `start` fails with that
-   error. After `ResourceExhausted` a sandbox whose actor has a snapshot
-   stays Stopped. Known from the code only: one whose actor has none (it
-   crashed before the first `stop`, and a `stop` reverted it) shows
-   Starting, and the gateway then takes a `start` and refuses a `stop`.
-   Item 11 has the case of `Aborted`. An actor has one start at a time: a
-   second `start_sandbox` fails with `Aborted` (`another start of actor
-   <name> is under way`) until the first returns (`src/driver.rs`). The gateway sends
-   the starts of one sandbox one after the other, so two `openshell sandbox
-   start` at the same time do not get that answer (item 3).
+7. **A start waits for room, a create does not, and nothing queues.**
+   `ResumeActor` returns `ResourceExhausted` (`no worker has room for the
+   actor`) while each worker has an actor. A `start` calls it again each
+   2 s for 120 s, then fails with that text, the time and the count
+   (`resume` in `src/driver.rs`). Starts that wait get a worker in no
+   order. What the gateway shows for a sandbox while its start waits is
+   not tested. A `create` that finds no room fails at once, and the gateway
+   compensates with `delete_sandbox`. After `ResourceExhausted` a sandbox
+   whose actor has a snapshot stays Stopped. Known from the code only: one
+   whose actor has none (it crashed before the first `stop`, and a `stop`
+   reverted it) shows Starting, and the gateway then takes a `start` and
+   refuses a `stop`. `Aborted` comes back for a concurrent operation or a
+   guard that does not match. A `stop` reads the actor and tries one more
+   time after `Aborted`. A resume that lost each claim of a worker to
+   another actor (`Aborted`, `concurrent update conflict`) goes again, four
+   calls at most, and the failure then says the count. The driver retries
+   nothing else. Item 11 has the other case of `Aborted`. An actor has one
+   start at a time: a second `start_sandbox` fails with `Aborted` (`another
+   start of actor <name> is under way`) until the first returns
+   (`src/driver.rs`). The gateway sends the starts of one sandbox one after
+   the other, so two `openshell sandbox start` at the same time do not get
+   that answer (item 3).
 8. **`stop` blocks on the upload.** `SuspendActor` runs with
    synchronous durability (`src/driver.rs`, `checkpoint`), so the RPC lasts as
    long as the snapshot takes to reach the object store, up to the 6 minutes

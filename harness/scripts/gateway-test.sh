@@ -225,15 +225,8 @@ wait_actor alice ACTOR_STATE_CRASHED 90 || fail "the actor did not crash"
 wait_phase alice Error 60 || fail "the gateway did not show Error"
 expect_turns bob 0 || fail "bob after alice's crash"
 os sandbox stop alice || fail "stop from Error"; wait_phase alice Stopped 60 || fail "stop phase after the crash"
-started='' err=''
-for ((i = 0; i < 45; i++)); do  # the replacement worker registers within seconds
-  if err=$(os sandbox start alice </dev/null 2>&1); then started=1; break; fi
-  # The CLI breaks its error text into lines of 80 characters, with a bar before each.
-  flat=$(tr -s '\n ' ' ' <<<"${err//│/}")
-  [[ $flat == *'no worker has room'* ]] || fail "start after the crash: $err"
-  sleep 2
-done
-[ -n "$started" ] || fail "no worker had room for the start after the crash: $err"
+# The replacement worker registers within seconds, and the driver waits for it.
+os sandbox start alice || fail "start after the crash"
 wait_phase alice Ready 180 || fail "start phase after the crash"
 chat alice "Back from the dead?" || fail chat; expect_turns alice 1 || fail status
 kubectl-ate get workers 2>/dev/null
