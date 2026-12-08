@@ -323,7 +323,9 @@ capability bounding set, becomes uid and gid 1000 with no group and no
 capability, sets `no_new_privs`, and enters the working directory. The
 template asks Substrate to start the sandbox container as root. One that
 does not start as root cannot do this: the agent starts no
-child there and reports it. The supervisor container has no root phase. It
+child there and reports it. It does the same when a step before the drop
+fails, after the drop. When the drop fails, the agent ends. The supervisor
+container has no root phase. It
 runs as the user of OpenShell's image, with no capability.
 
 Then both agents do the same thing (`agent/src/run.rs`). The life of an agent

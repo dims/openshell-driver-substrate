@@ -94,9 +94,11 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
     // SAFETY: the default action, and no handler.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     // Before the first thread: the phase changes the identity of one thread.
-    let not_root = match args.root.take().map(|phase| phase.run()) {
+    let no_phase = match args.root.take().map(|phase| phase.run()) {
         None | Some(Ok(())) => None,
-        Some(Err(failure @ Failure::NotRoot(_))) => Some(failure.to_string()),
+        Some(Err(failure @ (Failure::NotRoot(_) | Failure::Dropped(_)))) => {
+            Some(failure.to_string())
+        }
         Some(Err(failure @ Failure::AsRoot(_))) => {
             return Err(io::Error::other(failure.to_string()));
         }
@@ -120,9 +122,9 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
         actor,
         passes,
     };
-    let report = match not_root {
+    let report = match no_phase {
         None => agent.part(),
-        // The process was never root and can start no child.
+        // The container is not as the phase makes it: no child.
         Some(text) => Some((None, text)),
     };
     let report = report.map(|(generation, text)| {

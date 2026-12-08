@@ -149,8 +149,9 @@ needs a change upstream and what to fix first here.
    and leave the actor `CRASHED`. A supervisor that neither ends nor
    listens: the agent of the sandbox container waits for the address with
    no deadline. A report that the driver does not take (State 7). And a
-   root phase that fails as root: the agent ends, with its reason in the
-   worker pod log only.
+   root phase whose drop fails: the agent ends as root, with its reason in
+   the worker pod log only. Another step of the root phase that fails is a
+   report, which the agent sends after the drop (`agent/src/rootphase.rs`).
 7. **A start waits for room, a create does not, and nothing queues.**
    `ResumeActor` returns `ResourceExhausted` (`no worker has room for the
    actor`) while each worker has an actor. A `start` calls it again each

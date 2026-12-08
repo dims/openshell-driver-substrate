@@ -46,7 +46,9 @@ pub enum Failure {
     /// Substrate that does not know the field starts a container as the
     /// `USER` of its image, and gives another user than root no capability.
     NotRoot(u32),
-    /// A step failed while the process was root.
+    /// A step failed, and the process is the workload's identity.
+    Dropped(io::Error),
+    /// The drop failed: the process is root.
     AsRoot(io::Error),
 }
 
@@ -57,7 +59,7 @@ impl std::fmt::Display for Failure {
                 f,
                 "the container starts as uid {uid}: Substrate did not apply the template's run_as_user"
             ),
-            Self::AsRoot(e) => write!(f, "the root phase: {e}"),
+            Self::Dropped(e) | Self::AsRoot(e) => write!(f, "the root phase: {e}"),
         }
     }
 }
@@ -72,20 +74,40 @@ impl RootPhase {
         if euid != 0 {
             return Err(Failure::NotRoot(euid));
         }
-        self.as_root().map_err(Failure::AsRoot)
+        let prepared = self.prepare();
+        let dropped = drop_to(self.uid, self.gid);
+        ended(prepared, dropped, || {
+            std::env::set_current_dir(&self.workdir)
+        })
     }
 
-    fn as_root(&self) -> io::Result<()> {
+    /// The steps that need root.
+    fn prepare(&self) -> io::Result<()> {
         write_resolver(&self.resolver, &self.nameserver)?;
         if let Some(parent) = self.private.parent() {
             fs::create_dir_all(parent)?;
         }
         own_dir(&self.private, 0o700, self.uid, self.gid)?;
         own_dir(&self.public, 0o755, self.uid, self.gid)?;
-        own_dir(&self.workdir, 0o755, self.uid, self.gid)?;
-        drop_to(self.uid, self.gid)?;
-        std::env::set_current_dir(&self.workdir)
+        own_dir(&self.workdir, 0o755, self.uid, self.gid)
     }
+}
+
+/// The result of the phase from its steps: `prepared` as root, `dropped`,
+/// and `enter` as the workload's identity. The drop runs after a failed
+/// step too, so the process can say what failed to the driver.
+fn ended(
+    prepared: io::Result<()>,
+    dropped: io::Result<()>,
+    enter: impl FnOnce() -> io::Result<()>,
+) -> Result<(), Failure> {
+    if let Err(e) = dropped {
+        return Err(Failure::AsRoot(match prepared {
+            Ok(()) => e,
+            Err(first) => io::Error::other(format!("{first}; then the drop: {e}")),
+        }));
+    }
+    prepared.and_then(|()| enter()).map_err(Failure::Dropped)
 }
 
 /// A new file takes the place of `resolver`, so a link there is replaced
@@ -256,6 +278,37 @@ mod tests {
         std::os::unix::fs::symlink(&made, &link).unwrap();
         own_dir(&link, 0o700, uid, gid).unwrap_err();
         own_dir(&made.join("kept"), 0o700, uid, gid).unwrap_err();
+    }
+
+    #[test]
+    fn a_failed_step_is_a_report_after_the_drop_and_the_end_of_a_process_that_is_root() {
+        let failed = |text: &str| Err(io::Error::other(text.to_string()));
+        let text = |ended: Result<(), Failure>| {
+            let failure = ended.unwrap_err();
+            (matches!(failure, Failure::Dropped(_)), failure.to_string())
+        };
+        ended(Ok(()), Ok(()), || Ok(())).unwrap();
+        assert_eq!(
+            text(ended(failed("the chown"), Ok(()), || panic!("entered"))),
+            (true, "the root phase: the chown".to_string())
+        );
+        assert_eq!(
+            text(ended(Ok(()), Ok(()), || failed("the chdir"))),
+            (true, "the root phase: the chdir".to_string())
+        );
+        assert_eq!(
+            text(ended(Ok(()), failed("setresuid"), || panic!("entered"))),
+            (false, "the root phase: setresuid".to_string())
+        );
+        assert_eq!(
+            text(ended(failed("the chown"), failed("setresuid"), || {
+                panic!("entered")
+            })),
+            (
+                false,
+                "the root phase: the chown; then the drop: setresuid".to_string()
+            )
+        );
     }
 
     #[test]
