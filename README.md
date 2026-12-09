@@ -278,8 +278,8 @@ to a connection that the host opened comes in on a Docker bridge and is
 rejected. So the host cannot reach a published port, and the kind cluster,
 whose API server is one, is not made. `iptables -S INPUT` shows the
 chain: a host where its one line is `-P INPUT ACCEPT` does not have this
-fault. Accept those replies before `kind-up.sh`. The rules accept replies only, so a container still cannot
-open a connection to the host:
+fault. Accept those replies before `kind-up.sh`. The rules accept replies
+only, so a container still cannot open a connection to the host:
 
 ```sh
 iptables -I INPUT -i docker0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
@@ -494,7 +494,7 @@ and a lifecycle run with it.
 POOL_REPLICAS=5 harness/scripts/kind-up.sh    # step 1 again: it changes the pool only
 harness/conformance/build.sh      # the image the tests start their sandboxes from
 harness/scripts/gateway-up.sh     # again: that image is now the gateway's default image
-harness/scripts/conformance.sh    # about seven minutes
+harness/scripts/conformance.sh    # eight to ten minutes
 ```
 
 `conformance.sh` builds OpenShell's `openshell-conformance` program at the
