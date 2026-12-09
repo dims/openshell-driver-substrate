@@ -493,7 +493,9 @@ kind delete cluster && docker rm -f -v kind-registry && rm -rf "${WORK:-$HOME/op
 `-v` removes the volume with the registry's content. `policy.yaml`, the
 directory that `client-config.sh` wrote, Docker's images, build cache and
 `kind` network, the caches of Go, Cargo and `ate-setup` under `$HOME`,
-`$HOME/.kube/config`, and the tools and settings of `prep-host.sh` stay.
+`$HOME/.kube/config`, and the tools and settings of `prep-host.sh` stay. So
+does the mode 666 of the host's `/dev/kvm`, until a reboot: Substrate's kind
+setup sets it through the bind mount of the node.
 
 `harness/scripts/rerun-all.sh` does that teardown and then steps 1 to 4 in
 one run. Each step must leave its evidence line in `$WORK/logs`, and the last
