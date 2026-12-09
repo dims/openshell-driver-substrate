@@ -73,8 +73,13 @@ if kubectl -n ate-system get deploy ate-api-server >/dev/null 2>&1; then
   echo "present, installed from $installed"
   [[ $(git rev-parse HEAD) == "${installed:-unknown}"* ]] || fail "this checkout is $REV: kind delete cluster to reinstall"
 else
+  # The pool of an API server follows the CPUs of the host, and the install's
+  # Postgres takes 100 connections for the two servers.
+  api_pool=$(nproc)
+  ((api_pool <= 40)) || api_pool=40
   go run ./cmd/ate-setup --kind --credential-provider='{"name":"k8s.io"}' deploy ate-system \
-    --sandbox-classes=microvm --ingress-allowed-spiffe-ids="$INGRESS_CLIENT_ID" > "$LOGS/install.log" 2>&1 ||
+    --sandbox-classes=microvm --ingress-allowed-spiffe-ids="$INGRESS_CLIENT_ID" \
+    --ateapi-postgres-pool-max-conns="$api_pool" > "$LOGS/install.log" 2>&1 ||
     { tail -30 "$LOGS/install.log"; fail "ate-setup deploy ate-system"; }
   echo "$REV" > "$WORK/installed-rev"
 fi

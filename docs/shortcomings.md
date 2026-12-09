@@ -576,8 +576,11 @@ needs a change upstream and what to fix first here.
   on activation only and cannot say that an activation failed, no value of its
   own for an actor and no template value that a `viewer` cannot read, so each
   sandbox has the same agent keys and a reader of a template has them
-  (Security 2), and an egress that verifies an `https` origin against the
-  public roots only, so no in-cluster service can sit behind an `https` rule.
+  (Security 2), an egress that verifies an `https` origin against the
+  public roots only, so no in-cluster service can sit behind an `https` rule,
+  and an API server whose Postgres pool grows with the CPUs of the host while
+  the bundled Postgres takes 100 connections (`kind-up.sh` sets the pool to
+  40 at most).
 
 ## What to fix first
 

@@ -300,7 +300,8 @@ holds the clone,
 `bin/` and `logs/`), builds `kubectl-ate`, creates the kind cluster and its
 registry at `localhost:5001`, installs `ate-system` with the micro-VM class
 (`ate-setup --kind deploy ate-system --sandbox-classes=microvm`, with the
-bundled credential provider), and creates the pool of two micro-VM workers
+bundled credential provider and at most 40 Postgres connections for each
+API server), and creates the pool of two micro-VM workers
 and the atespace `ate-openshell-microvm`. Steps already done are skipped,
 except the pool: a rerun gives it the `POOL_REPLICAS` and the
 `WORKER_MEMORY` that are set, and a change of the memory replaces the
