@@ -22,8 +22,8 @@ needs a change upstream and what to fix first here.
    `run_as_group` is another number is refused at validate (`request` in
    `src/shape.rs`), the sandbox's own policy and a global policy alike. The
    name `sandbox` passes: it is the one name the gateway accepts. A sandbox
-   keeps the identity of its create in its template. Known from the code
-   only: after a change of `workload`, a start of an older sandbox fails,
+   keeps the identity of its create in its template. After a change of
+   `workload`, a start of an older sandbox fails with `ContainerExited`,
    because `openshell-sandbox` ends when the launch names another identity
    than its own (`sandbox identity does not match resolved workload` in the
    worker pod log). Delete such a sandbox and create it again.
