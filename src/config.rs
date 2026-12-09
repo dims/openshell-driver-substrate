@@ -34,7 +34,8 @@ pub struct Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workload {
-    /// Not 0: a workload does not run as root.
+    /// Not 0: a workload does not run as root. Not 4294967295, which
+    /// setresuid(2) reads as no change.
     pub uid: u32,
     pub gid: u32,
 }
@@ -203,6 +204,9 @@ pub fn parse(text: &str) -> Result<Config, String> {
     ] {
         if id == 0 {
             return Err(format!("{key} is 0: a workload does not run as root"));
+        }
+        if id == u32::MAX {
+            return Err(format!("{key} is {id}: the kernel reads it as no change"));
         }
     }
     let selector = &config.substrate.worker_selector;
@@ -445,6 +449,12 @@ pub(crate) mod tests {
                 "gid = 1001",
                 "gid = 0",
                 "workload.gid is 0",
+            ),
+            (
+                "a uid that the kernel reads as no change",
+                "uid = 1000",
+                "uid = 4294967295",
+                "workload.uid is 4294967295",
             ),
             (
                 "a workload with no gid",

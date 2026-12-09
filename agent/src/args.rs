@@ -67,10 +67,11 @@ impl Flags {
     }
 
     /// A uid or a gid of the workload. The drop of the root phase must
-    /// leave root.
+    /// leave root, and setresuid(2) reads 4294967295 as no change.
     fn identity(&mut self, name: &str) -> Result<u32, String> {
         match self.take(name)? {
             0 => Err(format!("{name} 0: the workload does not run as root")),
+            id @ u32::MAX => Err(format!("{name} {id}: the kernel reads it as no change")),
             id => Ok(id),
         }
     }
@@ -219,6 +220,11 @@ mod tests {
         assert_eq!(
             error(words("sandbox", &root)),
             "--uid 0: the workload does not run as root"
+        );
+        root[1] = "4294967295";
+        assert_eq!(
+            error(words("sandbox", &root)),
+            "--uid 4294967295: the kernel reads it as no change"
         );
         root[1] = "1000";
         root[3] = "0";
