@@ -7,7 +7,7 @@ harness to reproduce a working run.
 OpenShell's per-request sandbox becomes a Substrate actor, so it can be
 snapshotted and resumed. Stock OpenShell (`main` of 2026-12-03, commit
 `a043bc5bb`) runs on Substrate's **micro-VM** sandbox class (`main` of
-2026-12-05, commit `30ee07cfb`), with no patch to either project. The sandbox
+2026-12-09, commit `b5bb6d33a`), with no patch to either project. The sandbox
 container runs the image that the request names, and the supervisor container
 runs OpenShell's supervisor image, both unchanged. A stock
 `openshell-gateway` drives the driver over its socket: `openshell sandbox
