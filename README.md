@@ -256,8 +256,15 @@ installs Rust. It links `/usr/local/bin/cargo` and `rustc` to the Rust of the
 `HOME` that it runs with, so a run with another `HOME` moves the links.
 
 ```sh
+git clone https://github.com/dims/openshell-driver-substrate.git
+cd openshell-driver-substrate     # each command below runs from here
 harness/scripts/prep-host.sh      # packages, Docker, Go, kind, kubectl, Rust; idempotent
 ```
+
+`prep-host.sh` also raises two inotify limits for kind and keeps them in
+`/etc/sysctl.d/90-kind.conf`. Its `apt-get install` upgrades a package that
+it names when the host has an older one, and Ubuntu then restarts the
+services that use an upgraded library.
 
 A host firewall that drops forwarded traffic leaves the kind node with no
 egress, and the install then looks like a slow registry. `kind-up.sh` checks
@@ -269,8 +276,9 @@ A host firewall whose `INPUT` chain accepts the host's own interfaces only
 is another fault, and the hook is too late for it. The reply of a container
 to a connection that the host opened comes in on a Docker bridge and is
 rejected. So the host cannot reach a published port, and the kind cluster,
-whose API server is one, is not made. Accept those replies before
-`kind-up.sh`. The rules accept replies only, so a container still cannot
+whose API server is one, is not made. `iptables -S INPUT` shows the
+chain: a host where its one line is `-P INPUT ACCEPT` does not have this
+fault. Accept those replies before `kind-up.sh`. The rules accept replies only, so a container still cannot
 open a connection to the host:
 
 ```sh
@@ -301,6 +309,10 @@ Substrate commit: delete the cluster first. The install log is
 `POOL_REPLICAS` (the workers of the pool, 2 in a new pool), `WORKER_MEMORY`
 (the memory of a worker in whole gibibytes, `2Gi` in a new pool),
 `POST_KIND_HOOK`.
+
+In this step and the later ones `kubectl-ate` prints `Warning: no
+--token-file given`. The harness works as the shared identity of the
+install, so the warning is expected.
 
 Substrate, OpenShell and kata run unmodified. One gap stays: micro-VM
 containers run without `no_new_privileges`, and `SecurityContext` has no field
@@ -369,7 +381,7 @@ Then, with a port-forward to the gateway:
 
 ```sh
 kubectl -n ate-openshell-microvm port-forward svc/openshell-gateway 17670:17670 &
-export OPENSHELL_GATEWAY_ENDPOINT=https://127.0.0.1:17670 OPENSHELL_GATEWAY_INSECURE=1
+export OPENSHELL_GATEWAY_ENDPOINT=https://127.0.0.1:17670 OPENSHELL_GATEWAY_INSECURE=true
 . out/helpdesk.env
 MODEL_HOST=ollama.ate-openshell-microvm.svc.cluster.local MODEL_PORT=11434 \
   harness/scripts/render.sh examples/helpdesk/data.yaml.tmpl > policy.yaml
@@ -383,6 +395,10 @@ openshell sandbox stop alice           # the actor is checkpointed and its worke
 openshell sandbox start alice          # booted from its snapshot, new credentials, a new workload
 openshell sandbox delete alice
 ```
+
+The port-forward ends when the gateway pod restarts, which each run of
+`gateway-up.sh` and of `gateway-test.sh` causes. The scripts of steps 4 and
+5 open their own.
 
 Without a model endpoint the agent answers on its own. For a real model,
 `examples/helpdesk/model-up.sh` deploys Ollama in the atespace, and the create
@@ -463,6 +479,9 @@ To tear everything down:
 ```sh
 kind delete cluster && docker rm -f kind-registry && rm -rf "${WORK:-$HOME/openshell-substrate}" out
 ```
+
+`policy.yaml`, the directory that `client-config.sh` wrote, Docker's images,
+and the tools and settings of `prep-host.sh` stay.
 
 `harness/scripts/rerun-all.sh` does that teardown and then steps 1 to 4 in
 one run. Each step must leave its evidence line in `$WORK/logs`, and the last
