@@ -10,9 +10,9 @@
 //! image whose `/etc`, `/run` or `/` belongs to another user than root.
 //!
 //! The phase reads its arguments and the directory that the container starts
-//! in: it ends before the agent takes any input from the network. It follows
-//! no link and changes the owner of three directories at most, not of a
-//! tree. It runs before the agent starts a thread, because the capability
+//! in: it ends before the agent takes any input from the network. It changes
+//! the owner of three directories at most, not of a tree and not of what is
+//! behind a link. It runs before the agent starts a thread, because the capability
 //! calls change one thread.
 
 use std::ffi::OsString;

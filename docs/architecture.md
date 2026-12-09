@@ -145,7 +145,7 @@ The modules, each with one job. A module of rules does no I/O:
 | `jwt` | The actor that a token names, against the IdP's keys | Effects |
 | `endpoint` | The endpoint of the agents | Effects |
 | `substrate` | The `Control` client: `ActorReader` and `ActorWriter` | Effects |
-| `registry` | The gateway's name for each sandbox, on disk | Effects |
+| `registry` | The gateway's name for each sandbox and its workspace, on disk | Effects |
 | `driver` | The `ComputeDriver` service | Effects |
 | `watch` | The poll loop, which holds `ActorReader` only, and the notices of the driver and the endpoint to it | Effects |
 
@@ -202,8 +202,9 @@ reports, until its next start. So a `RESUMING` or `CRASHED` actor behind a
 stop shows as Stopped, and so does a `SUSPENDED` actor with no snapshot.
 
 The registry (`src/registry.rs`) holds the gateway's name for each sandbox
-and nothing else: one file for each actor under `state_dir/sandboxes`, synced
-to the disk before the call goes on. No file holds a secret.
+and the workspace of its first start, and nothing else: one file for each
+actor under `state_dir/sandboxes`, synced to the disk before the call goes
+on. No file holds a secret.
 
 ### Template synthesis, `src/shape.rs`
 
@@ -352,7 +353,11 @@ is one boot of its container:
   workload starts. The driver takes that directory by OpenShell's rule for
   the `WORKDIR` of an image (`workspace_root` in `src/plan.rs`), and puts it
   into the command of the supervisor (`--workdir`). A directory that the rule
-  refuses, such as `/etc` or one under `/proc`, is a report. So a question of the
+  refuses, such as `/etc` or one under `/proc`, is a report. So is a
+  directory of the driver in the container, such as `/.openshell`, and
+  another directory than the one of the sandbox's first start, which the
+  registry keeps: OpenShell lets the workload write its workspace, and the
+  workload can put a link in the place of its working directory. So a question of the
   supervisor's agent that comes first waits in the driver for the one of the
   sandbox container, for 2 s at most, and gets a `503` then
   (`src/endpoint.rs`).

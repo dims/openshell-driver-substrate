@@ -26,8 +26,8 @@ use wire::{File, Listen, Manifest};
 
 use crate::config::Workload;
 use crate::layout::{
-    ACTOR_UID_FILE, CONTROL_ADDRESS, IDENTITY_DIR, SANDBOX_BINARY, SANDBOX_DIR, SUPERVISOR_BINARY,
-    SUPERVISOR_DIR,
+    ACTOR_UID_FILE, AGENT_DIR, CONTROL_ADDRESS, IDENTITY_DIR, RUNTIME_DIR, SANDBOX_BINARY,
+    SANDBOX_DIR, SUPERVISOR_BINARY, SUPERVISOR_CA_DIR, SUPERVISOR_DIR,
 };
 use crate::shape::LISTEN_WAIT_SECS;
 
@@ -65,9 +65,21 @@ impl Launch {
 }
 
 /// The workspace of a sandbox whose workload starts in `workdir`, by
-/// OpenShell's rule for the working directory of an image.
+/// OpenShell's rule for the working directory of an image. OpenShell lets
+/// the workload write its workspace, so a directory of the driver in the
+/// sandbox container is none, and no directory around one.
 pub fn workspace_root(workdir: &str) -> Result<String, String> {
-    openshell_core::driver_mounts::resolve_oci_workspace_root(workdir)
+    let root = openshell_core::driver_mounts::resolve_oci_workspace_root(workdir)?;
+    for own in [
+        SANDBOX_DIR,
+        RUNTIME_DIR,
+        SUPERVISOR_CA_DIR,
+        AGENT_DIR,
+        IDENTITY_DIR,
+    ] {
+        openshell_core::driver_mounts::validate_workspace_control_path(&root, own)?;
+    }
+    Ok(root)
 }
 
 /// The actor UID as the identity volume writes it in the sandbox container.
@@ -588,8 +600,20 @@ pub(crate) mod tests {
             workspace_root(crate::layout::WORKDIR).unwrap(),
             crate::layout::WORKDIR
         );
-        for refused in ["app", "/app/../etc", "/proc/1", "/dev"] {
+        for refused in ["app", "/app/../etc", "/proc/1", "/dev", "/run", "/opt"] {
             assert!(workspace_root(refused).is_err(), "{refused}");
+        }
+        // The directories of the driver, one in one and one around one.
+        for own in [
+            SANDBOX_DIR,
+            RUNTIME_DIR,
+            SUPERVISOR_CA_DIR,
+            AGENT_DIR,
+            IDENTITY_DIR,
+            "/.openshell/channel/sandbox/keys",
+            "/.openshell",
+        ] {
+            assert!(workspace_root(own).is_err(), "{own}");
         }
     }
 

@@ -163,7 +163,7 @@ runs for one launch), `tickets.rs` (the launch of each start under way, and
 what the agents reported), `endpoint.rs` (the endpoint of the agents),
 `config.rs` (the configuration file), `substrate.rs` (the `Control` client),
 `watch.rs` (the poll loop), `registry.rs` (the gateway's name for each
-sandbox), `main.rs` (the servers). The
+sandbox and its workspace), `main.rs` (the servers). The
 [architecture](docs/architecture.md#openshell-driver-substrate-this-repository)
 lists every module.
 

@@ -39,7 +39,13 @@ needs a change upstream and what to fix first here.
    OpenShell such as `/opt/openshell`, and one that holds such a directory
    (`/opt`, `/etc`, `/run`, `/var`): the start fails with the reason. A
    `WORKDIR` that is a link counts as
-   the directory behind the link. Only an image with no `WORKDIR`, or with
+   the directory behind the link. The driver also refuses its own
+   directories in the container (`/.openshell/runtime`,
+   `/.openshell/channel/sandbox`, `/opt/openshell-substrate`, `/run/ate`,
+   `/run/openshell-supervisor-ca`) and a directory around one. It keeps the
+   directory of a sandbox's first start, and a later start in another one
+   fails with the reason: the workload can put a link in the place of its
+   working directory. Only an image with no `WORKDIR`, or with
    `/`, gets `/sandbox`, which the agent makes for the workload.
 3. **Two OpenShell images that nothing compares.** The supervisor container
    runs `images.supervisor`, and the sandbox container gets
@@ -266,7 +272,8 @@ needs a change upstream and what to fix first here.
 
 ## State and recovery
 
-1. **The registry is one replica's.** The gateway's name for each sandbox is
+1. **The registry is one replica's.** The gateway's name for each sandbox,
+   with the workspace of its first start, is
    a file under `state_dir/sandboxes`, read when the driver starts
    (`src/registry.rs`); a second replica would not see a name that the first
    one writes after that.

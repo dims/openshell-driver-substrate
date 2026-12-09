@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! What the driver keeps about each sandbox: the gateway's name for it. One
-//! file for each actor, written through to the disk before a call returns,
-//! so a driver restart and a host crash keep them. No file holds a secret.
+//! What the driver keeps about each sandbox: the gateway's name for it and
+//! the workspace of its first start. One file for each actor, written
+//! through to the disk before a call returns, so a driver restart and a
+//! host crash keep them. No file holds a secret.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -17,18 +18,21 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize)]
 struct Entry {
     name: String,
+    /// None before the first start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workdir: Option<String>,
 }
 
 pub struct Registry {
     dir: PathBuf,
     /// By actor.
-    names: Mutex<HashMap<String, String>>,
+    entries: Mutex<HashMap<String, Entry>>,
 }
 
 impl Registry {
     pub fn open(dir: PathBuf) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
-        let mut names = HashMap::new();
+        let mut entries = HashMap::new();
         for file in std::fs::read_dir(&dir)? {
             let path = file?.path();
             let Some(actor) = path
@@ -44,11 +48,11 @@ impl Registry {
                     format!("{}: {e}", path.display()),
                 )
             })?;
-            names.insert(actor.to_string(), entry.name);
+            entries.insert(actor.to_string(), entry);
         }
         Ok(Self {
             dir,
-            names: Mutex::new(names),
+            entries: Mutex::new(entries),
         })
     }
 
@@ -63,12 +67,39 @@ impl Registry {
                 format!("{actor:?} is not a file name"),
             ));
         }
-        let mut names = self.lock();
-        if names.get(actor).map(String::as_str) != Some(name) {
-            write_through(&self.dir, actor, name)?;
-            names.insert(actor.to_string(), name.to_string());
-        }
+        let mut entries = self.lock();
+        let workdir = match entries.get(actor) {
+            Some(entry) if entry.name == name => return Ok(()),
+            Some(entry) => entry.workdir.clone(),
+            None => None,
+        };
+        let entry = Entry {
+            name: name.to_string(),
+            workdir,
+        };
+        write_through(&self.dir, actor, &entry)?;
+        entries.insert(actor.to_string(), entry);
         Ok(())
+    }
+
+    /// The workspace of the sandbox that `actor` runs is `workdir` from its
+    /// first start on. False when an earlier start had another one, and
+    /// for an actor that runs no sandbox of this driver.
+    pub fn keep_workdir(&self, actor: &str, workdir: &str) -> std::io::Result<bool> {
+        let mut entries = self.lock();
+        let Some(entry) = entries.get(actor) else {
+            return Ok(false);
+        };
+        if let Some(first) = &entry.workdir {
+            return Ok(first == workdir);
+        }
+        let entry = Entry {
+            name: entry.name.clone(),
+            workdir: Some(workdir.to_string()),
+        };
+        write_through(&self.dir, actor, &entry)?;
+        entries.insert(actor.to_string(), entry);
+        Ok(true)
     }
 
     /// True for an actor that runs a sandbox of this driver.
@@ -78,25 +109,25 @@ impl Registry {
     }
 
     pub fn remove(&self, actor: &str) -> std::io::Result<()> {
-        let mut names = self.lock();
-        if names.contains_key(actor) {
+        let mut entries = self.lock();
+        if entries.contains_key(actor) {
             remove_through(&self.dir, actor)?;
-            names.remove(actor);
+            entries.remove(actor);
         }
         Ok(())
     }
 
     /// Remove every entry whose actor is not in `live`; the actors removed.
     pub fn sweep(&self, live: &HashSet<String>) -> std::io::Result<Vec<String>> {
-        let mut names = self.lock();
-        let gone: Vec<String> = names
+        let mut entries = self.lock();
+        let gone: Vec<String> = entries
             .keys()
             .filter(|actor| !live.contains(*actor))
             .cloned()
             .collect();
         for actor in &gone {
             remove_through(&self.dir, actor)?;
-            names.remove(actor);
+            entries.remove(actor);
         }
         Ok(gone)
     }
@@ -106,23 +137,20 @@ impl Registry {
     pub fn names(&self) -> HashMap<String, String> {
         self.lock()
             .iter()
-            .filter(|(_, name)| !name.is_empty())
-            .map(|(actor, name)| (actor.clone(), name.clone()))
+            .filter(|(_, entry)| !entry.name.is_empty())
+            .map(|(actor, entry)| (actor.clone(), entry.name.clone()))
             .collect()
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, String>> {
-        self.names.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-fn write_through(dir: &Path, actor: &str, name: &str) -> std::io::Result<()> {
-    let entry = Entry {
-        name: name.to_string(),
-    };
+fn write_through(dir: &Path, actor: &str, entry: &Entry) -> std::io::Result<()> {
     let tmp = dir.join(format!("{actor}.json.tmp"));
     let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(&serde_json::to_vec(&entry)?)?;
+    file.write_all(&serde_json::to_vec(entry)?)?;
     file.sync_all()?;
     std::fs::rename(&tmp, dir.join(format!("{actor}.json")))?;
     std::fs::File::open(dir)?.sync_all()
@@ -175,6 +203,30 @@ mod tests {
         let registry = open();
         assert_eq!(registry.names(), names(&[("a1", "alice"), ("a2", "carol")]));
         assert!(!registry.holds("a3"));
+    }
+
+    #[test]
+    fn the_workspace_of_the_first_start_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Registry::open(dir.path().to_path_buf()).unwrap();
+
+        let registry = open();
+        assert!(!registry.keep_workdir("a1", "/app").unwrap());
+        registry.put("a1", "alice").unwrap();
+        assert!(registry.keep_workdir("a1", "/app").unwrap());
+        assert!(registry.keep_workdir("a1", "/app").unwrap());
+        assert!(!registry.keep_workdir("a1", "/data").unwrap());
+        // A later start gives a new name.
+        registry.put("a1", "carol").unwrap();
+        // A file of a driver that kept the name only.
+        std::fs::write(dir.path().join("a2.json"), br#"{"name":"bob"}"#).unwrap();
+
+        let registry = open();
+        assert!(!registry.keep_workdir("a1", "/data").unwrap());
+        assert!(registry.keep_workdir("a1", "/app").unwrap());
+        assert!(registry.keep_workdir("a2", "/srv").unwrap());
+        assert!(!registry.keep_workdir("a2", "/app").unwrap());
+        assert_eq!(registry.names(), names(&[("a1", "carol"), ("a2", "bob")]));
     }
 
     #[test]

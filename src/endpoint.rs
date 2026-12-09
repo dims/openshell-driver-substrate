@@ -142,13 +142,17 @@ impl Endpoint {
         }
         match request {
             Ok(Request::Ask { key, workdir }) => {
-                let workdir = workdir.as_deref().map(plan::workspace_root).transpose();
+                let workdir = workdir
+                    .as_deref()
+                    .filter(|_| role == Role::Sandbox)
+                    .map(|dir| self.workspace(name, dir))
+                    .transpose();
                 let workdir = workdir.map_err(|why| {
                     let text = format!("the {} container: {why}", role.name());
                     self.report(name, &uid, None, &text);
                     (
                         StatusCode::CONFLICT,
-                        "OpenShell refuses the working directory of the container",
+                        "the working directory of the container is no workspace",
                     )
                 })?;
                 let until = tokio::time::Instant::now() + HOLD;
@@ -180,6 +184,23 @@ impl Endpoint {
                     "the request is no message of this version",
                 ))
             }
+        }
+    }
+
+    /// The workspace of the sandbox `name`, whose container starts in `dir`.
+    /// Each start has the workspace of the first one: the workload can put
+    /// a link in the place of its working directory, and the next start
+    /// would take the directory behind the link.
+    fn workspace(&self, name: &str, dir: &str) -> Result<String, String> {
+        let root = plan::workspace_root(dir)?;
+        match self.registry.keep_workdir(name, &root) {
+            Ok(true) => Ok(root),
+            Ok(false) => Err(format!(
+                "the working directory '{root}' is not the one of the first start"
+            )),
+            Err(err) => Err(format!(
+                "the driver did not keep the working directory: {err}"
+            )),
         }
     }
 
@@ -576,7 +597,7 @@ mod tests {
 
         // A directory that OpenShell takes as no workspace ends the start.
         drop(start);
-        let _start = fixture.tickets.put("alice", "u1", launch("g2")).unwrap();
+        let start = fixture.tickets.put("alice", "u1", launch("g2")).unwrap();
         let began = tokio::time::Instant::now();
         let supervisor = fixture.ask(Role::Supervisor);
         tokio::pin!(supervisor);
@@ -584,11 +605,11 @@ mod tests {
         assert!(waits.is_err(), "{waits:?}");
         let refused = (
             StatusCode::CONFLICT,
-            "OpenShell refuses the working directory of the container".to_string(),
+            "the working directory of the container is no workspace".to_string(),
         );
         assert_eq!(
             fixture.ask_in(Role::Sandbox, Some("/proc/1")).await,
-            Err(refused)
+            Err(refused.clone())
         );
         assert_eq!(
             fixture.tickets.failed("alice", "u1").unwrap(),
@@ -600,6 +621,18 @@ mod tests {
         );
         assert_eq!(supervisor.await, Err(over));
         assert!(began.elapsed() < HOLD);
+
+        // So does another directory than the one of the first start.
+        drop(start);
+        let _start = fixture.tickets.put("alice", "u1", launch("g3")).unwrap();
+        assert_eq!(
+            fixture.ask_in(Role::Sandbox, Some("/srv")).await,
+            Err(refused)
+        );
+        assert_eq!(
+            fixture.tickets.failed("alice", "u1").unwrap(),
+            "the sandbox container: the working directory '/srv' is not the one of the first start"
+        );
     }
 
     #[tokio::test]
