@@ -264,7 +264,8 @@ harness/scripts/prep-host.sh      # packages, Docker, Go, kind, kubectl, Rust; i
 `prep-host.sh` also raises two inotify limits for kind and keeps them in
 `/etc/sysctl.d/90-kind.conf`. Its `apt-get install` upgrades a package that
 it names when the host has an older one, and Ubuntu then restarts the
-services that use an upgraded library.
+services that use an upgraded library. On a new image these can be many,
+with `ssh` and the network services among them.
 
 A host firewall that drops forwarded traffic leaves the kind node with no
 egress, and the install then looks like a slow registry. `kind-up.sh` checks
@@ -289,7 +290,7 @@ iptables -I INPUT -i br-+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 ### 1. Substrate on kind
 
 ```sh
-harness/scripts/kind-up.sh
+harness/scripts/kind-up.sh        # a first run takes about nine minutes
 export PATH=${WORK:-$HOME/openshell-substrate}/bin:$PATH   # kubectl-ate, ahead of any older copy
 ```
 
@@ -304,8 +305,10 @@ and the atespace `ate-openshell-microvm`. Steps already done are skipped,
 except the pool: a rerun gives it the `POOL_REPLICAS` and the
 `WORKER_MEMORY` that are set, and a change of the memory replaces the
 workers. A rerun fails on a cluster that has the install of another
-Substrate commit: delete the cluster first. The install log is
-`$WORK/logs/install.log`. Knobs: `WORK`, `SUBSTRATE_REF`, `ATESPACE`,
+Substrate commit: delete the cluster first. The `ate-system` phase prints
+nothing for most of the run, and its progress is in
+`$WORK/logs/install.log`. The last lines are `workers: 2 active` and
+`== <time> done`. Knobs: `WORK`, `SUBSTRATE_REF`, `ATESPACE`,
 `POOL_REPLICAS` (the workers of the pool, 2 in a new pool), `WORKER_MEMORY`
 (the memory of a worker in whole gibibytes, `2Gi` in a new pool),
 `POST_KIND_HOOK`.
@@ -333,7 +336,7 @@ tag, so the digest comes from the registry. Knob: `REGISTRY` (default
 ### 3. The gateway and the driver
 
 ```sh
-harness/scripts/gateway-up.sh     # the first run builds the openshell CLI: about three minutes
+harness/scripts/gateway-up.sh     # a first run takes about six minutes; three of them build the openshell CLI
 ```
 
 This puts OpenShell's `openshell-gateway` image and this driver in one pod
@@ -389,16 +392,19 @@ openshell sandbox create --name alice --from "$SANDBOX_IMAGE" --policy policy.ya
   -- python3 /opt/helpdesk/agent.py
 openshell sandbox get alice            # Ready in a few seconds: the micro-VM boots, then the two OpenShell processes start
 openshell sandbox exec alice -- python3 /opt/helpdesk/agent.py chat "my database is timing out"
-openshell sandbox exec alice -- python3 /opt/helpdesk/agent.py status      # turns: 1
+openshell sandbox exec alice -- python3 /opt/helpdesk/agent.py status      # "turns": 1
 openshell logs alice
 openshell sandbox stop alice           # the actor is checkpointed and its worker freed
 openshell sandbox start alice          # booted from its snapshot, new credentials, a new workload
 openshell sandbox delete alice
 ```
 
+With `OPENSHELL_GATEWAY_INSECURE=true` each `openshell` command warns that
+TLS certificate verification is disabled: the harness CA is self-signed.
+
 The port-forward ends when the gateway pod restarts, which each run of
 `gateway-up.sh` and of `gateway-test.sh` causes. The scripts of steps 4 and
-5 open their own.
+5 open their own, and use this one while it listens on the port.
 
 Without a model endpoint the agent answers on its own. For a real model,
 `examples/helpdesk/model-up.sh` deploys Ollama in the atespace, and the create
@@ -430,8 +436,9 @@ env -u OPENSHELL_GATEWAY_ENDPOINT -u OPENSHELL_GATEWAY_INSECURE XDG_CONFIG_HOME=
 
 The directory holds the harness CA and a client pair from it, under the
 gateway name `substrate`. The CLI reads the pair for an https endpoint; the
-gateway asks for none. The script ends with a `gateway info` through the
-directory, and it fails when nothing listens on the port. Knobs: `WORK`,
+gateway asks for none. The script checks the directory with a `gateway info`
+through it, which prints nothing, and it fails when nothing listens on the
+port. Knobs: `WORK`,
 `GATEWAY_LOCAL_PORT`, `GATEWAY_NAME`, and the directory as the one argument
 (default `$WORK/client-config`).
 
@@ -443,6 +450,9 @@ harness/scripts/soak.sh 10         # the same, ten times in a row
 harness/scripts/pool-test.sh       # about three minutes
 harness/scripts/image-test.sh      # less than a minute
 ```
+
+The last line of a pass is `GATEWAY_TEST_EXIT=0`, `SOAK_PASS 10 of 10` with
+the directory of the logs, `POOL_TEST_EXIT=0` and `IMAGE_TEST_EXIT=0`.
 
 `gateway-test.sh` drives two sandboxes through the gateway: create to Ready,
 exec and logs, the egress allow-list, a chat, a refused suspend, stop and
