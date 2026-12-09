@@ -176,7 +176,8 @@ needs a change upstream and what to fix first here.
    interactive `sandbox create`. Nothing starts a
    child again before the next start: `stop`, then `start`. The report is
    in the driver's memory: after a driver restart the sandbox shows Ready
-   until the agent repeats the report, 30 s later at most. The end of the
+   until the agent repeats the report, 30 s later at most, and that repeat
+   is a `NoChild` event again. The end of the
    workload's main process is OpenShell's own report: the supervisor tells
    the gateway, which shows Error (`MainProcessFailed`) in a few seconds, and
    both OpenShell processes stay. The recovery is the same.
@@ -197,11 +198,15 @@ needs a change upstream and what to fix first here.
    says so, the actor runs with no child in a container and holds its
    worker until a `stop` or a `delete`, and the gateway shows Error. The
    way out is then `stop`, then `start`. A supervisor that neither ends
-   nor listens is a report after 60 s: the agent of the sandbox container
-   waits that long for the address (`LISTEN_WAIT_SECS` in `src/shape.rs`).
-   Two failures still take the whole probe timeout, 120 s after the
-   activation began (`PROBE_TIMEOUT_SECS` in `src/shape.rs`), and leave the
-   actor `CRASHED`. A report that the driver does not take (State 7). And a
+   nor listens is a report after 60 s, and so is one that needs more time
+   to listen: the agent of the sandbox container waits that long for the
+   address, from the time that it has its part of the launch
+   (`LISTEN_WAIT_SECS` in `src/shape.rs`). Three failures still take the
+   whole probe timeout, 120 s after the activation began
+   (`PROBE_TIMEOUT_SECS` in `src/shape.rs`), and leave the actor `CRASHED`.
+   A report that the driver does not take (State 7). A supervisor that
+   does not listen, when that agent got its part more than 60 s after the
+   activation began. And a
    root phase whose drop fails: the agent ends as root, with its reason in
    the worker pod log only. Another step of the root phase that fails is a
    report, which the agent sends after the drop (`agent/src/rootphase.rs`).
