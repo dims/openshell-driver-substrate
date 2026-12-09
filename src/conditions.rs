@@ -97,8 +97,9 @@ fn condition(r#type: &str, status: &str, reason: &str, message: &str) -> DriverC
 ///
 /// `failed` is the report of an agent: a container of the actor has no
 /// child. The actor still runs, so Substrate's state does not show it. It
-/// is an Error too, and the next start runs a new child. The report of a
-/// supervisor that refused the working directory has OpenShell's reason.
+/// is an Error too, and the next start runs a new child. For a running
+/// actor, the report of a supervisor that refused the working directory has
+/// OpenShell's reason.
 ///
 /// A suspended actor that has a snapshot is Stopped, whoever suspended it:
 /// its next resume is a boot, and the agents get a launch from a start of

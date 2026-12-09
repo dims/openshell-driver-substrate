@@ -33,14 +33,16 @@ needs a change upstream and what to fix first here.
    to the driver, and the supervisor gets it as the working directory
    (`agent/src/rootphase.rs`, `src/tickets.rs`). As in OpenShell's Docker
    driver, nothing changes the owner of that directory. The supervisor ends
-   with status 78 for one that the workload's identity cannot enter and
-   write. The driver then reports the sandbox with OpenShell's reason and
-   text for that status, as OpenShell's Docker driver does
-   (`WorkspaceValidationFailed`, `src/endpoint.rs`, `src/conditions.rs`).
-   OpenShell examines the directory when its two processes run, and the
-   driver's `create_sandbox` has usually passed by then: the gateway shows
-   Error and keeps the sandbox, and the actor holds its worker until a
-   `stop` or a `delete` (Lifecycle 5, `harness/scripts/image-test.sh`). The
+   with status 78 for one that the workload's identity cannot use, such as
+   one that it cannot enter or write. The driver then reports the sandbox
+   with OpenShell's reason and text for that status, as OpenShell's Docker
+   driver does (`WorkspaceValidationFailed`, `src/endpoint.rs`,
+   `src/conditions.rs`). OpenShell examines the directory when its two
+   processes run, and the driver's `create_sandbox` has usually passed by
+   then: the gateway shows Error and keeps the sandbox, and the actor holds
+   its worker until a `stop` or a `delete` (Lifecycle 5,
+   `harness/scripts/image-test.sh`). When the report comes before the start
+   ends, the start fails with that text (Lifecycle 6). The
    driver takes the directory by OpenShell's rule
    (`resolve_oci_workspace_root`), which
    refuses a directory under `/proc`, `/sys`, `/dev` or a directory of
@@ -177,8 +179,10 @@ needs a change upstream and what to fix first here.
    `openshell sandbox start`.
 5. **A dead supervisor or sandbox is reported, not restarted.** When the
    child of a container ends, its agent tells the driver, and the driver
-   reports the sandbox as not ready with the agent's text (`agent/src/run.rs`,
-   `src/conditions.rs`), which the gateway shows as Error. The watch sends
+   reports the sandbox as not ready with the agent's text, or with
+   OpenShell's text for a `WORKDIR` that the supervisor refused
+   (`agent/src/run.rs`, `src/endpoint.rs`, `src/conditions.rs`), which the
+   gateway shows as Error. The watch sends
    the first report since a start as the platform event `NoChild`. The CLI
    at the pin shows such an event only in the progress display of an
    interactive `sandbox create`. Nothing starts a

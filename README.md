@@ -394,7 +394,8 @@ uid and gid of the configuration (1000 by default) before it starts
 `WORKDIR` of the image. The image keeps that directory as it is, so that
 identity must be able to write it. When it cannot, the supervisor ends, and
 the sandbox shows Error with OpenShell's reason `WorkspaceValidationFailed`.
-An image with no `WORKDIR`,
+A supervisor that ends before the start does fails the create with
+OpenShell's text for that reason. An image with no `WORKDIR`,
 or with `/`, gets `/sandbox`, which the agent makes for the workload.
 
 `OPENSHELL_GATEWAY_INSECURE` is for a person at a shell. A tool that calls
@@ -448,7 +449,8 @@ Substrate's text, the time and the count.
 directory belongs to uid 1000, as after a tool gave a root image to another
 user: its sandbox reaches Ready. The second has a `WORKDIR`: its workload
 works there. In the third the `WORKDIR` belongs to root: its sandbox shows
-Error with OpenShell's reason `WorkspaceValidationFailed`. In the fourth a
+Error with OpenShell's reason `WorkspaceValidationFailed`, or its create
+fails with OpenShell's text for it. In the fourth a
 file is at `/sandbox`: its create fails in seconds with the reason of the
 agent, and no actor stays.
 

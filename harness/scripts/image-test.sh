@@ -4,7 +4,8 @@
 # another user. Its sandbox must reach Ready and run as uid 1000. workdir: the
 # image has a WORKDIR. Its workload must work there. rootdir: the WORKDIR
 # belongs to root. Its sandbox must show Error with OpenShell's reason
-# WorkspaceValidationFailed. broken: a file is at
+# WorkspaceValidationFailed, or its create must fail with OpenShell's text
+# for it. broken: a file is at
 # /sandbox, so the root phase of the agent fails. Its create must fail with
 # the agent's text in less than a minute, and leave no actor. Needs
 # gateway-up.sh, examples/helpdesk/build.sh, docker, go and one free worker.
@@ -123,12 +124,17 @@ os sandbox delete workdir || fail "delete workdir"
 wait_no_actor 120 || fail "an actor stays after the delete of workdir"
 
 step "rootdir: the supervisor refuses a WORKDIR of root, and the sandbox shows OpenShell's reason"
-create rootdir "$rootdir" | flat | cut -c1-500; echo  # it fails when the gateway shows Error before Ready
-wait_phase rootdir Error 60 || fail "rootdir did not reach Error"
-out=$(phase rootdir); echo "$out"
-grep -q 'Ready=False WorkspaceValidationFailed' <<<"$out" || fail "rootdir does not show OpenShell's reason"
-os sandbox delete rootdir || fail "delete rootdir"  # the gateway keeps a sandbox whose create_sandbox passed
-wait_no_actor 120 || fail "an actor stays after the delete of rootdir"
+out=$(create rootdir "$rootdir" | flat)  # it fails when the gateway shows Error before Ready
+cut -c1-500 <<<"$out"
+if grep -q 'an agent reported: OCI WorkingDir is not usable by the sandbox identity' <<<"$out"; then
+  echo "the report came before the start ended: the create failed with OpenShell's text"
+else  # the usual order: create_sandbox passed, and the gateway keeps the sandbox
+  wait_phase rootdir Error 60 || fail "rootdir did not reach Error"
+  out=$(phase rootdir); echo "$out"
+  grep -q 'Ready=False WorkspaceValidationFailed' <<<"$out" || fail "rootdir does not show OpenShell's reason"
+  os sandbox delete rootdir || fail "delete rootdir"
+fi
+wait_no_actor 120 || fail "an actor stays after rootdir"
 
 step "broken: the root phase of the agent fails, and the create says why"
 began=$SECONDS
