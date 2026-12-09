@@ -17,7 +17,8 @@
 # its supervisor and sandbox images are mirrored into REGISTRY for this
 # platform only, so run this on the architecture the cluster runs),
 # OPENSHELL_CLI_DIR (a directory with the CLI tarball and
-# openshell-checksums-sha256.txt, in place of the download), MODEL_HOST and
+# openshell-checksums-sha256.txt, in place of the download of a release or
+# the build of a commit), MODEL_HOST and
 # MODEL_PORT (default the Ollama Service examples/helpdesk/model-up.sh deploys
 # in the atespace, 11434): a host the egress rules let a workload reach
 # besides the gateway and the driver, EGRESS_HOSTS (more such hosts, each as
@@ -58,7 +59,7 @@ step() { printf '\n== %s %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
 fail() { echo "FAILED: $*" >&2; exit 1; }
 
 step "tools"
-for t in docker kubectl kubectl-ate cargo go openssl curl python3; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
+for t in docker kubectl kubectl-ate cargo go git openssl curl python3; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
 printf -v egress '{ host = "%s", port = %s }' "$MODEL_HOST" "$MODEL_PORT"
 for entry in ${EGRESS_HOSTS:-}; do
   IFS=: read -r host port tls <<<"$entry"
@@ -76,29 +77,46 @@ export DEFAULT_IMAGE
 . "$REPO/harness/scripts/crane.sh"
 
 step "openshell CLI"
-# The CLI of a main build is in the rolling dev release, and only until the
-# next push to main replaces it: OPENSHELL_CLI_DIR names a saved copy.
-if [[ $OPENSHELL_VERSION =~ ^[0-9a-f]{40}$ ]]; then cli_release=dev; else cli_release=v$OPENSHELL_VERSION; fi
+main_build=''
+[[ ! $OPENSHELL_VERSION =~ ^[0-9a-f]{40}$ ]] || main_build=1
+is_version() {  # version text: of OPENSHELL_VERSION; a main build reports <next version>-dev.<n>+g<commit>
+  if [ -n "$main_build" ]; then [[ $1 == *"+g${OPENSHELL_VERSION:0:7}"* ]]; else [[ $1 == *" $OPENSHELL_VERSION" ]]; fi
+}
+# The copy of an earlier run with another OPENSHELL_VERSION.
+if [ -x "$WORK/bin/openshell" ] && ! is_version "$("$WORK/bin/openshell" --version)"; then rm -f "$WORK/bin/openshell"; fi
 if ! command -v openshell >/dev/null; then
-  arch=$(uname -m | sed -e 's/arm64/aarch64/')
-  tgz=openshell-${arch}-unknown-linux-musl.tar.gz
-  sums=openshell-checksums-sha256.txt
-  if [ -n "${OPENSHELL_CLI_DIR:-}" ]; then
-    cp "$OPENSHELL_CLI_DIR/$tgz" "$OPENSHELL_CLI_DIR/$sums" "$DIR/"
+  if [ -n "${OPENSHELL_CLI_DIR:-}" ] || [ -z "$main_build" ]; then
+    arch=$(uname -m | sed -e 's/arm64/aarch64/')
+    tgz=openshell-${arch}-unknown-linux-musl.tar.gz
+    sums=openshell-checksums-sha256.txt
+    if [ -n "${OPENSHELL_CLI_DIR:-}" ]; then
+      cp "$OPENSHELL_CLI_DIR/$tgz" "$OPENSHELL_CLI_DIR/$sums" "$DIR/"
+    else
+      base=https://github.com/ai-openshell/openshell/releases/download/v$OPENSHELL_VERSION
+      curl -fsSL -o "$DIR/$tgz" "$base/$tgz"
+      curl -fsSL -o "$DIR/$sums" "$base/$sums"
+    fi
+    grep " $tgz\$" "$DIR/$sums" | sed "s| .*| $DIR/$tgz|" | sha256sum -c --quiet -
+    tar -xzf "$DIR/$tgz" -C "$WORK/bin" --no-same-owner
+    find "$WORK/bin" -mindepth 2 -type f -name openshell -exec mv -f {} "$WORK/bin/openshell" \;
   else
-    base=https://github.com/ai-openshell/openshell/releases/download/$cli_release
-    curl -fsSL -o "$DIR/$tgz" "$base/$tgz"
-    curl -fsSL -o "$DIR/$sums" "$base/$sums"
+    # No release keeps the CLI of a main build: the rolling dev release has
+    # the CLI of the newest commit only. conformance.sh uses the same clone.
+    src=$WORK/openshell
+    echo "building the openshell CLI from source at ${OPENSHELL_VERSION:0:9}"
+    [ -d "$src/.git" ] || git clone -q https://github.com/ai-openshell/openshell.git "$src"
+    git -C "$src" cat-file -e "$OPENSHELL_VERSION^{commit}" 2>/dev/null || git -C "$src" fetch -q origin
+    git -C "$src" checkout -q --detach "$OPENSHELL_VERSION"
+    # A build for a target that the environment names writes to another place.
+    rm -f "$src/target/release/openshell"
+    cargo build -q --release --locked --manifest-path "$src/Cargo.toml" --target-dir "$src/target" -p openshell-cli --bin openshell \
+      > "$DIR/cli-build.log" 2>&1 || { tail -20 "$DIR/cli-build.log"; fail "the build of the openshell CLI"; }
+    cp "$src/target/release/openshell" "$WORK/bin/openshell"
   fi
-  grep " $tgz\$" "$DIR/$sums" | sed "s| .*| $DIR/$tgz|" | sha256sum -c --quiet -
-  tar -xzf "$DIR/$tgz" -C "$WORK/bin" --no-same-owner
-  find "$WORK/bin" -mindepth 2 -type f -name openshell -exec mv -f {} "$WORK/bin/openshell" \;
 fi
 cli=$(openshell --version)
 echo "$cli"
-# A main build reports <next version>-dev.<n>+g<commit>.
-if [ "$cli_release" = dev ]; then [[ $cli == *"+g${OPENSHELL_VERSION:0:7}"* ]]; else [[ $cli == *" $OPENSHELL_VERSION" ]]; fi ||
-  fail "the openshell CLI on PATH is not $OPENSHELL_VERSION"
+is_version "$cli" || fail "the openshell CLI on PATH is not $OPENSHELL_VERSION"
 
 step "driver image"
 # build.rs reads the proto from this clone, which kind-up.sh made.

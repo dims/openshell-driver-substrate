@@ -321,7 +321,7 @@ tag, so the digest comes from the registry. Knob: `REGISTRY` (default
 ### 3. The gateway and the driver
 
 ```sh
-harness/scripts/gateway-up.sh
+harness/scripts/gateway-up.sh     # the first run builds the openshell CLI: about three minutes
 ```
 
 This puts OpenShell's `openshell-gateway` image and this driver in one pod
@@ -334,9 +334,10 @@ this checkout, mirrors OpenShell's `supervisor` and `sandbox` images from
 Ed25519 JWT keys and the driver's key for its replies to the agents, renders
 `gateway.toml.tmpl` and `driver.toml.tmpl` of `harness/gateway` into
 ConfigMaps, labels the namespace for API access, gives the driver's
-ServiceAccount the `editor` role on the atespace, and installs the
-`openshell` CLI under `$WORK/bin` when none is on `PATH`. It fails when the
-CLI on `PATH` is not `OPENSHELL_VERSION`. Rerun it after `build.sh` or a
+ServiceAccount the `editor` role on the atespace, and puts the
+`openshell` CLI of `OPENSHELL_VERSION` under `$WORK/bin` when `PATH` has
+none. It replaces a copy there that is of another version, and it fails when
+a CLI elsewhere on `PATH` is. Rerun it after `build.sh` or a
 driver change: the pod restarts, its database, its credential key and the
 driver's state directory are on volumes, and the supervisors reconnect. Only
 this platform's manifest of an OpenShell image is mirrored, so run it on the
@@ -353,13 +354,16 @@ sandbox, default 1000 and the uid; the test scripts and the helpdesk policy
 need the default).
 
 `OPENSHELL_VERSION` is an image tag: a release version, or the full commit
-hash of a main build, which is the default. A main build has images for both
-architectures, but its CLI is only in the rolling `dev` release until the
-next push to main. Save that tarball and `openshell-checksums-sha256.txt`
-when you take a pin, and name the directory in `OPENSHELL_CLI_DIR`. With no
-saved copy the default fails at the CLI when OpenShell's `main` has moved.
-A release has its CLI for good: `OPENSHELL_VERSION=0.1.11` passes
-`gateway-test.sh` with this driver.
+hash of a main build, which is the default. A release has its CLI as a
+download. A main build has images for both architectures and no download of
+its CLI that stays: the rolling `dev` release has the CLI of the newest
+commit only. For a commit, `gateway-up.sh` builds the CLI from OpenShell's
+source in the clone `$WORK/openshell`. `OPENSHELL_CLI_DIR` names a directory
+with a saved CLI tarball and `openshell-checksums-sha256.txt`, in place of
+the download or the build. `OPENSHELL_VERSION=0.1.11` passes
+`gateway-test.sh` with this driver. Only `gateway-up.sh` and
+`conformance.sh` read the variable, so give each run of `gateway-up.sh` the
+same value.
 
 Then, with a port-forward to the gateway:
 
