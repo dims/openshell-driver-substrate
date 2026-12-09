@@ -472,6 +472,7 @@ and a lifecycle run with it.
 ### 5. OpenShell's conformance tests
 
 ```sh
+POOL_REPLICAS=5 harness/scripts/kind-up.sh    # step 1 again: it changes the pool only
 harness/conformance/build.sh      # the image the tests start their sandboxes from
 harness/scripts/gateway-up.sh     # again: that image is now the gateway's default image
 harness/scripts/conformance.sh    # about seven minutes
@@ -489,9 +490,14 @@ last line is `CONFORMANCE_EXIT=<rc>`, and the report is
 `$WORK/logs/conformance/<time>/junit.xml`.
 
 One test holds four sandboxes at once and a worker runs one sandbox, so
-run step 1 with `POOL_REPLICAS=5`. The image is Ubuntu 24.04
+the pool gets five workers. The image is Ubuntu 24.04
 with the content of OpenShell's own test image, without its `USER` line, and
 its sandbox user has uid and gid 1000 (`harness/conformance/Dockerfile`).
+
+This step needs the default `OPENSHELL_VERSION`. `unsupported.txt` names
+tests of the suite at the pinned commit, and the suite tests the CLI of its
+own commit. `conformance.sh` refuses a release version and a CLI of another
+commit.
 
 ---
 

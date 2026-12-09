@@ -49,6 +49,10 @@ export OPENSHELL_TEST_UNSUPPORTED
 
 step "tools"
 for t in cargo git kubectl openssl ssh ssh-keygen openshell; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
+[[ $OPENSHELL_VERSION =~ ^[0-9a-f]{40}$ ]] || fail "OPENSHELL_VERSION must be a commit, and it is $OPENSHELL_VERSION"
+# The suite tests the CLI of its own commit, which reports <next version>-dev.<n>+g<commit>.
+[[ $(openshell --version) == *"+g${OPENSHELL_VERSION:0:7}"* ]] ||
+  fail "the openshell CLI on PATH is not $OPENSHELL_VERSION: run gateway-up.sh with that OPENSHELL_VERSION"
 [ -f "$PKI/ca.key" ] || fail "no $PKI/ca.key: run gateway-up.sh"
 [ -f "$REPO/out/conformance.env" ] || fail "no out/conformance.env: run harness/conformance/build.sh, then gateway-up.sh"
 # shellcheck source=/dev/null  # CONFORMANCE_IMAGE
@@ -74,7 +78,9 @@ kubectl -n "$ATESPACE" port-forward svc/openshell-gateway "$GW_PORT:17670" > "$O
 PF=$!
 
 step "gateway registration"
-# The test kit and the CLI find a gateway by its registered name.
+# The test kit and the CLI find a gateway by its registered name. A client
+# variable of the calling shell would answer in its place.
+unset OPENSHELL_GATEWAY_ENDPOINT OPENSHELL_GATEWAY_INSECURE
 export XDG_CONFIG_HOME=$WORK/conformance-config
 WORK=$WORK GATEWAY_LOCAL_PORT=$GW_PORT GATEWAY_NAME=$NAME \
   "$REPO/harness/scripts/client-config.sh" "$XDG_CONFIG_HOME" || fail "the gateway registration"
