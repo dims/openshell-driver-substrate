@@ -77,20 +77,30 @@ needs a change upstream and what to fix first here.
    allows but `network.egress` does not name ends in a 403 from
    atenet-egress, which the workload sees as a dropped connection;
    `--env OPENAI_BASE_URL` pointing at another model host fails that way.
-   With it, the actor also gets a rule for each host and port of the
-   policy that the gateway sends with the create: plain HTTP on port 80
+   With it, the actor also gets the hosts of the policy that the gateway
+   sends with the create, in one rule for each port: plain HTTP on port 80
    and TLS that passes through on each other port, because the policy does
    not say which of the two a host speaks. A host that speaks neither on
    its port does not get through. A host and port that the file names
-   keeps the rule of the file. The driver writes no rule for a host that
-   Substrate has no pattern for: a `**.` name, a wildcard in another label
-   than the first, an address, or an endpoint with no host. It logs each
-   one and sends the platform event `EgressSkipped`. A Cedar policy gives
-   no rule. The rules are those of the create: a policy change of a
-   sandbox that exists reaches the supervisor only, and a start does not
-   write the rules again. A changed file reaches new actors only. An extra
-   host of the file is plain HTTP or TLS that passes through; the file has
-   no form for another rule.
+   keeps the rule of the file, so plain HTTP on another port needs an
+   entry there. The author of a sandbox policy then names what the actor
+   reaches through Substrate's egress, a Service of the cluster too;
+   without the setting only the operator's file does. The driver writes a
+   rule for a DNS name of letters, digits and `-`, and for one with `*.`
+   in the place of its first label. Each other host gets none: a `**.`
+   name, a wildcard in another place, a `*` alone (to Substrate that is
+   every name), an address, a name with another character or with an empty
+   or too long label, and an endpoint with no host or with a port outside
+   1 to 65535. The driver logs each one and sends the platform event
+   `EgressSkipped` with the first 1024 characters of the list. A Cedar
+   policy gives no rule and is in the list. Substrate takes 256 rules for
+   an actor: a policy that needs more fails the create after the actor
+   exists, and the gateway deletes the sandbox. The rules are those of the
+   create: a policy change of a sandbox that exists reaches the supervisor
+   only, a start does not write the rules again, and an actor keeps its
+   rules when the setting goes back to false. A changed file reaches new
+   actors only. An extra host of the file is plain HTTP or TLS that passes
+   through; the file has no form for another rule.
 8. **One atespace for every workspace.** `ensure_workspace` creates one
    configured atespace and `delete_workspace` does nothing, because the trait
    carries workspace identity only on create. Gateway workspaces give no

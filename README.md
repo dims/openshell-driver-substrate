@@ -119,9 +119,11 @@ reach, the token settings, and the uid and gid of the workloads
 (`[workload]`, 1000 for both when the file has no such table). Every actor
 gets its egress rules from it before its first resume: the agents' endpoint,
 the gateway and those hosts. With `network.egress_from_policy = true`, an
-actor also gets a rule for each host and port of its sandbox's policy, as
-the gateway sends it with the create. The default is false: a workload then
-reaches the hosts of the file only, whatever its policy allows.
+actor also gets the hosts of its sandbox's policy, as the gateway sends it
+with the create, in one rule for each port. The author of a policy then
+names what an actor reaches through Substrate's egress, a Service of the
+cluster too. The default is false: a workload then reaches the hosts of the
+file only, whatever its policy allows.
 Each path in the file is absolute. A supervisor reaches the gateway over TLS
 at `network.gateway_host`, with that name on the gateway's certificate. With
 no `images.default`, a spec must name its image.

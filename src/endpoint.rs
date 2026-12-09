@@ -22,7 +22,7 @@ use wire::{Manifest, Request, Role, SecretKey};
 use crate::jwt::{self, ActorJwtVerifier};
 use crate::registry::Registry;
 use crate::tickets::{Answer, Reported, Tickets};
-use crate::watch::Notices;
+use crate::watch::{Notices, TEXT_LIMIT};
 use crate::{keys, plan};
 
 /// A question of the supervisor's agent waits this long for the one of the
@@ -30,8 +30,6 @@ use crate::{keys, plan};
 /// agent asks again after a 503.
 const HOLD: Duration = Duration::from_secs(2);
 
-/// The driver keeps this many characters of a report.
-const TEXT_LIMIT: usize = 1024;
 /// The reason of the platform event for a report.
 const NO_CHILD: &str = "NoChild";
 /// The driver reads this many bytes of a request. A message is much shorter.

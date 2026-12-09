@@ -39,6 +39,10 @@ const CHANNEL_BUFFER: usize = 64;
 /// How many notices a watch loop can fall behind between two polls.
 const NOTICE_CHANNEL_BUFFER: usize = 1024;
 
+/// The driver keeps this many characters of an agent's report and of the
+/// text of a platform event.
+pub(crate) const TEXT_LIMIT: usize = 1024;
+
 /// What a poll saw of a sandbox: the version of its actor, which Substrate
 /// increases at each write, and the sandbox that the gateway gets.
 type Seen = (i64, DriverSandbox);
@@ -82,7 +86,7 @@ impl Notices {
             source: DRIVER_NAME.to_string(),
             r#type: r#type.to_string(),
             reason: reason.to_string(),
-            message,
+            message: message.chars().take(TEXT_LIMIT).collect(),
             metadata: HashMap::new(),
         };
         let _ = self.0.send(Notice::Platform(WatchSandboxesPlatformEvent {
@@ -272,5 +276,16 @@ mod tests {
             &events[1].payload,
             Some(watch_sandboxes_event::Payload::Sandbox(s)) if s.sandbox.as_ref() == Some(&listed)
         ));
+    }
+
+    #[test]
+    fn a_platform_event_keeps_the_start_of_a_long_text() {
+        let notices = Notices::default();
+        let mut events = notices.subscribe();
+        notices.event("a", "Warning", "EgressSkipped", "x".repeat(2000));
+        let Ok(Notice::Platform(of)) = events.try_recv() else {
+            panic!("a platform event");
+        };
+        assert_eq!(of.event.unwrap().message.chars().count(), TEXT_LIMIT);
     }
 }

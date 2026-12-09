@@ -364,8 +364,9 @@ pub fn name(template: &ateapi::ActorTemplate) -> String {
     format!("{NAME_PREFIX}{hex}")
 }
 
-/// Whether Substrate takes `host` as a hostname pattern: a lowercase DNS
-/// name, or one with `*.` in place of its leftmost label. No address.
+/// Whether the driver writes a rule for `host`: a lowercase DNS name, or
+/// one with `*.` in place of its leftmost label. No address, and no `*`
+/// alone, which Substrate takes as every name.
 fn is_pattern(host: &str) -> bool {
     let name = host.strip_prefix("*.").unwrap_or(host);
     let label = |label: &str| {
@@ -454,7 +455,7 @@ pub fn egress_rules(
     let mut hosts: BTreeMap<u16, BTreeSet<String>> = BTreeMap::new();
     let mut skipped = BTreeSet::new();
     if policy.cedar_policy.is_some() {
-        skipped.insert("the hosts of the Cedar policy".to_string());
+        skipped.insert("the Cedar policy".to_string());
     }
     for endpoint in policy.network_policies.values().flat_map(|r| &r.endpoints) {
         let host = endpoint.host.to_ascii_lowercase();
@@ -600,7 +601,8 @@ pub(crate) mod tests {
                 17670,
                 &[],
             ),
-            // Substrate has no pattern for these, and no port 0 or 65536.
+            // No rule for these: `*` alone is every name to Substrate, which
+            // has no pattern for the others and no port 0 or 65536.
             ("**.example.com", 443, &[]),
             ("*", 443, &[]),
             ("", 443, &[]),
@@ -664,7 +666,7 @@ pub(crate) mod tests {
         };
         let (rules, skipped) = egress_rules(&config, Some(&cedar));
         assert_eq!(rules.len(), base);
-        assert_eq!(skipped, ["the hosts of the Cedar policy"]);
+        assert_eq!(skipped, ["the Cedar policy"]);
     }
 
     // Pinned: a change to what a template contains renames every template,
