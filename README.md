@@ -477,11 +477,13 @@ agent, and no actor stays.
 To tear everything down:
 
 ```sh
-kind delete cluster && docker rm -f kind-registry && rm -rf "${WORK:-$HOME/openshell-substrate}" out
+kind delete cluster && docker rm -f -v kind-registry && rm -rf "${WORK:-$HOME/openshell-substrate}" out
 ```
 
-`policy.yaml`, the directory that `client-config.sh` wrote, Docker's images,
-and the tools and settings of `prep-host.sh` stay.
+`-v` removes the volume with the registry's content. `policy.yaml`, the
+directory that `client-config.sh` wrote, Docker's images, build cache and
+`kind` network, the caches of Go, Cargo and `ate-setup` under `$HOME`,
+`$HOME/.kube/config`, and the tools and settings of `prep-host.sh` stay.
 
 `harness/scripts/rerun-all.sh` does that teardown and then steps 1 to 4 in
 one run. Each step must leave its evidence line in `$WORK/logs`, and the last

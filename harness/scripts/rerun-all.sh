@@ -42,7 +42,7 @@ run() {  # name evidence command...
 step "teardown"
 case $WORK in ''|/|"$HOME") echo "refusing to remove WORK='$WORK'" >&2; exit 1 ;; esac
 kind delete cluster >/dev/null 2>&1
-docker rm -f kind-registry >/dev/null 2>&1
+docker rm -f -v kind-registry >/dev/null 2>&1
 rm -rf "$WORK" "$REPO/out"
 mkdir -p "$LOGS"
 left=$(docker ps -a --format '{{.Names}}' | grep -c -E '^kind')
