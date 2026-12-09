@@ -404,6 +404,7 @@ fn the_probe_gets_200_while_the_child_of_the_part_runs() {
     let report = Request::Failed {
         generation: Some("1".to_string()),
         text: "the child ended (signal: 9 (SIGKILL))".to_string(),
+        code: None,
     };
     assert_eq!(driver.next(), report);
     assert_eq!(read(&agent.token()), None);
@@ -443,6 +444,7 @@ fn an_agent_whose_start_ignores_the_signal_of_a_child_gets_the_status_of_its_chi
         Request::Failed {
             generation: Some("1".to_string()),
             text: "the child ended (signal: 9 (SIGKILL))".to_string(),
+            code: None,
         }
     );
 }
@@ -520,6 +522,7 @@ fn a_part_that_waits_for_its_address_ends_when_the_start_has_a_report() {
                 "the wait for {address} ended: 127.0.0.1:{} answered 409: ",
                 driver.port
             ),
+            code: None,
         }
     );
     agent.wake();
@@ -550,11 +553,29 @@ fn a_part_that_waits_for_its_address_ends_when_nothing_listens_in_its_time() {
         Request::Failed {
             generation: Some("1".to_string()),
             text: format!("the wait for {address} ended: nothing listens there after 1 s"),
+            code: None,
         }
     );
     agent.wake();
     assert_eq!(read(&agent.token()), None);
     assert_eq!(agent.child("1"), None);
+}
+
+#[test]
+fn the_report_of_a_child_that_ended_names_its_exit_code() {
+    let driver = Driver::start(Holds::NoStart);
+    let agent = Agent::start(&driver, "supervisor", &[]);
+    let mut manifest = agent.manifest("1");
+    manifest.argv = ["/bin/sh", "-c", "exit 78"].map(str::to_string).to_vec();
+    driver.hold(Holds::Part(manifest));
+    assert_eq!(
+        driver.report(),
+        Request::Failed {
+            generation: Some("1".to_string()),
+            text: "the child ended (exit status: 78)".to_string(),
+            code: Some(78),
+        }
+    );
 }
 
 // The agent reads the kernel's table of Linux.
@@ -796,6 +817,7 @@ fn a_sandbox_container_that_does_not_start_as_root_reports_it() {
             text: format!(
                 "the container starts as uid {euid}: Substrate did not apply the template's run_as_user"
             ),
+            code: None,
         }
     );
     // The driver has the report: the wakeup can end.

@@ -97,7 +97,8 @@ fn condition(r#type: &str, status: &str, reason: &str, message: &str) -> DriverC
 ///
 /// `failed` is the report of an agent: a container of the actor has no
 /// child. The actor still runs, so Substrate's state does not show it. It
-/// is an Error too, and the next start runs a new child.
+/// is an Error too, and the next start runs a new child. The report of a
+/// supervisor that refused the working directory has OpenShell's reason.
 ///
 /// A suspended actor that has a snapshot is Stopped, whoever suspended it:
 /// its next resume is a boot, and the agents get a launch from a start of
@@ -113,8 +114,17 @@ fn actor_state_conditions(
     use ateapi::ActorState::{
         Crashed, Deleting, Resuming, Reverting, Running, Suspended, Suspending, Unspecified,
     };
-    use openshell_core::driver_utils::{CONDITION_EXITED, CONDITION_STOPPED};
+    use openshell_core::driver_utils::{
+        CONDITION_EXITED, CONDITION_STOPPED, CONDITION_WORKSPACE_VALIDATION_FAILED,
+        WORKSPACE_VALIDATION_FAILED_MESSAGE,
+    };
     match state {
+        Running if failed == WORKSPACE_VALIDATION_FAILED_MESSAGE => vec![condition(
+            "Ready",
+            "False",
+            CONDITION_WORKSPACE_VALIDATION_FAILED,
+            failed,
+        )],
         Running if !failed.is_empty() => vec![condition(
             "Ready",
             "False",
@@ -201,7 +211,10 @@ mod tests {
         use ateapi::ActorState::{
             Crashed, Deleting, Resuming, Reverting, Running, Suspended, Suspending, Unspecified,
         };
-        use openshell_core::driver_utils::{CONDITION_EXITED, CONDITION_STOPPED};
+        use openshell_core::driver_utils::{
+            CONDITION_EXITED, CONDITION_STOPPED, CONDITION_WORKSPACE_VALIDATION_FAILED,
+            WORKSPACE_VALIDATION_FAILED_MESSAGE,
+        };
         // is_terminal_failure_reason's allowlist, lower-cased as it compares.
         const TRANSIENT: [&str; 8] = [
             "reconcilererror",
@@ -297,5 +310,15 @@ mod tests {
                 }
             }
         }
+
+        // A supervisor that refused the working directory: a sticky Error
+        // with OpenShell's reason and text.
+        let refused = WORKSPACE_VALIDATION_FAILED_MESSAGE;
+        let reason = CONDITION_WORKSPACE_VALIDATION_FAILED;
+        assert_eq!(
+            actor_state_conditions(Running, true, "", refused),
+            [condition("Ready", "False", reason, refused)]
+        );
+        assert!(!TRANSIENT.contains(&reason.to_ascii_lowercase().as_str()));
     }
 }

@@ -31,7 +31,7 @@ pub const PATH: &str = "/v1/agent";
 
 /// Each message carries it, and each side refuses another one. A change to
 /// the form of a message changes it.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 /// The variable in the environment of a container's first process that
 /// holds the key of its agent: the 64 hexadecimal digits of a [`SecretKey`].
@@ -79,10 +79,12 @@ pub enum Request {
     },
     /// The container has no child and gets none before the next start.
     /// `generation` is the one that ended or did not start. A container that
-    /// can start no child names none.
+    /// can start no child names none. `code` is the exit code of a child
+    /// that ended with one.
     Failed {
         generation: Option<String>,
         text: String,
+        code: Option<i32>,
     },
 }
 
@@ -450,7 +452,7 @@ mod tests {
         }
         // The key of a question too.
         let json = format!(
-            r#"{{"version":9,"body":{{"ask":{{"key":"{}","workdir":null}}}}}}"#,
+            r#"{{"version":10,"body":{{"ask":{{"key":"{}","workdir":null}}}}}}"#,
             LOW_ORDER[2]
         );
         let refused = request(&json).unwrap_err();
@@ -476,7 +478,7 @@ mod tests {
             String::from_utf8(encode(&out)).unwrap()
         };
         let json = format!(
-            r#"{{"version":9,"actor":"u1","body":{{"ask":{{"key":"{PUBLIC}","workdir":"/app"}}}}}}"#
+            r#"{{"version":10,"actor":"u1","body":{{"ask":{{"key":"{PUBLIC}","workdir":"/app"}}}}}}"#
         );
         assert_eq!(boxed(&ask()), json);
         assert_eq!(request(&json).unwrap(), ask());
@@ -490,10 +492,11 @@ mod tests {
         let failed = Request::Failed {
             generation: Some("7".to_string()),
             text: "the child ended with status 1".to_string(),
+            code: Some(1),
         };
         let json = concat!(
-            r#"{"version":9,"actor":"u1","#,
-            r#""body":{"failed":{"generation":"7","text":"the child ended with status 1"}}}"#
+            r#"{"version":10,"actor":"u1","#,
+            r#""body":{"failed":{"generation":"7","text":"the child ended with status 1","code":1}}}"#
         );
         assert_eq!(boxed(&failed), json);
         assert_eq!(request(json).unwrap(), failed);
@@ -507,7 +510,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(encode(&out)).unwrap(),
             concat!(
-                r#"{"version":9,"actor":"u1","role":"sandbox","body":{"generation":"7","#,
+                r#"{"version":10,"actor":"u1","role":"sandbox","body":{"generation":"7","#,
                 r#""files":[{"path":"/tmp/openshell-supervisor/auth.json","mode":384,"data":"a token"}],"#,
                 r#""env":{"OPENSHELL_LOG_LEVEL":"info"},"argv":["/openshell-supervisor"],"#,
                 r#""wait_listen":{"address":"169.254.17.2:17777","seconds":60}}}"#
@@ -517,19 +520,19 @@ mod tests {
 
     #[test]
     fn a_message_of_another_version_is_refused() {
-        // A request of version 8 with the form of this version.
+        // A request of version 9 with the form of this version.
         let json =
-            format!(r#"{{"version":8,"body":{{"ask":{{"key":"{PUBLIC}","workdir":null}}}}}}"#);
+            format!(r#"{{"version":9,"body":{{"ask":{{"key":"{PUBLIC}","workdir":null}}}}}}"#);
         assert_eq!(
             request(&json).unwrap_err(),
-            "the message has version 8 and this side has version 9"
+            "the message has version 9 and this side has version 10"
         );
         // The body of a later version can have another form.
         assert_eq!(
-            request(r#"{"version":10,"body":[]}"#).unwrap_err(),
-            "the message has version 10 and this side has version 9"
+            request(r#"{"version":11,"body":[]}"#).unwrap_err(),
+            "the message has version 11 and this side has version 10"
         );
-        assert!(request(&json.replace(r#""version":8,"#, "")).is_err());
+        assert!(request(&json.replace(r#""version":9,"#, "")).is_err());
     }
 
     fn keys() -> (SecretKey, SecretKey, SecretKey) {
@@ -546,6 +549,7 @@ mod tests {
         let failed = Request::Failed {
             generation: None,
             text: "no child".to_string(),
+            code: None,
         };
         for request in [ask(), failed] {
             let sealed = request.seal("u1", &driver.public(), &container);
@@ -571,15 +575,15 @@ mod tests {
         };
         // An agent of another version has the key of its container.
         assert_eq!(
-            open(br#"{"version":10,"actor":"u1","body":[]}"#),
+            open(br#"{"version":11,"actor":"u1","body":[]}"#),
             Some((
                 "u1".to_string(),
-                Err("the message has version 10 and this side has version 9".to_string())
+                Err("the message has version 11 and this side has version 10".to_string())
             ))
         );
         // A box that names no actor is no request.
         assert_eq!(open(br#"{"version":2,"body":"wait"}"#), None);
-        assert_eq!(open(br#"{"version":9,"body":{"actor":"u1"}}"#), None);
+        assert_eq!(open(br#"{"version":10,"body":{"actor":"u1"}}"#), None);
         assert_eq!(open(b"no message"), None);
     }
 

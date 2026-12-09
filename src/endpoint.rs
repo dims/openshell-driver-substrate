@@ -17,6 +17,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use openshell_core::driver_utils::{
+    SUPERVISOR_EXIT_WORKSPACE_VALIDATION_FAILED, WORKSPACE_VALIDATION_FAILED_MESSAGE,
+};
 use wire::{Manifest, Request, Role, SecretKey};
 
 use crate::jwt::{self, ActorJwtVerifier};
@@ -165,8 +168,19 @@ impl Endpoint {
                 };
                 Ok(part.seal(&uid, role, &key, &self.key))
             }
-            Ok(Request::Failed { generation, text }) => {
-                let text = format!("the {} container: {text}", role.name());
+            Ok(Request::Failed {
+                generation,
+                text,
+                code,
+            }) => {
+                let text = match (role, code) {
+                    // The supervisor refused the working directory of the
+                    // workload: OpenShell's text for it, as in its drivers.
+                    (Role::Supervisor, Some(SUPERVISOR_EXIT_WORKSPACE_VALIDATION_FAILED)) => {
+                        WORKSPACE_VALIDATION_FAILED_MESSAGE.to_string()
+                    }
+                    _ => format!("the {} container: {text}", role.name()),
+                };
                 let reported = self.report(name, &uid, generation.as_deref(), &text);
                 if reported == Reported::OtherActor {
                     return Err(OTHER_ACTOR);
@@ -392,6 +406,7 @@ mod tests {
             let request = Request::Failed {
                 generation: None,
                 text: text.to_string(),
+                code: None,
             };
             let token = self.idp.token(&claims());
             let sealed = self.sealed(Role::Sandbox, &request);
@@ -410,6 +425,7 @@ mod tests {
         let report = Request::Failed {
             generation: None,
             text: "no child".to_string(),
+            code: None,
         };
         let token = |claims| Some(fixture.idp.token(&claims));
         for (token, status) in [
@@ -456,6 +472,7 @@ mod tests {
         let report = Request::Failed {
             generation: Some("g2".to_string()),
             text: "no child".to_string(),
+            code: None,
         };
 
         // Another process of the actor: the egress puts the token of the
@@ -464,7 +481,7 @@ mod tests {
         let sandbox = container_key(&fixture.key, Role::Sandbox);
         for request in [&question, &report] {
             for body in [
-                br#"{"version":9,"actor":"u1","body":{"failed":{"generation":"g2","text":"no child"}}}"#
+                br#"{"version":10,"actor":"u1","body":{"failed":{"generation":"g2","text":"no child"}}}"#
                     .to_vec(),
                 request.seal("u1", &driver, &other),
                 // The box of an agent of another driver.
@@ -496,6 +513,7 @@ mod tests {
         let report = Request::Failed {
             generation: None,
             text: "no child".to_string(),
+            code: None,
         };
 
         // The keys of the containers are the same in each actor. Somebody
@@ -695,6 +713,30 @@ mod tests {
             "{:?}",
             failed()
         );
+    }
+
+    #[tokio::test]
+    async fn the_status_of_a_supervisor_that_refused_the_workdir_is_the_text_of_openshell() {
+        let fixture = fixture().await;
+        let token = fixture.idp.token(&claims());
+        let report = Request::Failed {
+            generation: None,
+            text: "the child ended (exit status: 78)".to_string(),
+            code: Some(SUPERVISOR_EXIT_WORKSPACE_VALIDATION_FAILED),
+        };
+        // The child of the sandbox container is not the supervisor.
+        for (role, text) in [
+            (
+                Role::Sandbox,
+                "the sandbox container: the child ended (exit status: 78)",
+            ),
+            (Role::Supervisor, WORKSPACE_VALIDATION_FAILED_MESSAGE),
+        ] {
+            fixture.tickets.forget("alice");
+            let sealed = fixture.sealed(role, &report);
+            assert_eq!(fixture.post(Some(&token), sealed).await.0, StatusCode::OK);
+            assert_eq!(fixture.tickets.failed("alice", "u1").unwrap(), text);
+        }
     }
 
     #[tokio::test]

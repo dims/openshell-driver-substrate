@@ -32,9 +32,17 @@ needs a change upstream and what to fix first here.
    which is the `WORKDIR` of the image: the agent of that container says it
    to the driver, and the supervisor gets it as the working directory
    (`agent/src/rootphase.rs`, `src/tickets.rs`). As in OpenShell's Docker
-   driver, nothing changes the owner of that directory, and
-   `openshell-sandbox` refuses one that the workload's identity cannot enter
-   and write. The driver takes it by OpenShell's rule (`resolve_oci_workspace_root`), which
+   driver, nothing changes the owner of that directory. The supervisor ends
+   with status 78 for one that the workload's identity cannot enter and
+   write. The driver then reports the sandbox with OpenShell's reason and
+   text for that status, as OpenShell's Docker driver does
+   (`WorkspaceValidationFailed`, `src/endpoint.rs`, `src/conditions.rs`).
+   OpenShell examines the directory when its two processes run, and the
+   driver's `create_sandbox` has usually passed by then: the gateway shows
+   Error and keeps the sandbox, and the actor holds its worker until a
+   `stop` or a `delete` (Lifecycle 5, `harness/scripts/image-test.sh`). The
+   driver takes the directory by OpenShell's rule
+   (`resolve_oci_workspace_root`), which
    refuses a directory under `/proc`, `/sys`, `/dev` or a directory of
    OpenShell such as `/opt/openshell`, and one that holds such a directory
    (`/opt`, `/etc`, `/run`, `/var`): the start fails with the reason. A

@@ -392,7 +392,9 @@ starts as root, whatever `USER` the image names, and the agent drops to the
 uid and gid of the configuration (1000 by default) before it starts
 `openshell-sandbox`, which runs the workload as that identity in the
 `WORKDIR` of the image. The image keeps that directory as it is, so that
-identity must be able to write it. An image with no `WORKDIR`,
+identity must be able to write it. When it cannot, the supervisor ends, and
+the sandbox shows Error with OpenShell's reason `WorkspaceValidationFailed`.
+An image with no `WORKDIR`,
 or with `/`, gets `/sandbox`, which the agent makes for the workload.
 
 `OPENSHELL_GATEWAY_INSECURE` is for a person at a shell. A tool that calls
@@ -442,11 +444,13 @@ runs a sandbox: the start waits, and gets the worker of a sandbox that the
 script deletes. With no free worker for two minutes the start fails with
 Substrate's text, the time and the count.
 
-`image-test.sh` builds three images on the helpdesk image. In the first each
+`image-test.sh` builds four images on the helpdesk image. In the first each
 directory belongs to uid 1000, as after a tool gave a root image to another
 user: its sandbox reaches Ready. The second has a `WORKDIR`: its workload
-works there. In the third a file is at `/sandbox`: its create fails in
-seconds with the reason of the agent, and no actor stays.
+works there. In the third the `WORKDIR` belongs to root: its sandbox shows
+Error with OpenShell's reason `WorkspaceValidationFailed`. In the fourth a
+file is at `/sandbox`: its create fails in seconds with the reason of the
+agent, and no actor stays.
 
 To tear everything down:
 

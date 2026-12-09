@@ -130,11 +130,15 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
     let report = match no_phase {
         None => agent.part(),
         // The container is not as the phase makes it: no child.
-        Some(text) => Some((None, text)),
+        Some(text) => Some((None, text, None)),
     };
-    let report = report.map(|(generation, text)| {
+    let report = report.map(|(generation, text, code)| {
         agent.log(&text);
-        Request::Failed { generation, text }
+        Request::Failed {
+            generation,
+            text,
+            code,
+        }
     });
     let mut last = String::new();
     loop {
@@ -173,9 +177,10 @@ impl Agent {
 
     /// The one part of this boot, from the question to the end of its
     /// child. The result is what the driver hears then: the generation of
-    /// the part, and why the container has no child. None when the driver
-    /// has the report of the other container before this one has a part.
-    fn part(&self) -> Option<(Option<String>, String)> {
+    /// the part, why the container has no child, and the exit code of a
+    /// child that ended with one. None when the driver has the report of the
+    /// other container before this one has a part.
+    fn part(&self) -> Option<(Option<String>, String, Option<i32>)> {
         // A question fails while no start of the actor is under way.
         let mut last = String::new();
         let mut manifest = loop {
@@ -190,7 +195,7 @@ impl Agent {
                 }
             }
         };
-        let text = match self.start(&mut manifest) {
+        let (text, code) = match self.start(&mut manifest) {
             Ok(child) => {
                 self.passes.set(true);
                 let end = child::wait(child);
@@ -198,11 +203,11 @@ impl Agent {
                 // The processes that the child left go too.
                 child::sweep();
                 match end {
-                    Ok(status) => format!("the child ended ({status})"),
-                    Err(e) => format!("the wait for the child: {e}"),
+                    Ok(status) => (format!("the child ended ({status})"), status.code()),
+                    Err(e) => (format!("the wait for the child: {e}"), None),
                 }
             }
-            Err(e) => e,
+            Err(e) => (e, None),
         };
         for file in &manifest.files {
             match fs::remove_file(&file.path) {
@@ -211,7 +216,7 @@ impl Agent {
                 Err(e) => self.log(format_args!("{} stays: {e}", file.path)),
             }
         }
-        Some((Some(manifest.generation), text))
+        Some((Some(manifest.generation), text, code))
     }
 
     fn post(&self, request: &Request) -> Result<http::Response, NotTaken> {

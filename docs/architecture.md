@@ -190,6 +190,7 @@ is written against the gateway's phase rules and pinned by a table test:
 |---|---|---|
 | RUNNING | `Ready=True` (ContainerRunning) | Ready |
 | RUNNING, and an agent reported that its container has no child | `Ready=False` (ContainerExited), the message with the report | Error: Substrate's state does not show a dead OpenShell process. A `stop` and a `start` run a new one |
+| RUNNING, and the supervisor ended with OpenShell's status for a working directory that the workload's identity cannot use (78) | `Ready=False` (WorkspaceValidationFailed), OpenShell's fixed text for it | Error, with the reason and the text of OpenShell's Docker driver |
 | RESUMING, REVERTING | `Ready=False` (ContainerStarting) | Starting while a gateway `start` is under way, else Provisioning. The gateway writes Starting before it calls `start_sandbox`, so no condition has to move a Stopped record |
 | SUSPENDING | `Suspended=False` (PodTerminating, the reason the gateway reads as a stop in flight) | Stopping while a gateway `stop` is under way, else Provisioning |
 | SUSPENDED, with a snapshot | `Suspended=True`, `Ready=False` (ContainerStopped) | Stopped, whoever suspended the actor: its next resume is a boot, and only a start of the gateway brings a launch |
@@ -383,7 +384,8 @@ is one boot of its container:
   is started, after the supervisor listens.
 - From then on the agent collects ended processes, as process 1 does. When
   its child ends, it ends each other process of its container, removes the
-  child's files and tells the driver which generation ended, again each
+  child's files and tells the driver which generation ended and the exit
+  code of the child, again each
   30 s, and 1 s after a report that got no answer or a 5xx. The driver
   shows the sandbox as Error. The agent starts no child again: the next
   start of the sandbox is a boot, with new agents.

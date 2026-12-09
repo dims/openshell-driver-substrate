@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Three images that differ from the helpdesk image, each built on it. owned:
+# Four images that differ from the helpdesk image, each built on it. owned:
 # each directory belongs to uid 1000, as after a tool gave a root image to
 # another user. Its sandbox must reach Ready and run as uid 1000. workdir: the
-# image has a WORKDIR. Its workload must work there. broken: a file is at
+# image has a WORKDIR. Its workload must work there. rootdir: the WORKDIR
+# belongs to root. Its sandbox must show Error with OpenShell's reason
+# WorkspaceValidationFailed. broken: a file is at
 # /sandbox, so the root phase of the agent fails. Its create must fail with
 # the agent's text in less than a minute, and leave no actor. Needs
 # gateway-up.sh, examples/helpdesk/build.sh, docker, go and one free worker.
@@ -72,7 +74,7 @@ for t in kubectl kubectl-ate openshell jq docker; do command -v "$t" >/dev/null 
 step "port-forward"; port_forward
 [ "$(actors)" = 0 ] || fail "the atespace has an actor"
 
-step "the three images"
+step "the four images"
 owned=$(build owned <<'EOF'
 USER root
 RUN find / -xdev \( -path /proc -o -path /sys -o -path /dev \) -prune -o -type d -print0 | xargs -0 chown 1000:1000
@@ -86,13 +88,20 @@ WORKDIR /app
 USER 1000:1000
 EOF
 ) || fail "the build of the image workdir"
+rootdir=$(build rootdir <<'EOF'
+USER root
+RUN mkdir /app
+WORKDIR /app
+USER 1000:1000
+EOF
+) || fail "the build of the image rootdir"
 broken=$(build broken <<'EOF'
 USER root
 RUN rm -rf /sandbox && : > /sandbox
 USER 1000:1000
 EOF
 ) || fail "the build of the image broken"
-echo "$owned"; echo "$workdir"; echo "$broken"
+echo "$owned"; echo "$workdir"; echo "$rootdir"; echo "$broken"
 
 step "owned: each directory of the image belongs to uid 1000"
 create owned "$owned" || fail "create owned"
@@ -113,6 +122,14 @@ echo "$out" | tr '\n' ' '; echo
 os sandbox delete workdir || fail "delete workdir"
 wait_no_actor 120 || fail "an actor stays after the delete of workdir"
 
+step "rootdir: the supervisor refuses a WORKDIR of root, and the sandbox shows OpenShell's reason"
+create rootdir "$rootdir" | flat | cut -c1-500; echo  # it fails when the gateway shows Error before Ready
+wait_phase rootdir Error 60 || fail "rootdir did not reach Error"
+out=$(phase rootdir); echo "$out"
+grep -q 'Ready=False WorkspaceValidationFailed' <<<"$out" || fail "rootdir does not show OpenShell's reason"
+os sandbox delete rootdir || fail "delete rootdir"  # the gateway keeps a sandbox whose create_sandbox passed
+wait_no_actor 120 || fail "an actor stays after the delete of rootdir"
+
 step "broken: the root phase of the agent fails, and the create says why"
 began=$SECONDS
 out=$(create broken "$broken") && fail "the create of an image with a file at /sandbox passed"
@@ -124,7 +141,7 @@ grep -q 'the root phase: /sandbox is not a directory' <<<"$out" || fail "the fai
 [ "$took" -lt 60 ] || fail "the create failed after $took s: the report did not end the start"
 wait_no_actor 120 || fail "an actor stays after the failed create"
 for ((i = 0; i < 60; i++)); do  # the gateway deletes the sandbox of a failed create itself
-  os sandbox list | grep -q -e '^owned ' -e '^workdir ' -e '^broken ' || break
+  os sandbox list | grep -q -e '^owned ' -e '^workdir ' -e '^rootdir ' -e '^broken ' || break
   sleep 1
 done
 os sandbox list
