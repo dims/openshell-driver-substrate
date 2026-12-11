@@ -586,8 +586,7 @@ needs a change upstream and what to fix first here.
 4. **3 of OpenShell's 92 conformance tests cannot run.**
    `harness/scripts/conformance.sh` runs the other 89, by hand, and skips
    the 3 of `harness/conformance/unsupported.txt`. The 89 pass at the pins
-   on amd64. On arm64 the 66 that start no server on the test machine pass,
-   and the other 23 have not run there. Of the 3,
+   on amd64 and on arm64. Of the 3,
    `network_egress::tls_skip_relays_opaque_bytes` and
    `network_egress::fail_open_middleware_relays_uninspectable_traffic` send
    bytes that are not HTTP, and the client of

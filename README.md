@@ -15,8 +15,7 @@ create` reaches `Ready` in a few seconds, and `exec`, `logs`, `stop`, `start`
 and `delete` work. The workload in [`examples/helpdesk`](examples/helpdesk)
 runs inside a real OpenShell sandbox, and its egress is mediated by the
 supervisor. The lifecycle test passes on arm64 and on amd64. Of OpenShell's 92
-conformance tests, 89 pass on amd64. On arm64 the 66 that start no server on
-the test machine pass, and the others have not run there.
+conformance tests, 89 pass on amd64 and on arm64.
 
 Each start boots the micro-VM and starts a new workload. A stop keeps the
 changes that each container made to its root file system, so the files of
