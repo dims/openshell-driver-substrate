@@ -25,10 +25,10 @@ members = ["wire"]
 # launch authentication (jwt). No default features: they add telemetry and an
 # HTTP client nothing here uses. The driver registers out of process
 # (ComputeDriverServer over a socket), so no gateway code or fork is needed.
-openshell-core = { git = "https://github.com/ai-openshell/openshell", rev = "a043bc5bbc873bdb503d7481e38aedf5239546a7", default-features = false, features = ["jwt"] }
+openshell-core = { git = "https://github.com/ai-openshell/openshell", rev = "2b9b535669d7348d109ca3193a8114eb30d53435", default-features = false, features = ["jwt"] }
 # The boundary and descriptor types that a launch is made of.
-openshell-sandbox-backend = { git = "https://github.com/ai-openshell/openshell", rev = "a043bc5bbc873bdb503d7481e38aedf5239546a7" }
-openshell-isolation-interface = { git = "https://github.com/ai-openshell/openshell", rev = "a043bc5bbc873bdb503d7481e38aedf5239546a7" }
+openshell-sandbox-backend = { git = "https://github.com/ai-openshell/openshell", rev = "2b9b535669d7348d109ca3193a8114eb30d53435" }
+openshell-isolation-interface = { git = "https://github.com/ai-openshell/openshell", rev = "2b9b535669d7348d109ca3193a8114eb30d53435" }
 
 clap = { version = "4", features = ["derive", "env"] }
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "fs", "net", "time", "sync", "signal"] }

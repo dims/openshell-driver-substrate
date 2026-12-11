@@ -87,8 +87,8 @@ export DEFAULT_IMAGE
 step "openshell CLI"
 main_build=''
 [[ ! $OPENSHELL_VERSION =~ ^[0-9a-f]{40}$ ]] || main_build=1
-is_version() {  # version text: of OPENSHELL_VERSION; a main build reports <next version>-dev.<n>+g<commit>
-  if [ -n "$main_build" ]; then [[ $1 == *"+g${OPENSHELL_VERSION:0:7}"* ]]; else [[ $1 == *" $OPENSHELL_VERSION" ]]; fi
+is_version() {  # version text: of OPENSHELL_VERSION
+  if [ -n "$main_build" ]; then built_at "$1" "$OPENSHELL_VERSION" "$WORK/openshell"; else [[ $1 == *" $OPENSHELL_VERSION" ]]; fi
 }
 # The copy of an earlier run with another OPENSHELL_VERSION.
 if [ -x "$WORK/bin/openshell" ] && ! is_version "$("$WORK/bin/openshell" --version)"; then rm -f "$WORK/bin/openshell"; fi

@@ -516,7 +516,7 @@ driver does not advertise the capability, and `suspend_sandbox` answers
 Unimplemented. A `start` mints a new generation and boots the actor.
 Inside, each agent asks the driver at its boot, gets its part of the new
 launch, and starts its child, so each start has a new workload: OpenShell
-(`main` of 2026-12-03) gives a new-generation supervisor no way onto a running
+(`v0.1.12`) gives a new-generation supervisor no way onto a running
 sandbox (the sandbox keeps its first TLS identity and session id in memory,
 and `openshell-sandbox` does not implement `SuspendBoundary`). The files that
 the workload wrote in its working directory are there after the start.
