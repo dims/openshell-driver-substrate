@@ -123,7 +123,17 @@ actor also gets the hosts of its sandbox's policy, as the gateway sends it
 with the create, in one rule for each port. The author of a policy then
 names what an actor reaches through Substrate's egress, a Service of the
 cluster too. The default is false: a workload then reaches the hosts of the
-file only, whatever its policy allows.
+file only, whatever its policy allows. With `network.host_gateway_ip`, a
+sandbox reaches the operator's host as `host.openshell.internal`. The
+supervisor dials that address for the name when the sandbox's policy allows
+the name, and an actor gets an egress rule for the name, plain HTTP, on the
+ports of the endpoints of its sandbox's policy that match the name, as the
+gateway sends it with the create. A sandbox whose policy has no such
+endpoint has no rule for it, and a policy change after the create does not
+change the rule.
+Substrate's egress dials what cluster DNS answers for the name, so cluster
+DNS must answer it with the same address. Without the setting a sandbox does
+not have the name.
 Each path in the file is absolute. A supervisor reaches the gateway over TLS
 at `network.gateway_host`, with that name on the gateway's certificate. With
 no `images.default`, a spec must name its image.
@@ -350,7 +360,9 @@ this checkout, mirrors OpenShell's `supervisor` and `sandbox` images from
 Ed25519 JWT keys and the driver's key for its replies to the agents, renders
 `gateway.toml.tmpl` and `driver.toml.tmpl` of `harness/gateway` into
 ConfigMaps, labels the namespace for API access, gives the driver's
-ServiceAccount the `editor` role on the atespace, and puts the
+ServiceAccount the `editor` role on the atespace, adds a server block for
+`host.openshell.internal` to the Corefile of the cluster's CoreDNS and
+restarts CoreDNS when the block changed, and puts the
 `openshell` CLI of `OPENSHELL_VERSION` under `$WORK/bin` when `PATH` has
 none. It replaces a copy there that is of another version, and it fails when
 a CLI elsewhere on `PATH` is. Rerun it after `build.sh` or a
@@ -362,7 +374,10 @@ architecture the cluster runs. Knobs: `WORK`, `REGISTRY`, `ATESPACE`,
 `OPENSHELL_CLI_DIR`, `MODEL_HOST`, `MODEL_PORT`, `EGRESS_HOSTS` (more hosts
 for `network.egress`, each as `host:port`, or `host:port:tls` for one that
 speaks TLS), `EGRESS_FROM_POLICY` (`true` for `network.egress_from_policy`,
-default `false`), `DEFAULT_IMAGE`,
+default `false`), `HOST_GATEWAY_IP` (the address of
+`host.openshell.internal`, for `network.host_gateway_ip` and for the name in
+the cluster's CoreDNS; default the IPv4 gateway of the Docker network `kind`,
+which is this host), `DEFAULT_IMAGE`,
 `LARGEST_MEMORY` (the memory of the largest sandbox the driver accepts,
 default `1Gi`; `2Gi` runs on workers with `WORKER_MEMORY=4Gi`),
 `WORKLOAD_UID` and `WORKLOAD_GID` (the identity of the workload in each

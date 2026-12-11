@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # A stock OpenShell gateway and this driver as one pod in the harness cluster,
 # the Services the actors dial, the access policy the driver needs, the images
-# the driver puts into each actor, and the openshell CLI on this host. Needs a
+# the driver puts into each actor, the name host.openshell.internal in cluster
+# DNS, and the openshell CLI on this host. Needs a
 # cluster from kind-up.sh and an image for the sandboxes that name none, from
 # harness/conformance/build.sh or examples/helpdesk/build.sh. Rerun after any
 # of them changes.
@@ -24,7 +25,9 @@
 # besides the gateway and the driver, EGRESS_HOSTS (more such hosts, each as
 # host:port, or host:port:tls for one that speaks TLS, with spaces between;
 # default none), EGRESS_FROM_POLICY (true: an actor also gets egress rules
-# for the hosts of its sandbox's policy; default false), DEFAULT_IMAGE (the
+# for the hosts of its sandbox's policy; default false), HOST_GATEWAY_IP (the
+# address a sandbox reaches as host.openshell.internal; default the IPv4
+# gateway of the Docker network kind, which is this host), DEFAULT_IMAGE (the
 # image of a sandbox
 # that names none, by digest; default the image of harness/conformance/build.sh
 # when out/conformance.env exists, otherwise the one of out/helpdesk.env),
@@ -60,6 +63,11 @@ fail() { echo "FAILED: $*" >&2; exit 1; }
 
 step "tools"
 for t in docker kubectl kubectl-ate cargo go git openssl curl python3; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
+# The network has an IPv6 gateway too.
+HOST_GATEWAY_IP=${HOST_GATEWAY_IP:-$(docker network inspect kind -f '{{range .IPAM.Config}}{{println .Gateway}}{{end}}' | grep -m1 -E '^[0-9.]+$' || true)}
+[ -n "$HOST_GATEWAY_IP" ] || fail "the Docker network kind has no IPv4 gateway: set HOST_GATEWAY_IP"
+[[ $HOST_GATEWAY_IP =~ ^[0-9]+(\.[0-9]+){3}$ ]] || fail "HOST_GATEWAY_IP must be an IPv4 address, and it is $HOST_GATEWAY_IP"
+export HOST_GATEWAY_IP
 printf -v egress '{ host = "%s", port = %s }' "$MODEL_HOST" "$MODEL_PORT"
 for entry in ${EGRESS_HOSTS:-}; do
   IFS=: read -r host port tls <<<"$entry"
@@ -191,6 +199,23 @@ else
   render "$REPO/harness/gateway/access-policy.yaml.tmpl" > "$DIR/access-policy.yaml"
   kubectl-ate create access-policy -a "$ATESPACE" -f "$DIR/access-policy.yaml" >/dev/null
 fi
+
+step "cluster DNS"
+# Substrate's egress resolves host.openshell.internal again, with cluster DNS.
+# CoreDNS does not start with a zone that is there two times, so a rerun
+# replaces the block.
+corefile=$(kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}')
+[ -n "$corefile" ] || fail "the ConfigMap coredns of kube-system has no Corefile"
+{
+  sed '/^# openshell harness$/,/^# end of openshell harness$/d' <<<"$corefile"
+  printf '# openshell harness\nhost.openshell.internal:53 {\n    hosts {\n        %s host.openshell.internal\n    }\n}\n# end of openshell harness\n' "$HOST_GATEWAY_IP"
+} > "$DIR/Corefile"
+if [ "$(cat "$DIR/Corefile")" != "$corefile" ]; then
+  kubectl -n kube-system create configmap coredns --from-file=Corefile="$DIR/Corefile" --dry-run=client -o yaml | kubectl replace -f - >/dev/null
+  kubectl -n kube-system rollout restart deployment/coredns >/dev/null
+  kubectl -n kube-system rollout status deployment/coredns --timeout=120s >/dev/null
+fi
+echo "host.openshell.internal is $HOST_GATEWAY_IP"
 
 step "configuration and pod"
 # The configuration last, with the restart: conformance.sh reads it as what

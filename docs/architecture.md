@@ -648,12 +648,18 @@ Substrate: the supervisor's allowed connection leaves the actor as an HTTP
 `CONNECT` to atenet egress, which allows only the hosts and ports in the
 actor's `EgressPolicy` (DNS names, never addresses) and answers 403 otherwise.
 Without both allowances the model is unreachable, which is the point: neither
-the workload nor the supervisor can widen its own reach. The driver writes
+the workload nor the supervisor can widen its own reach, but for an endpoint
+with `tls: skip` ([`shortcomings.md`](shortcomings.md), Security 9). The
+driver writes
 the `EgressPolicy` at the create and at no other time. Its rules are those
 of the driver's configuration, and with `network.egress_from_policy` also
 the hosts of the policy that the gateway admitted for the sandbox. The
 author of that policy then gives both allowances, also for a Service of the
-cluster.
+cluster. With `network.host_gateway_ip` an actor whose sandbox's policy
+has an endpoint that matches `host.openshell.internal` also has a rule for
+the name, plain HTTP on the ports of those endpoints, and the runtime
+descriptor of each launch has the address: the supervisor dials it for the
+name when the sandbox's policy allows the name.
 
 ### Suspend and resume
 

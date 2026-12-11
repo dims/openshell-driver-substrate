@@ -126,10 +126,28 @@ needs a change upstream and what to fix first here.
     cannot reach it: the sandbox's network broker refuses `accept(2)` from a
     non-loopback peer, and the gateway's loopback service endpoint, which
     would publish a port, is not wired up.
-11. **No `host.openshell.internal`.** `src/plan.rs` sets no
-    `host_gateway_ip`, and Substrate's egress rules name a host by DNS name
-    only, never by IP address, so a sandbox cannot reach a server on the
-    machine that runs the CLI.
+11. **`host.openshell.internal` is plain HTTP, and off by default.** With
+    `network.host_gateway_ip` a sandbox whose policy names the host reaches
+    a server there: HTTP and WebSocket. The actor's rule for the name is
+    plain HTTP on the ports of the policy's endpoints that match the name,
+    so Substrate's egress answers bytes that are not HTTP with 400, and the
+    driver writes no TLS rule for the name. A port of the name that
+    `network.egress` has a rule for keeps that rule. The rule is that of the
+    create, as the rules of `network.egress_from_policy` are (item 7): a
+    policy change of a sandbox that exists adds neither the host nor a port,
+    a Cedar policy gives no rule, a sandbox made before the setting has no
+    rule for the name, and one made with it keeps the rule when the setting
+    is gone. The egress keeps a connection open after a response, and the
+    supervisor closes the workload's connection only when the upstream does:
+    a client that sends `Connection: close` and reads to the end of the
+    connection waits until its own time limit. Cluster DNS must answer the
+    name with the same address, because the egress dials what cluster DNS
+    answers; `gateway-up.sh` adds that answer to CoreDNS, another install
+    must add its own. The supervisor dials the address for OpenShell's other
+    two names for the host too, `host.docker.internal` and
+    `host.containers.internal`, but the driver has no rule of this kind for
+    them and `gateway-up.sh` gives cluster DNS no answer for them (known
+    from the code, not run).
 
 ## Lifecycle
 
@@ -477,6 +495,22 @@ needs a change upstream and what to fix first here.
    `last-applied` annotation by `kubectl apply`, and `ttl_secs` omitted so
    session tokens never expire
    (`harness/gateway/gateway.toml.tmpl`, `gateway-up.sh`).
+9. **An endpoint with `tls: skip` goes around the sandbox policy for plain
+   HTTP.** Substrate's egress selects the rule of a plain HTTP request by
+   its `Host` header and dials that name. It does not use the address that
+   the actor dialed. The supervisor checks the header against the endpoint
+   of the connection, but not on an endpoint with `tls: skip`, whose bytes
+   it does not read. A workload with such an endpoint on a port can name
+   another host in its request, and it reaches each host that its actor has
+   a plain HTTP rule for on that port: the endpoint of the agents, a plain
+   HTTP host of `network.egress`, and the operator's host on a port that
+   the policy names for it. Run at the pins with an actor that had a plain
+   HTTP rule for a second host on the port of a `tls: skip` endpoint: the
+   workload got a file from the second host. Through an endpoint with no
+   `protocol`, and through one with `protocol: tcp`, the supervisor
+   answered 403 `request_authority_mismatch`. For this reason the rule for
+   the operator's host has only the ports that the sandbox's policy names
+   for it.
 
 ## Harness and portability
 
@@ -563,7 +597,9 @@ needs a change upstream and what to fix first here.
   only for the runtime generation it started with (`sandbox_auth.rs`), so no
   supervisor can attach to a running sandbox after a resume; no deadline for
   Provisioning after Ready and no `stop` or `start` from it; Stopped and
-  Suspended phases that reject every sandbox token. What would close the
+  Suspended phases that reject every sandbox token; a relay that closes the
+  workload's connection after a request with `Connection: close` only when
+  the upstream closes its side. What would close the
   memory gap (Lifecycle 1) is a suspend and resume contract that keeps the
   running workload and reattaches its supervisor at the new generation. The
   driver would then ask for memory snapshots.
@@ -578,9 +614,11 @@ needs a change upstream and what to fix first here.
   sandbox has the same agent keys and a reader of a template has them
   (Security 2), an egress that verifies an `https` origin against the
   public roots only, so no in-cluster service can sit behind an `https` rule,
-  and an API server whose Postgres pool grows with the CPUs of the host while
+  an API server whose Postgres pool grows with the CPUs of the host while
   the bundled Postgres takes 100 connections (`kind-up.sh` sets the pool to
-  40 at most).
+  40 at most), and an egress with no rule for TCP that is neither HTTP nor
+  TLS, which selects the rule of a plain HTTP request by the `Host` header
+  alone (Security 9).
 
 ## What to fix first
 

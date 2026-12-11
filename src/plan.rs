@@ -8,6 +8,7 @@
 //! boundary types.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use openshell_core::SandboxSessionId;
@@ -37,6 +38,8 @@ pub struct Gateway {
     pub endpoint: String,
     pub tls_ca_pem: Option<String>,
     pub tls_server_name: Option<String>,
+    /// The address a supervisor dials for `host.openshell.internal`.
+    pub host_gateway_ip: Option<IpAddr>,
 }
 
 /// What the two agents of an actor run for one generation: a part for each
@@ -203,7 +206,7 @@ fn launch_with(
             server_name: tls.server_name.clone(),
             trust_anchor_pem: tls.trust_anchor_pem.clone(),
         },
-        host_gateway_ip: None,
+        host_gateway_ip: gateway.host_gateway_ip,
         resource_claims,
         provisioning_evidence: evidence,
     };
@@ -433,6 +436,7 @@ pub(crate) mod tests {
             endpoint: "https://gateway.test:17670".to_string(),
             tls_ca_pem: Some("gateway ca".to_string()),
             tls_server_name: Some("gateway.test".to_string()),
+            host_gateway_ip: Some("172.18.0.1".parse().unwrap()),
         }
     }
 

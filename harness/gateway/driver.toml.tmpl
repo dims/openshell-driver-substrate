@@ -35,6 +35,8 @@ gateway_ca_file = "/etc/openshell-gateway-ca/ca.crt"
 egress = [${EGRESS}]
 # EGRESS_FROM_POLICY of gateway-up.sh.
 egress_from_policy = ${EGRESS_FROM_POLICY}
+# HOST_GATEWAY_IP of gateway-up.sh: the address of host.openshell.internal.
+host_gateway_ip = "${HOST_GATEWAY_IP}"
 
 [tokens]
 issuer = "https://idp.ate-system.svc"

@@ -5,6 +5,7 @@
 //! deployment, as typed values. A caller's sandbox spec changes none of it.
 
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use openshell_core::sandbox_env::{DEFAULT_SANDBOX_GID, DEFAULT_SANDBOX_UID};
@@ -136,6 +137,12 @@ pub struct Network {
     /// whatever its policy allows.
     #[serde(default)]
     pub egress_from_policy: bool,
+    /// The address of `host.openshell.internal`. A supervisor dials it for
+    /// the name, and an actor whose sandbox's policy names the host gets an
+    /// egress rule for the name. Cluster DNS must answer the name with it
+    /// too: Substrate's egress dials what cluster DNS answers. Without it a
+    /// sandbox does not have the name.
+    pub host_gateway_ip: Option<Ipv4Addr>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -254,6 +261,14 @@ pub fn parse(text: &str) -> Result<Config, String> {
             return Err(format!("the port of {key} {host:?} is 0"));
         }
     }
+    if let Some(ip) = network
+        .host_gateway_ip
+        .filter(|ip| ip.octets()[0] == 0 || ip.is_loopback() || ip.is_link_local())
+    {
+        return Err(format!(
+            "network.host_gateway_ip {ip}: Substrate's egress does not dial this address"
+        ));
+    }
     // A relative path would depend on where the driver was started.
     for (key, path) in [
         ("state_dir", Some(&config.state_dir)),
@@ -314,6 +329,7 @@ pub(crate) mod tests {
             ),
             ("LARGEST_MEMORY", "1Gi"),
             ("EGRESS_FROM_POLICY", "false"),
+            ("HOST_GATEWAY_IP", "172.18.0.1"),
             ("WORKLOAD_UID", "1000"),
             ("WORKLOAD_GID", "1001"),
         ] {
@@ -353,6 +369,13 @@ pub(crate) mod tests {
         // A file without the key: the hosts of the file only.
         let config = parse(&example_text().replace(off, "")).unwrap();
         assert!(!config.network.egress_from_policy);
+        let address = "host_gateway_ip = \"172.18.0.1\"\n";
+        assert_eq!(
+            config.network.host_gateway_ip,
+            Some(Ipv4Addr::new(172, 18, 0, 1))
+        );
+        let config = parse(&example_text().replace(address, "")).unwrap();
+        assert_eq!(config.network.host_gateway_ip, None);
         assert_eq!(config.control.client_cert_file, None);
         let workload = Workload {
             uid: 1000,
@@ -491,6 +514,30 @@ pub(crate) mod tests {
                 "{ host = \"ollama.",
                 "{ host = \"ollama:80.",
                 "network.egress.host",
+            ),
+            (
+                "a host address that is no IPv4 address",
+                "\"172.18.0.1\"",
+                "\"fd00::1\"",
+                "invalid IPv4 address syntax",
+            ),
+            (
+                "a host address on loopback",
+                "\"172.18.0.1\"",
+                "\"127.0.0.1\"",
+                "network.host_gateway_ip 127.0.0.1",
+            ),
+            (
+                "a link-local host address",
+                "\"172.18.0.1\"",
+                "\"169.254.1.1\"",
+                "network.host_gateway_ip 169.254.1.1",
+            ),
+            (
+                "a host address of network 0",
+                "\"172.18.0.1\"",
+                "\"0.0.0.1\"",
+                "network.host_gateway_ip 0.0.0.1",
             ),
             (
                 "an empty Control endpoint",

@@ -17,7 +17,7 @@ file: /tmp/openshell-supervisor/runtime-descriptor.json 600
 {
   "boundary_id": "s1",
   "generation": "generation-1",
-  "host_gateway_ip": null,
+  "host_gateway_ip": "172.18.0.1",
   "provisioning_evidence": {
     "evidence_digest": "4d4183be348ad4b2ec1a8060087336691caa1ec8339e4570a04f38fcb07f4bac",
     "generation": "generation-1"

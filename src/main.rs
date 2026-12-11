@@ -53,6 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         endpoint: format!("https://{}:{}", network.gateway_host, network.gateway_port),
         tls_ca_pem: network.gateway_ca_file.as_deref().map(read).transpose()?,
         tls_server_name: Some(network.gateway_host.clone()),
+        host_gateway_ip: network.host_gateway_ip.map(Into::into),
     };
     let registry = Arc::new(registry::Registry::open(
         config.state_dir.join("sandboxes"),

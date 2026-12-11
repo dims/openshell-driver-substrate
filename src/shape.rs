@@ -15,8 +15,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use openshell_core::host_pattern::host_matches;
 use openshell_core::proto::compute::v1::DriverSandbox;
-use openshell_core::proto::sandbox::v1::SandboxPolicy;
+use openshell_core::proto::sandbox::v1::{NetworkEndpoint, SandboxPolicy};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use tonic::Status;
@@ -382,6 +383,9 @@ fn is_pattern(host: &str) -> bool {
     name.len() <= 253 && name.split('.').all(label) && !last.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// OpenShell's name for the host of the operator.
+const HOST_ALIAS: &str = "host.openshell.internal";
+
 /// The egress rules of an actor, and the hosts of `policy` that get none.
 /// Every actor gets the endpoint of the agents, with the actor's JWT put on
 /// the request; the gateway, whose TLS passes through; and the hosts the
@@ -390,6 +394,9 @@ fn is_pattern(host: &str) -> bool {
 /// HTTP, each other port as TLS that passes through, because the policy
 /// does not say which of the two a host speaks. Substrate refuses two rules
 /// for one name and port, so a host of the configuration keeps its rule.
+/// With `network.host_gateway_ip` an actor gets `host.openshell.internal`
+/// as plain HTTP on the ports of the endpoints of its sandbox's policy that
+/// match the name, and no other rule for the name from the policy.
 pub fn egress_rules(
     config: &Config,
     policy: Option<&SandboxPolicy>,
@@ -443,9 +450,6 @@ pub fn egress_rules(
             http(one(&e.host), e.port, None)
         }
     }));
-    let Some(policy) = policy.filter(|_| network.egress_from_policy) else {
-        return (rules, Vec::new());
-    };
     let configured: BTreeSet<(&str, u16)> = [
         (network.launch_host.as_str(), network.launch_port),
         (network.gateway_host.as_str(), network.gateway_port),
@@ -453,19 +457,56 @@ pub fn egress_rules(
     .into_iter()
     .chain(network.egress.iter().map(|e| (e.host.as_str(), e.port)))
     .collect();
+    // As the supervisor reads a host of the policy: a pattern, and the dots
+    // at its end do not count.
+    let with_gateway = network.host_gateway_ip.is_some();
+    let admits_host = |endpoint: &&NetworkEndpoint| {
+        with_gateway && host_matches(endpoint.host.trim_end_matches('.'), HOST_ALIAS) == Ok(true)
+    };
+    let is_host = |endpoint: &&NetworkEndpoint| {
+        with_gateway
+            && endpoint
+                .host
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(HOST_ALIAS)
+    };
+    let host_ports: BTreeSet<u16> = policy
+        .into_iter()
+        .flat_map(|policy| policy.network_policies.values())
+        .flat_map(|rule| &rule.endpoints)
+        .filter(admits_host)
+        .flat_map(port_numbers)
+        .filter_map(|&number| u16::try_from(number).ok())
+        .filter(|&port| port != 0 && !configured.contains(&(HOST_ALIAS, port)))
+        .collect();
+    let host_ports: Vec<i32> = host_ports.into_iter().map(i32::from).collect();
+    // Substrate takes 16 port numbers in a rule.
+    for numbers in host_ports.chunks(16) {
+        rules.push(ateapi::EgressRule {
+            http: Some(ateapi::HttpRule {
+                hostnames: vec![HOST_ALIAS.to_string()],
+                ports: Some(ateapi::Ports {
+                    numbers: numbers.to_vec(),
+                    ..Default::default()
+                }),
+                effects: None,
+            }),
+            ..Default::default()
+        });
+    }
+    let Some(policy) = policy.filter(|_| network.egress_from_policy) else {
+        return (rules, Vec::new());
+    };
     let mut hosts: BTreeMap<u16, BTreeSet<String>> = BTreeMap::new();
     let mut skipped = BTreeSet::new();
     if policy.cedar_policy.is_some() {
         skipped.insert("the Cedar policy".to_string());
     }
-    for endpoint in policy.network_policies.values().flat_map(|r| &r.endpoints) {
+    let endpoints = policy.network_policies.values().flat_map(|r| &r.endpoints);
+    // The host of the operator has its rule, and a second one would tie.
+    for endpoint in endpoints.filter(|endpoint| !is_host(endpoint)) {
         let host = endpoint.host.to_ascii_lowercase();
-        let numbers = if endpoint.ports.is_empty() {
-            std::slice::from_ref(&endpoint.port)
-        } else {
-            &endpoint.ports[..]
-        };
-        for &number in numbers {
+        for &number in port_numbers(endpoint) {
             match u16::try_from(number) {
                 Ok(port) if port != 0 && is_pattern(&host) => {
                     if !configured.contains(&(host.as_str(), port)) {
@@ -492,6 +533,15 @@ pub fn egress_rules(
     (rules, skipped.into_iter().collect())
 }
 
+/// The ports of `endpoint`: `ports`, or `port` when `ports` is empty.
+fn port_numbers(endpoint: &NetworkEndpoint) -> &[u32] {
+    if endpoint.ports.is_empty() {
+        std::slice::from_ref(&endpoint.port)
+    } else {
+        &endpoint.ports
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::Path;
@@ -500,7 +550,7 @@ pub(crate) mod tests {
         DriverResourceRequirements, DriverSandboxSpec, DriverSandboxTemplate,
         GpuResourceRequirements, ResourceRequirements, WorkloadIdentityRequest,
     };
-    use openshell_core::proto::sandbox::v1::{NetworkEndpoint, NetworkPolicyRule, ProcessPolicy};
+    use openshell_core::proto::sandbox::v1::{NetworkPolicyRule, ProcessPolicy};
     use tonic::Code;
 
     use super::*;
@@ -717,6 +767,78 @@ pub(crate) mod tests {
         let agent = &other_identity.containers[0].command;
         let uid = agent.iter().position(|word| word == "--uid").unwrap();
         assert_eq!(agent[uid + 1..uid + 4], ["1234", "--gid", "1001"]);
+    }
+
+    #[test]
+    fn the_host_of_the_operator_gets_a_rule_for_the_ports_that_the_policy_names() {
+        let mut config = example();
+        let base = egress_rules(&config, None).0;
+        let named = policy(&[
+            (HOST_ALIAS, 8080, &[]),
+            ("HOST.OpenShell.Internal", 0, &[9090, 8080, 0, 65536]),
+            ("example.com", 8081, &[]),
+            // The supervisor takes each of these three for the name too.
+            ("host.openshell.internal.", 7071, &[]),
+            ("*.openshell.internal", 7072, &[]),
+            ("**.internal", 7073, &[]),
+            // `*` is one label.
+            ("*.internal", 7074, &[]),
+        ]);
+        let added = |config: &Config, policy: &SandboxPolicy| -> Vec<String> {
+            let rules = egress_rules(config, Some(policy)).0;
+            assert_eq!(rules[..base.len()], base[..]);
+            rules[base.len()..].iter().map(brief).collect()
+        };
+        let of_host = "http [7071, 7072, 7073, 8080, 9090] host.openshell.internal";
+        assert_eq!(added(&config, &named), [of_host]);
+
+        config.network.egress_from_policy = true;
+        assert_eq!(
+            added(&config, &named),
+            [
+                of_host,
+                "tls [7072] *.openshell.internal",
+                "tls [7074] *.internal",
+                "tls [8081] example.com",
+            ]
+        );
+        // The name with a dot has its rule, so it is not in this list.
+        assert_eq!(
+            egress_rules(&config, Some(&named)).1,
+            [r#""**.internal":7073"#]
+        );
+        config.network.egress_from_policy = false;
+
+        let many: Vec<u32> = (1..=17).collect();
+        assert_eq!(
+            added(&config, &policy(&[(HOST_ALIAS, 0, &many)])),
+            [
+                format!("http {:?} host.openshell.internal", &many[..16]),
+                "http [17] host.openshell.internal".to_string(),
+            ]
+        );
+
+        config.network.host_gateway_ip = None;
+        assert!(added(&config, &named).is_empty());
+
+        // A port of the name that the configuration has a rule for stays
+        // with that rule: Substrate refuses two rules for one name and port.
+        let mut config = example();
+        config.network.egress[0].host = HOST_ALIAS.to_string();
+        config.network.egress[0].port = 8080;
+        let rules = egress_rules(&config, Some(&named)).0;
+        let of_name: Vec<String> = rules
+            .iter()
+            .map(brief)
+            .filter(|rule| rule.ends_with(HOST_ALIAS))
+            .collect();
+        assert_eq!(
+            of_name,
+            [
+                "http [8080] host.openshell.internal",
+                "http [7071, 7072, 7073, 9090] host.openshell.internal",
+            ]
+        );
     }
 
     #[test]
