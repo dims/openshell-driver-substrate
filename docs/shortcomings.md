@@ -504,7 +504,8 @@ needs a change upstream and what to fix first here.
    another host in its request, and it reaches each host that its actor has
    a plain HTTP rule for on that port: the endpoint of the agents, a plain
    HTTP host of `network.egress`, and the operator's host on a port that
-   the policy names for it. Run at the pins with an actor that had a plain
+   the policy names for it. Run at the OpenShell pin before `v0.1.12` with
+   an actor that had a plain
    HTTP rule for a second host on the port of a `tls: skip` endpoint: the
    workload got a file from the second host. Through an endpoint with no
    `protocol`, and through one with `protocol: tcp`, the supervisor
@@ -582,11 +583,12 @@ needs a change upstream and what to fix first here.
    actor, or ends the child of an agent in a sandbox that runs. No script
    repeats the checks of what a workload reads, signals and
    reaches inside the actor (Security 2, 4 and 5): they ran by hand at the
-   pins.
-4. **3 of OpenShell's 92 conformance tests cannot run.**
-   `harness/scripts/conformance.sh` runs the other 89, by hand, and skips
-   the 3 of `harness/conformance/unsupported.txt`. The 89 pass at the pins
-   on amd64 and on arm64. Of the 3,
+   OpenShell pin before `v0.1.12`.
+4. **3 of OpenShell's 95 conformance tests cannot run.**
+   `harness/scripts/conformance.sh` runs the other 92, by hand, and skips
+   the 3 of `harness/conformance/unsupported.txt`. The 92 pass at the pins
+   on amd64. The last arm64 run was at the OpenShell pin before `v0.1.12`,
+   where the 89 that ran passed. Of the 3,
    `network_egress::tls_skip_relays_opaque_bytes` and
    `network_egress::fail_open_middleware_relays_uninspectable_traffic` send
    bytes that are not HTTP, and the client of

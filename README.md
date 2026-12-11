@@ -14,8 +14,10 @@ runs OpenShell's supervisor image, both unchanged. A stock
 create` reaches `Ready` in a few seconds, and `exec`, `logs`, `stop`, `start`
 and `delete` work. The workload in [`examples/helpdesk`](examples/helpdesk)
 runs inside a real OpenShell sandbox, and its egress is mediated by the
-supervisor. The lifecycle test passes on arm64 and on amd64. Of OpenShell's 92
-conformance tests, 89 pass on amd64 and on arm64.
+supervisor. On amd64 the lifecycle test passes, and 92 of OpenShell's 95
+conformance tests pass. The last arm64 run was at the OpenShell pin before
+`v0.1.12`: the lifecycle test passed, and 89 of that pin's 92 conformance
+tests.
 
 Each start boots the micro-VM and starts a new workload. A stop keeps the
 changes that each container made to its root file system, so the files of
@@ -401,7 +403,7 @@ its CLI that stays: the rolling `dev` release has the CLI of the newest
 commit only. For a commit, `gateway-up.sh` builds the CLI from OpenShell's
 source in the clone `$WORK/openshell`. `OPENSHELL_CLI_DIR` names a directory
 with a saved CLI tarball and `openshell-checksums-sha256.txt`, in place of
-the download or the build. `OPENSHELL_VERSION=0.1.11` passes
+the download or the build. `OPENSHELL_VERSION=0.1.12` passes
 `gateway-test.sh` with this driver. Only `gateway-up.sh` and
 `conformance.sh` read the variable, so give each run of `gateway-up.sh` the
 same value.
@@ -539,11 +541,11 @@ harness/scripts/conformance.sh    # about twenty minutes
 
 `conformance.sh` builds OpenShell's `openshell-conformance` program at the
 pinned commit, registers the harness gateway with `client-config.sh` in a CLI
-config directory of its own, and runs the suite one test at a time: 89 of the
-92 run. The other 3 are named in `harness/conformance/unsupported.txt` and
+config directory of its own, and runs the suite one test at a time: 92 of the
+95 run. The other 3 are named in `harness/conformance/unsupported.txt` and
 are reported as skipped: two send bytes that are not HTTP to a server on the
 test machine, and the client of one waits for the end of a connection that
-stays open ([`docs/shortcomings.md`](docs/shortcomings.md)). 23 of the 89
+stays open ([`docs/shortcomings.md`](docs/shortcomings.md)). 24 of the 92
 start a server on this host, which a sandbox reaches as
 `host.openshell.internal`, so the script checks first that a pod reaches a
 listener here by that name. An argument is a filter
