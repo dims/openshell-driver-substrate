@@ -1,31 +1,11 @@
 # The tests of OpenShell's conformance suite that this driver cannot run, as
-# OPENSHELL_TEST_UNSUPPORTED entries: <test>=<issue>. Each starts a server on
-# the test machine that the sandbox must reach as host.openshell.internal, and
-# this driver gives the sandbox no route to the test machine.
+# OPENSHELL_TEST_UNSUPPORTED entries: <test>=<reason>. A sandbox reaches a
+# server on the test machine through Substrate's egress, which is an HTTP
+# proxy. The first two tests send bytes that are not HTTP, and the egress
+# answers them with 400. The client of the third sends Connection: close and
+# reads to the end of the connection, which the supervisor closes only when
+# the upstream does, and the egress keeps it open.
 # harness/scripts/conformance.sh joins the lines.
-conformance::credential_gating::profile_rest_endpoint_keeps_body_placeholder=https://github.com/ai-openshell/openshell/issues/5409
-conformance::credential_gating::profile_websocket_endpoint_denies_binary_frames=https://github.com/ai-openshell/openshell/issues/5409
-conformance::credential_gating::policy_binding_rest_body_keeps_placeholder_without_rewrite=https://github.com/ai-openshell/openshell/issues/5409
-conformance::credential_gating::policy_binding_rest_body_rewrite_sends_secret_upstream=https://github.com/ai-openshell/openshell/issues/5409
-conformance::credential_gating::profile_rest_endpoint_rewrites_header_and_body=https://github.com/ai-openshell/openshell/issues/5409
-conformance::credential_gating::profile_websocket_endpoint_rewrites_text_frames=https://github.com/ai-openshell/openshell/issues/5409
-conformance::credential_gating::profile_endpoints_bind_static_credentials=https://github.com/ai-openshell/openshell/issues/5409
-conformance::network_egress::policy_reload_denies_new_and_open_connections=https://github.com/ai-openshell/openshell/issues/5409
-conformance::network_egress::ambiguous_policy_update_is_rejected_and_active_policy_kept=https://github.com/ai-openshell/openshell/issues/5409
-conformance::network_egress::tls_skip_relays_opaque_bytes=https://github.com/ai-openshell/openshell/issues/5409
-conformance::network_egress::middleware_redacts_request_bodies=https://github.com/ai-openshell/openshell/issues/5409
-conformance::network_egress::fail_closed_middleware_blocks_uninspectable_traffic=https://github.com/ai-openshell/openshell/issues/5409
-conformance::network_egress::fail_open_middleware_relays_uninspectable_traffic=https://github.com/ai-openshell/openshell/issues/5409
-conformance::network_egress::pipelined_request_is_authorized_separately=https://github.com/ai-openshell/openshell/issues/5409
-conformance::network_egress::chunked_pipelined_request_is_authorized_separately=https://github.com/ai-openshell/openshell/issues/5409
-conformance::network_l7::mcp::mcp_sessionless_discovery_tools_and_subscription=https://github.com/ai-openshell/openshell/issues/5409
-conformance::network_l7::mcp::mcp_legacy_revisions_authorize_tools=https://github.com/ai-openshell/openshell/issues/5409
-conformance::network_l7::mcp::mcp_multi_version_endpoint_authorizes_tools=https://github.com/ai-openshell/openshell/issues/5409
-conformance::network_l7::rest_rules_allow_get_and_deny_post=https://github.com/ai-openshell/openshell/issues/5409
-conformance::network_l7::rest_upgrade_is_refused_in_enforce_and_audit_modes=https://github.com/ai-openshell/openshell/issues/5409
-conformance::network_l7::graphql_rules_allow_and_deny_operations=https://github.com/ai-openshell/openshell/issues/5409
-conformance::network_l7::jsonrpc_rules_allow_and_deny_methods=https://github.com/ai-openshell/openshell/issues/5409
-conformance::network_l7::jsonrpc_default_audit_mode_still_denies_response_frames=https://github.com/ai-openshell/openshell/issues/5409
-conformance::provider_credentials::header_credential_is_refused_in_other_request_locations=https://github.com/ai-openshell/openshell/issues/5409
-conformance::provider_credentials::api_key_header_credential_is_refused_in_other_request_locations=https://github.com/ai-openshell/openshell/issues/5409
-conformance::provider_credentials::query_credential_is_refused_in_other_request_locations=https://github.com/ai-openshell/openshell/issues/5409
+conformance::network_egress::tls_skip_relays_opaque_bytes=https://github.com/agent-substrate/substrate/issues/3873
+conformance::network_egress::fail_open_middleware_relays_uninspectable_traffic=https://github.com/agent-substrate/substrate/issues/3873
+conformance::credential_gating::profile_endpoints_bind_static_credentials=https://github.com/dims/openshell-driver-substrate/blob/main/docs/shortcomings.md

@@ -4,7 +4,9 @@
 # registers the gateway in a CLI config directory of its own with
 # client-config.sh, waits for the gateway, then runs the suite. Needs the Ubuntu image of
 # harness/conformance/build.sh, built before gateway-up.sh so that it is the
-# gateway's default image. The last line
+# gateway's default image. Many tests start a server on this host, which a
+# sandbox reaches as host.openshell.internal: the script checks first that a
+# pod of the cluster reaches one. The last line
 # printed is CONFORMANCE_EXIT=<rc>: 0 every test passed, 1 a test failed,
 # 2 tests could not run.
 #
@@ -33,12 +35,13 @@ PKI=$WORK/gateway/pki
 SRC=$WORK/openshell
 OUT=$WORK/logs/conformance/$(date -u +%Y%m%dT%H%M%SZ)
 export PATH=$WORK/bin:$PATH
-rc=2 PF=''
+rc=2 PF='' LISTENER=''
 
 step() { printf '\n== %s %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
 fail() { echo "FAILED: $*" >&2; exit 2; }
 finish() {
   [ -z "$PF" ] || kill "$PF" 2>/dev/null
+  [ -z "$LISTENER" ] || kill "$LISTENER" 2>/dev/null
   echo "CONFORMANCE_EXIT=$rc"
   exit "$rc"
 }
@@ -48,7 +51,7 @@ OPENSHELL_TEST_UNSUPPORTED=$(grep -v '^#' "$REPO/harness/conformance/unsupported
 export OPENSHELL_TEST_UNSUPPORTED
 
 step "tools"
-for t in cargo git kubectl openssl ssh ssh-keygen openshell; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
+for t in cargo git kubectl openssl python3 ssh ssh-keygen openshell; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
 [[ $OPENSHELL_VERSION =~ ^[0-9a-f]{40}$ ]] || fail "OPENSHELL_VERSION must be a commit, and it is $OPENSHELL_VERSION"
 # The suite tests the CLI of its own commit, which reports <next version>-dev.<n>+g<commit>.
 [[ $(openshell --version) == *"+g${OPENSHELL_VERSION:0:7}"* ]] ||
@@ -58,8 +61,10 @@ for t in cargo git kubectl openssl ssh ssh-keygen openshell; do command -v "$t" 
 # shellcheck source=/dev/null  # CONFORMANCE_IMAGE
 . "$REPO/out/conformance.env"
 TEST_IMAGE=$CONFORMANCE_IMAGE
-kubectl -n "$ATESPACE" get configmap openshell-driver-config -o jsonpath='{.data.driver\.toml}' | grep -qxF "default = \"$TEST_IMAGE\"" ||
+driver_toml=$(kubectl -n "$ATESPACE" get configmap openshell-driver-config -o jsonpath='{.data.driver\.toml}')
+grep -qxF "default = \"$TEST_IMAGE\"" <<<"$driver_toml" ||
   fail "the gateway's default image is not $TEST_IMAGE: run gateway-up.sh after harness/conformance/build.sh"
+grep -q '^host_gateway_ip = ' <<<"$driver_toml" || fail "the driver has no host_gateway_ip: run gateway-up.sh"
 mkdir -p "$OUT"
 
 step "openshell-conformance at $OPENSHELL_VERSION"
@@ -90,6 +95,19 @@ export OPENSHELL_BIN
 export OPENSHELL_TEST_BASE_IMAGE=${OPENSHELL_TEST_BASE_IMAGE:-$TEST_IMAGE}
 export OPENSHELL_TEST_PYTHON_IMAGE=${OPENSHELL_TEST_PYTHON_IMAGE:-$TEST_IMAGE}
 echo "test images: base $OPENSHELL_TEST_BASE_IMAGE, python $OPENSHELL_TEST_PYTHON_IMAGE"
+
+step "host.openshell.internal"
+python3 "$REPO/harness/scripts/listen-once.py" "$OUT/host-probe.port" &
+LISTENER=$!
+for _ in $(seq 50); do [ -s "$OUT/host-probe.port" ] && break; sleep 0.1; done
+[ -s "$OUT/host-probe.port" ] || fail "listen-once.py wrote no port"
+kubectl -n "$ATESPACE" exec deploy/openshell-gateway -c driver -- \
+  timeout 10 bash -c "exec 3<>/dev/tcp/host.openshell.internal/$(cat "$OUT/host-probe.port")" > "$OUT/host-probe.log" 2>&1 || {
+  cat "$OUT/host-probe.log" >&2
+  fail "a pod does not reach this host as host.openshell.internal: see the host firewall notes of the README"
+}
+LISTENER=''
+echo "a pod reaches this host"
 
 step "ready"
 "$CONF" list > "$OUT/list.txt" || fail "openshell-conformance list"

@@ -14,8 +14,9 @@ runs OpenShell's supervisor image, both unchanged. A stock
 create` reaches `Ready` in a few seconds, and `exec`, `logs`, `stop`, `start`
 and `delete` work. The workload in [`examples/helpdesk`](examples/helpdesk)
 runs inside a real OpenShell sandbox, and its egress is mediated by the
-supervisor. The lifecycle test and 66 of OpenShell's conformance tests pass on
-arm64 and on amd64.
+supervisor. The lifecycle test passes on arm64 and on amd64. Of OpenShell's 92
+conformance tests, 89 pass on amd64. On arm64 the 66 that start no server on
+the test machine pass, and the others have not run there.
 
 Each start boots the micro-VM and starts a new workload. A stop keeps the
 changes that each container made to its root file system, so the files of
@@ -297,6 +298,16 @@ iptables -I INPUT -i docker0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEP
 iptables -I INPUT -i br-+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 ```
 
+On such a host `host.openshell.internal` needs one more rule. A sandbox's
+connection to the host comes from Substrate's egress, a pod of the kind
+cluster, so it is a new connection on the bridge of the Docker network
+`kind`. `conformance.sh` checks for it before the tests. The network must
+exist, so add the rule after `kind-up.sh`:
+
+```sh
+iptables -I INPUT -i "br-$(docker network inspect kind -f '{{.Id}}' | cut -c1-12)" -p tcp --dport 1024:65535 -j ACCEPT
+```
+
 ### 1. Substrate on kind
 
 ```sh
@@ -524,16 +535,19 @@ and a lifecycle run with it.
 POOL_REPLICAS=5 harness/scripts/kind-up.sh    # step 1 again: it changes the pool only
 harness/conformance/build.sh      # the image the tests start their sandboxes from
 harness/scripts/gateway-up.sh     # again: that image is now the gateway's default image
-harness/scripts/conformance.sh    # eight to ten minutes
+harness/scripts/conformance.sh    # about twenty minutes
 ```
 
 `conformance.sh` builds OpenShell's `openshell-conformance` program at the
 pinned commit, registers the harness gateway with `client-config.sh` in a CLI
-config directory of its own, and runs the suite one test at a time: 66 of the
-92 run. The other 26 are named in `harness/conformance/unsupported.txt` and
-are reported as skipped. Each starts a server on the test machine that the sandbox must reach
-as `host.openshell.internal`, and this driver gives a sandbox no route to it
-([`docs/shortcomings.md`](docs/shortcomings.md)). An argument is a filter
+config directory of its own, and runs the suite one test at a time: 89 of the
+92 run. The other 3 are named in `harness/conformance/unsupported.txt` and
+are reported as skipped: two send bytes that are not HTTP to a server on the
+test machine, and the client of one waits for the end of a connection that
+stays open ([`docs/shortcomings.md`](docs/shortcomings.md)). 23 of the 89
+start a server on this host, which a sandbox reaches as
+`host.openshell.internal`, so the script checks first that a pod reaches a
+listener here by that name. An argument is a filter
 and runs a part of the suite: `harness/scripts/conformance.sh smoke::`. The
 last line is `CONFORMANCE_EXIT=<rc>`, and the report is
 `$WORK/logs/conformance/<time>/junit.xml`.

@@ -583,12 +583,17 @@ needs a change upstream and what to fix first here.
    repeats the checks of what a workload reads, signals and
    reaches inside the actor (Security 2, 4 and 5): they ran by hand at the
    pins.
-4. **26 of OpenShell's 92 conformance tests cannot run.**
-   `harness/scripts/conformance.sh` runs the other 66, by hand, and skips
-   the 26 of `harness/conformance/unsupported.txt`. They pass at the pins
-   on amd64 and on arm64. The others need `host.openshell.internal`
-   (What a gateway user loses, item 11): all of `network_egress` and
-   `network_l7`, 7 of `credential_gating` and 3 of `provider_credentials`.
+4. **3 of OpenShell's 92 conformance tests cannot run.**
+   `harness/scripts/conformance.sh` runs the other 89, by hand, and skips
+   the 3 of `harness/conformance/unsupported.txt`. The 89 pass at the pins
+   on amd64. On arm64 the 66 that start no server on the test machine pass,
+   and the other 23 have not run there. Of the 3,
+   `network_egress::tls_skip_relays_opaque_bytes` and
+   `network_egress::fail_open_middleware_relays_uninspectable_traffic` send
+   bytes that are not HTTP, and the client of
+   `credential_gating::profile_endpoints_bind_static_credentials` reads to
+   the end of a connection that stays open (What a gateway user loses,
+   item 11).
 
 ## What needs a change upstream
 
