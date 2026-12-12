@@ -11,6 +11,8 @@ set -o errexit -o nounset -o pipefail
 shopt -s inherit_errexit
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 export DEBIAN_FRONTEND=noninteractive
+# needrestart would restart the host's services after an upgrade of a library.
+export NEEDRESTART_SUSPEND=1
 case $(uname -m) in
   x86_64) ARCH=amd64 ;;
   aarch64) ARCH=arm64 ;;
