@@ -1,7 +1,8 @@
 # Shortcomings
 
 What this implementation does not do, does only in the harness, or does
-because OpenShell (`v0.1.12`) or Substrate leaves it no other way.
+because OpenShell (`main`, commit `d8707611f`) or Substrate leaves it no
+other way.
 Each item names the file that decides it. The last two sections say what
 needs a change upstream and what to fix first here.
 
@@ -528,7 +529,7 @@ needs a change upstream and what to fix first here.
    does not start. No image is published.
 4. **The OpenShell pin is expensive to move.** `src/plan.rs` builds
    `BoundaryConfig` and `SandboxRuntimeDescriptor` by hand and reads the
-   gateway's `SandboxLaunchAuthentication`, all against rev 2b9b53566.
+   gateway's `SandboxLaunchAuthentication`, all against rev d8707611f.
 5. **The model endpoint is in the configuration.** `MODEL_HOST` goes into
    the sandbox policy and the driver's egress rules; a change re-renders both
    and reaches new actors only. `model-up.sh` installs Ollama with

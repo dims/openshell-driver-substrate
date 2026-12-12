@@ -5,8 +5,8 @@ driver for [NVIDIA OpenShell](https://github.com/ai-openshell/openshell), plus t
 harness to reproduce a working run.
 
 OpenShell's per-request sandbox becomes a Substrate actor, so it can be
-snapshotted and resumed. Stock OpenShell (release `v0.1.12`, commit
-`2b9b53566`) runs on Substrate's **micro-VM** sandbox class (`main` of
+snapshotted and resumed. Stock OpenShell (`main` of 2026-12-12, commit
+`d8707611f`) runs on Substrate's **micro-VM** sandbox class (`main` of
 2026-12-11, commit `58e8ad21e`), with no patch to either project. The sandbox
 container runs the image that the request names, and the supervisor container
 runs OpenShell's supervisor image, both unchanged. A stock
@@ -46,7 +46,7 @@ flowchart TB
 
   cli["openshell CLI"]
   kate["kubectl-ate"]
-  gw["openshell-gateway<br/>stock, v0.1.12"]
+  gw["openshell-gateway<br/>stock, main"]
   drv["openshell-driver-substrate<br/>this repository"]
   api["ate-api-server"]
   worker["worker pod<br/>ateworker-microvm"]
@@ -245,10 +245,11 @@ same commit:
 echo <substrate commit> > substrate.rev
 ```
 
-Bumping the OpenShell pin in `Cargo.toml` is not a one-line change:
+The OpenShell pin in `Cargo.toml` is a commit of OpenShell's `main`, and a
+bump can need driver changes:
 `src/plan.rs` builds `BoundaryConfig` and `SandboxRuntimeDescriptor` by
 hand and reads the gateway's `SandboxLaunchAuthentication`, and those types
-move between releases. `src/golden/launch.txt` shows what each container gets,
+move between commits. `src/golden/launch.txt` shows what each container gets,
 so a bump shows there. The harness scripts read their default
 `OPENSHELL_VERSION` from that line (`harness/scripts/pins.sh`).
 
@@ -403,8 +404,7 @@ its CLI that stays: the rolling `dev` release has the CLI of the newest
 commit only. For a commit, `gateway-up.sh` builds the CLI from OpenShell's
 source in the clone `$WORK/openshell`. `OPENSHELL_CLI_DIR` names a directory
 with a saved CLI tarball and `openshell-checksums-sha256.txt`, in place of
-the download or the build. `OPENSHELL_VERSION=0.1.12` passes
-`gateway-test.sh` with this driver. Only `gateway-up.sh` and
+the download or the build. Only `gateway-up.sh` and
 `conformance.sh` read the variable, so give each run of `gateway-up.sh` the
 same value.
 
