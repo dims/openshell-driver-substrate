@@ -306,14 +306,6 @@ needs a change upstream and what to fix first here.
     processes of an actor, its agents would ask for nothing, and the start
     would fail with `actor <name> runs, and its agents did not take the
     launch of this start` (`src/driver.rs`).
-13. **After a boot that failed, the next start can fail in the worker.**
-    Seen one time in the box runs, on amd64. Substrate's micro-VM worker
-    could not remove the cgroup of the actor after a Substrate-side resume
-    that failed (`Failed to remove the actor's cgroup`, `device or resource
-    busy`, in the worker pod log). The next `start` came to the same worker
-    pod and failed there with `virtiofsd socket ... did not appear within
-    10s`, and the sandbox was in Error. The driver repeats no start
-    (item 7). Not tested: a `stop`, then a `start` of that sandbox.
 
 ## State and recovery
 
@@ -396,14 +388,20 @@ needs a change upstream and what to fix first here.
    One who can change the traffic of the hop can also put the token of
    another actor on a request. The driver refuses it, because the box names
    the uid of its actor, and the driver reads that uid before the rest of the
-   box. No one on the hop can make a reply. Closing the rest
-   takes two changes: the driver must serve TLS on the
-   endpoint (it serves only HTTP, `src/main.rs`), and the egress must trust an
-   in-cluster origin, which it does not today: an `https` rule re-originates
-   against the public roots only
-   (`/etc/ssl/certs/ca-certificates.crt` in Substrate's agentgateway egress
-   config), so a servicedns or harness-CA certificate would not verify. The
-   second part is an upstream change.
+   box. No one on the hop can make a reply. Closing the rest takes an
+   `https` rule for the endpoint, which Substrate's egress intercepts and
+   re-originates over TLS. The driver must then serve TLS on the endpoint
+   (it serves only HTTP, `src/main.rs`), the agent must ask over TLS and
+   trust the CA of the egress (it asks over plain HTTP, `agent/src/http.rs`),
+   and the egress must trust the CA of the driver's certificate. The egress
+   verifies an origin against the public roots of its image, or against the
+   bundle of a ConfigMap that the install names
+   (`ate-setup --egress-upstream-ca-bundle-configmap`). The bundle takes the
+   place of the public roots, for each actor and each `https` origin of the
+   install. When actors of the install reach public origins through `https`
+   rules, the operator puts the public roots and the CA of the driver into
+   one bundle. A holder of a CA in the bundle can make a certificate that
+   the egress accepts for any host. The harness sets no bundle.
 2. **A template holds the keys of its agents.** The driver makes a key for
    each container from its own key (`src/keys.rs`) and puts it in the
    environment of that container. A template is shared, and Substrate gives an
@@ -612,14 +610,13 @@ needs a change upstream and what to fix first here.
 - Substrate: no watch RPC, no labels on actors (ownership by name), templates
   never garbage-collected, no `no_new_privileges` field in a container, so
   the agent sets it itself, `Linux.Seccomp`, `ApparmorProfile` and `Sysctl` not settable
-  from a template, `Aborted` on concurrent operations, a micro-VM worker that
-  can keep the cgroup of an actor after a boot that failed (Lifecycle 13),
-  wakeup probes that run
+  from a template, `Aborted` on concurrent operations, wakeup probes that run
   on activation only and cannot say that an activation failed, no value of its
   own for an actor and no template value that a `viewer` cannot read, so each
   sandbox has the same agent keys and a reader of a template has them
-  (Security 2), an egress that verifies an `https` origin against the
-  public roots only, so no in-cluster service can sit behind an `https` rule,
+  (Security 2), an egress with one bundle of roots for the `https` origins
+  of the whole install and none for one rule, so the CA of one origin is
+  trusted for each of them (Security 1),
   an API server whose Postgres pool grows with the CPUs of the host while
   the bundled Postgres takes 100 connections (`kind-up.sh` sets the pool to
   40 at most), and an egress with no rule for TCP that is neither HTTP nor
@@ -628,8 +625,9 @@ needs a change upstream and what to fix first here.
 
 ## What to fix first
 
-1. TLS on the hop from the egress to the driver, which needs an egress that
-   trusts an in-cluster origin (Security 1).
+1. TLS on the hop from the egress to the driver: an `https` rule for the
+   endpoint, TLS in the driver and in the agent, and a bundle with the CA of
+   the driver for the egress (Security 1).
 2. Agent keys that are of one sandbox and that a reader of a template does
    not get, which needs a secret value for each actor in Substrate
    (Security 2).
