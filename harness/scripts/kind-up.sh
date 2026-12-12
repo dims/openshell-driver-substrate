@@ -9,6 +9,9 @@
 #
 # Environment: WORK (default $HOME/openshell-substrate; the Substrate clone,
 # bin/ and logs/ live under it), SUBSTRATE_REF (default the commit in substrate.rev),
+# SUBSTRATE_RELEASE (a release tag such as v1.1.0-rc.3: the install takes the
+# images that the release published and builds none, and SUBSTRATE_REF
+# defaults to the tag),
 # ATESPACE (default ate-openshell-microvm), POOL_REPLICAS (the workers of the
 # pool; each runs one sandbox), WORKER_MEMORY (the memory of a worker, in whole
 # gibibytes; a new pool has 2 workers of 2Gi, and a pool that exists keeps the
@@ -20,7 +23,9 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${WORK:-$HOME/openshell-substrate}
 # shellcheck source=harness/scripts/pins.sh
 . "$REPO/harness/scripts/pins.sh"
-SUBSTRATE_REF=${SUBSTRATE_REF:-$SUBSTRATE_REV}
+SUBSTRATE_RELEASE=${SUBSTRATE_RELEASE:-}
+SUBSTRATE_REF=${SUBSTRATE_REF:-${SUBSTRATE_RELEASE:-$SUBSTRATE_REV}}
+RELEASE_REPO=ghcr.io/agent-substrate/substrate
 export ATESPACE=${ATESPACE:-ate-openshell-microvm}
 POST_KIND_HOOK=${POST_KIND_HOOK:+$(realpath "$POST_KIND_HOOK")}
 INGRESS_CLIENT_ID=spiffe://cluster.local/ns/ate-system/sa/atenet-client
@@ -77,7 +82,9 @@ else
   # Postgres takes 100 connections for the two servers.
   api_pool=$(nproc)
   ((api_pool <= 40)) || api_pool=40
-  go run ./cmd/ate-setup --kind --credential-provider='{"name":"k8s.io"}' deploy ate-system \
+  images=()
+  [ -z "$SUBSTRATE_RELEASE" ] || images=(--image-repo "$RELEASE_REPO" --image-tag "$SUBSTRATE_RELEASE")
+  go run ./cmd/ate-setup --kind --credential-provider='{"name":"k8s.io"}' "${images[@]}" deploy ate-system \
     --sandbox-classes=microvm --ingress-allowed-spiffe-ids="$INGRESS_CLIENT_ID" \
     --ateapi-postgres-pool-max-conns="$api_pool" > "$LOGS/install.log" 2>&1 ||
     { tail -30 "$LOGS/install.log"; fail "ate-setup deploy ate-system"; }
@@ -100,10 +107,18 @@ if [ -n "$pool" ]; then
   POOL_REPLICAS=${POOL_REPLICAS:-$(jq -r .spec.replicas <<<"$pool")}
   WORKER_MEMORY=${WORKER_MEMORY:-$(jq -r .spec.template.resources.limits.memory <<<"$pool")}
 else
-  go run ./cmd/ate-setup --kind publish worker-images > "$LOGS/worker-images.out" 2> "$LOGS/worker-images.err" ||
-    { cat "$LOGS/worker-images.err"; fail "publish worker-images"; }
-  ATEWORKER_MICROVM_IMAGE=$(grep -oE -m1 '[^ ]*ateworker-microvm[^ ]*@sha256:[0-9a-f]{64}' "$LOGS/worker-images.out") ||
-    { cat "$LOGS/worker-images.out"; fail "no ateworker-microvm ref in the publish output"; }
+  if [ -n "$SUBSTRATE_RELEASE" ]; then
+    # shellcheck source=harness/scripts/crane.sh
+    . "$REPO/harness/scripts/crane.sh"
+    digest=$("$CRANE" digest "$RELEASE_REPO/ateworker-microvm:$SUBSTRATE_RELEASE") ||
+      fail "no ateworker-microvm image of $SUBSTRATE_RELEASE in $RELEASE_REPO"
+    ATEWORKER_MICROVM_IMAGE=$RELEASE_REPO/ateworker-microvm@$digest
+  else
+    go run ./cmd/ate-setup --kind publish worker-images > "$LOGS/worker-images.out" 2> "$LOGS/worker-images.err" ||
+      { cat "$LOGS/worker-images.err"; fail "publish worker-images"; }
+    ATEWORKER_MICROVM_IMAGE=$(grep -oE -m1 '[^ ]*ateworker-microvm[^ ]*@sha256:[0-9a-f]{64}' "$LOGS/worker-images.out") ||
+      { cat "$LOGS/worker-images.out"; fail "no ateworker-microvm ref in the publish output"; }
+  fi
   POOL_REPLICAS=${POOL_REPLICAS:-2} WORKER_MEMORY=${WORKER_MEMORY:-2Gi}
 fi
 # The wait below compares the text, and Kubernetes writes 2048Mi as 2Gi.

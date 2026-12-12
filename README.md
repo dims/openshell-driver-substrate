@@ -331,7 +331,10 @@ workers. A rerun fails on a cluster that has the install of another
 Substrate commit: delete the cluster first. The `ate-system` phase prints
 nothing for most of the run, and its progress is in
 `$WORK/logs/install.log`. The last lines are `workers: 2 active` and
-`== <time> done`. Knobs: `WORK`, `SUBSTRATE_REF`, `ATESPACE`,
+`== <time> done`. Knobs: `WORK`, `SUBSTRATE_REF`, `SUBSTRATE_RELEASE` (a
+release tag such as `v1.1.0-rc.3`: the clone is at the tag, and the install
+takes the images that the release published to
+`ghcr.io/agent-substrate/substrate` and builds none), `ATESPACE`,
 `POOL_REPLICAS` (the workers of the pool, 2 in a new pool), `WORKER_MEMORY`
 (the memory of a worker in whole gibibytes, `2Gi` in a new pool),
 `POST_KIND_HOOK`.
