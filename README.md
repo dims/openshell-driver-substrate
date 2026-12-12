@@ -559,9 +559,12 @@ with the content of OpenShell's own test image, without its `USER` line, and
 its sandbox user has uid and gid 1000 (`harness/conformance/Dockerfile`).
 
 This step needs the default `OPENSHELL_VERSION`. `unsupported.txt` names
-tests of the suite at the pinned commit, and the suite tests the CLI of its
-own commit. `conformance.sh` refuses a release version and a CLI of another
-commit.
+tests of the suite at the pinned commit, and the suite tests the CLI of that
+commit. `conformance.sh` refuses a release version and a CLI of another
+commit. With `OPENSHELL_SUITE_REF`, a full commit hash, it builds and runs
+the suite of that commit against the same gateway and CLI, for example the
+head of an open pull request. It fetches the commit when the clone
+`$WORK/openshell` lacks it, and prints both commits after the report.
 
 ---
 
