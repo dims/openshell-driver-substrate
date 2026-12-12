@@ -560,6 +560,13 @@ needs a change upstream and what to fix first here.
    most (`src/endpoint.rs`).
 3. **A driver restart ends the watch stream.** The gateway reopens it after
    2 s; the names survive on disk, and a start in flight is lost.
+4. **The last console line of a sandbox can be a fragment.** The worker pod
+   logs each line of a container as one record. When a delete ends the
+   stream of a container, Substrate logs the bytes after the last newline as
+   a whole line, with no mark. With Substrate at the pin, a container that
+   wrote lines of 6 KB without a pause lost the end of its last line in 5 of
+   5 deletes. A reader of `kubectl-ate logs actor` cannot tell the fragment
+   from a line.
 
 ## Tests
 
@@ -621,9 +628,10 @@ needs a change upstream and what to fix first here.
   trusted for each of them (Security 1),
   an API server whose Postgres pool grows with the CPUs of the host while
   the bundled Postgres takes 100 connections (`kind-up.sh` sets the pool to
-  40 at most), and an egress with no rule for TCP that is neither HTTP nor
+  40 at most), an egress with no rule for TCP that is neither HTTP nor
   TLS, which selects the rule of a plain HTTP request by the `Host` header
-  alone (Security 9).
+  alone (Security 9), and no mark on a console line that a delete cuts
+  (Operations 4).
 
 ## What to fix first
 
