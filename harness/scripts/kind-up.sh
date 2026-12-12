@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Substrate on a kind cluster, ready for the gateway: the install with the
-# micro-VM class, the OpenShell worker pool and the atespace. Steps already
-# done are skipped, except the pool: a rerun gives it the POOL_REPLICAS and
-# the WORKER_MEMORY that are set, and a change of the memory replaces the
-# workers.
+# micro-VM class, the OpenShell worker pool and the atespace. The egress of
+# the install verifies an https origin against a ConfigMap of this script:
+# the launch CA, which signs the certificate of the driver's endpoint, and a
+# copy of the public roots of the egress image. Steps already done are
+# skipped, except two. A rerun makes that copy again. A rerun gives the pool
+# the POOL_REPLICAS and the WORKER_MEMORY that are set, and a change of the
+# memory replaces the workers.
 #
 #   harness/scripts/kind-up.sh
 #
 # Environment: WORK (default $HOME/openshell-substrate; the Substrate clone,
-# bin/ and logs/ live under it), SUBSTRATE_REF (default the commit in substrate.rev),
+# bin/, logs/ and egress-roots/ live under it), SUBSTRATE_REF (default the commit in substrate.rev),
 # SUBSTRATE_RELEASE (a release tag such as v1.1.0-rc.3: the install takes the
 # images that the release published and builds none, and SUBSTRATE_REF
 # defaults to the tag),
@@ -32,6 +35,8 @@ INGRESS_CLIENT_ID=spiffe://cluster.local/ns/ate-system/sa/atenet-client
 POOL=openshell-microvm
 SUBSTRATE=$WORK/substrate
 LOGS=$WORK/logs
+ROOTS=$WORK/egress-roots
+BUNDLE=openshell-egress-roots
 mkdir -p "$WORK/bin" "$LOGS"
 export PATH=$WORK/bin:$PATH
 export GOFLAGS=-buildvcs=false
@@ -45,7 +50,7 @@ wait_for() {  # seconds what command...
 
 step "host"
 [ -e /dev/kvm ] || fail "no /dev/kvm: the micro-VM class needs KVM"
-for t in docker kind kubectl go jq curl envsubst; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
+for t in docker kind kubectl go jq curl envsubst openssl; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
 echo "arch $(uname -m), page size $(getconf PAGESIZE), $(nproc) cpus, $(free -g | awk '/^Mem/ {print $2}') GiB"
 
 step "substrate at $SUBSTRATE_REF"
@@ -72,12 +77,37 @@ docker exec kind-control-plane crictl pull registry.k8s.io/pause:3.10 >/dev/null
 docker exec kind-control-plane test -e /dev/kvm || fail "the kind node has no /dev/kvm"
 echo "node egress and /dev/kvm ok"
 
+step "launch CA"
+if [ ! -f "$ROOTS/ca.crt" ] || [ ! -f "$ROOTS/ca.key" ]; then
+  # The CA signs for the names of the atespace only.
+  err=$(
+    umask 077
+    mkdir -p "$ROOTS"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 -subj "/CN=openshell launch CA" \
+      -addext "basicConstraints=critical,CA:TRUE" -addext "nameConstraints=critical,permitted;DNS:${ATESPACE}.svc.cluster.local" \
+      -keyout "$ROOTS/ca.key" -out "$ROOTS/ca.crt" 2>&1
+  ) || fail "openssl made no launch CA: $err"
+fi
+echo "$ROOTS/ca.crt"
+bundle() {  # file: the ConfigMap of the egress, with the certificates of the file
+  # A client-side apply copies the file into an annotation, which holds 256 KiB.
+  kubectl -n ate-system create configmap "$BUNDLE" --from-file=ca.crt="$1" --dry-run=client -o yaml |
+    kubectl apply --server-side --force-conflicts -f - >/dev/null
+}
+
 step "ate-system"
 if kubectl -n ate-system get deploy ate-api-server >/dev/null 2>&1; then
   installed=$(cat "$WORK/installed-rev" 2>/dev/null || echo unknown)
   echo "present, installed from $installed"
   [[ $(git rev-parse HEAD) == "${installed:-unknown}"* ]] || fail "this checkout is $REV: kind delete cluster to reinstall"
+  mounted=$(kubectl -n ate-system get deploy atenet-egress \
+    -o jsonpath='{.spec.template.spec.volumes[?(@.name=="egress-upstream-ca")].configMap.name}')
+  [ "$mounted" = "$BUNDLE" ] || fail "the egress of this install does not mount the ConfigMap $BUNDLE: kind delete cluster to reinstall"
 else
+  # The deploy checks the ConfigMap before it applies anything, and it is
+  # stricter about a certificate than the egress: the launch CA alone.
+  kubectl get namespace ate-system >/dev/null 2>&1 || kubectl create namespace ate-system >/dev/null
+  bundle "$ROOTS/ca.crt"
   # The pool of an API server follows the CPUs of the host, and the install's
   # Postgres takes 100 connections for the two servers.
   api_pool=$(nproc)
@@ -86,7 +116,8 @@ else
   [ -z "$SUBSTRATE_RELEASE" ] || images=(--image-repo "$RELEASE_REPO" --image-tag "$SUBSTRATE_RELEASE")
   go run ./cmd/ate-setup --kind --credential-provider='{"name":"k8s.io"}' "${images[@]}" deploy ate-system \
     --sandbox-classes=microvm --ingress-allowed-spiffe-ids="$INGRESS_CLIENT_ID" \
-    --ateapi-postgres-pool-max-conns="$api_pool" > "$LOGS/install.log" 2>&1 ||
+    --ateapi-postgres-pool-max-conns="$api_pool" \
+    --egress-upstream-ca-bundle-configmap="$BUNDLE" > "$LOGS/install.log" 2>&1 ||
     { tail -30 "$LOGS/install.log"; fail "ate-setup deploy ate-system"; }
   echo "$REV" > "$WORK/installed-rev"
 fi
@@ -98,6 +129,15 @@ settled() {
 wait_for 300 "ate-system pods" settled
 kubectl get sandboxconfig microvm >/dev/null || fail "no SandboxConfig microvm"
 echo "ate-system up; microvm SandboxConfig version $(kubectl get sandboxconfig microvm -o jsonpath='{.spec.defaultVersion}')"
+
+step "egress roots"
+# The ConfigMap is in the place of the public roots of the egress, for each
+# https rule of the install, so it also gets a copy of them.
+kubectl -n ate-system exec deploy/atenet-egress -c envoy -- cat /etc/ssl/certs/ca-certificates.crt > "$ROOTS/public.pem" ||
+  fail "no public roots from the envoy container of atenet-egress"
+{ cat "$ROOTS/public.pem"; echo; cat "$ROOTS/ca.crt"; } > "$ROOTS/bundle.pem"
+bundle "$ROOTS/bundle.pem"
+echo "ConfigMap $BUNDLE: $(grep -c 'BEGIN CERTIFICATE' "$ROOTS/bundle.pem") certificates"
 
 step "worker pool and atespace"
 pool=$(kubectl -n "$ATESPACE" get workerpool "$POOL" --ignore-not-found -o json)

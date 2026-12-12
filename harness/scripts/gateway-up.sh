@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # A stock OpenShell gateway and this driver as one pod in the harness cluster,
 # the Services the actors dial, the access policy the driver needs, the images
-# the driver puts into each actor, the name host.openshell.internal in cluster
-# DNS, and the openshell CLI on this host. Needs a
+# the driver puts into each actor, the certificate of the driver's endpoint
+# from the launch CA of kind-up.sh, the name host.openshell.internal in
+# cluster DNS, and the openshell CLI on this host. Needs a
 # cluster from kind-up.sh and an image for the sandboxes that name none, from
 # harness/conformance/build.sh or examples/helpdesk/build.sh. Rerun after any
 # of them changes.
@@ -40,6 +41,7 @@ shopt -s inherit_errexit
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${WORK:-$HOME/openshell-substrate}
 DIR=$WORK/gateway
+ROOTS=$WORK/egress-roots
 REGISTRY=${REGISTRY:-localhost:5001}
 export ATESPACE=${ATESPACE:-ate-openshell-microvm}
 # shellcheck source=harness/scripts/pins.sh
@@ -162,7 +164,7 @@ echo "$AGENT_IMAGE"
 echo "$OPENSHELL_SUPERVISOR_IMAGE"
 echo "$OPENSHELL_SANDBOX_IMAGE"
 
-step "gateway TLS and JWT keys, the driver's key"
+step "gateway TLS and JWT keys, the driver's key and certificate"
 if [ ! -f "$DIR/pki/tls.key" ]; then
   (
     cd "$DIR/pki"
@@ -179,10 +181,22 @@ if [ ! -f "$DIR/pki/tls.key" ]; then
 fi
 # The agents of each actor take a reply from this key only.
 [ -f "$DIR/pki/launch.key" ] || (umask 077; openssl rand -hex 32 > "$DIR/pki/launch.key")
+# Substrate's egress verifies the endpoint of the agents against the launch CA.
+[ -f "$ROOTS/ca.key" ] || fail "no launch CA in $ROOTS: run kind-up.sh"
+err=$(
+  cd "$DIR/pki" && umask 077 &&
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=openshell-driver" -keyout driver.key -out driver.csr 2>&1 &&
+    printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$LAUNCH_HOST" > driver.cnf &&
+    openssl x509 -req -in driver.csr -CA "$ROOTS/ca.crt" -CAkey "$ROOTS/ca.key" -CAcreateserial -days 365 -extfile driver.cnf -out driver.crt 2>&1
+) || fail "openssl made no certificate for the driver: $err"
+# The CA signs for the names of the one atespace that kind-up.sh made it for.
+openssl verify -CAfile "$ROOTS/ca.crt" "$DIR/pki/driver.crt" >/dev/null 2>&1 ||
+  fail "the launch CA does not sign for $LAUNCH_HOST: it is for one atespace. For this one, remove $ROOTS and run kind-up.sh again"
 kubectl label namespace "$ATESPACE" ate.dev/api-access=true --overwrite >/dev/null
 kubectl -n "$ATESPACE" create secret tls openshell-gateway-tls --cert="$DIR/pki/tls.crt" --key="$DIR/pki/tls.key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n "$ATESPACE" create secret generic openshell-gateway-jwt --from-file=signing.pem="$DIR/pki/signing.pem" --from-file=public.pem="$DIR/pki/public.pem" --from-file=kid="$DIR/pki/kid" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n "$ATESPACE" create secret generic openshell-driver-key --from-file=launch.key="$DIR/pki/launch.key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl -n "$ATESPACE" create secret tls openshell-driver-tls --cert="$DIR/pki/driver.crt" --key="$DIR/pki/driver.key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n "$ATESPACE" create configmap openshell-gateway-ca --from-file=ca.crt="$DIR/pki/ca.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl get clustertrustbundle servicedns.podcert.ate.dev:identity:primary-bundle -o jsonpath='{.spec.trustBundle}' > "$DIR/ctb.crt"
 kubectl -n "$ATESPACE" create configmap ate-ca --from-file=ctb.crt="$DIR/ctb.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
@@ -228,6 +242,6 @@ render "$REPO/harness/gateway/deployment.yaml.tmpl" | kubectl apply -f - >/dev/n
 kubectl -n "$ATESPACE" rollout restart deploy/openshell-gateway >/dev/null
 kubectl -n "$ATESPACE" rollout status deploy/openshell-gateway --timeout=300s >/dev/null ||
   { kubectl -n "$ATESPACE" logs deploy/openshell-gateway --all-containers --tail=40; fail "the gateway pod did not come up"; }
-echo "gateway https://$GATEWAY_HOST:$GATEWAY_PORT, endpoint of the agents http://$LAUNCH_HOST:$LAUNCH_PORT"
+echo "gateway https://$GATEWAY_HOST:$GATEWAY_PORT, endpoint of the agents https://$LAUNCH_HOST:$LAUNCH_PORT"
 echo "CLI: kubectl -n $ATESPACE port-forward svc/openshell-gateway $GATEWAY_PORT:$GATEWAY_PORT, then"
 echo "     openshell --gateway-endpoint https://127.0.0.1:$GATEWAY_PORT --gateway-insecure sandbox list"

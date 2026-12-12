@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Two sandboxes through the stock gateway, start to finish. alice: create to
-# Ready, exec and logs, the agent's egress allow-list, a chat, a suspend that
+# Ready, the TLS of the endpoint of the agents, exec and logs, the agent's
+# egress allow-list, a chat, a suspend that
 # the gateway refuses, stop and start (the files of the sandbox stay, the
 # workload is a new one), a Substrate-side resume behind a stop (it fails, and
 # the gateway stays Stopped), a gateway pod restart behind a stop, a
@@ -26,9 +27,10 @@ GW_PORT=${GATEWAY_LOCAL_PORT:-17670}
 WITH_MODEL=${WITH_MODEL:-}
 export MODEL_HOST=${MODEL_HOST:-ollama.${ATESPACE}.svc.cluster.local} MODEL_PORT=${MODEL_PORT:-11434}
 MODEL_NAME=${MODEL_NAME:-qwen2.5:1.5b}
+LAUNCH_HOST=openshell-driver.${ATESPACE}.svc.cluster.local
 export PATH=$WORK/bin:$PATH
 TMP=$(mktemp -d)
-rc=1 PF=''
+rc=1 PF='' DRIVER_PF=''
 declare -A ID=()
 # shellcheck source=harness/scripts/gateway-lib.sh
 . "$REPO/harness/scripts/gateway-lib.sh"
@@ -88,12 +90,13 @@ diagnose() {
 finish() {
   [ "$rc" -eq 0 ] || diagnose
   [ -z "$PF" ] || kill "$PF" 2>/dev/null
+  [ -z "$DRIVER_PF" ] || kill "$DRIVER_PF" 2>/dev/null
   rm -rf "$TMP"
   echo "GATEWAY_TEST_EXIT=$rc"
 }
 trap finish EXIT
 
-for t in kubectl kubectl-ate openshell jq; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
+for t in kubectl kubectl-ate openshell jq openssl curl; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
 [ -f "$REPO/out/helpdesk.env" ] || fail "no out/helpdesk.env: run examples/helpdesk/build.sh"
 # shellcheck source=/dev/null  # SANDBOX_IMAGE
 . "$REPO/out/helpdesk.env"
@@ -111,6 +114,32 @@ create bob || fail "create bob"
 wait_phase bob Ready 180 || fail "bob did not reach Ready"
 pod_a=$(worker_pod alice) pod_b=$(worker_pod bob)
 [[ -n $pod_a && -n $pod_b && $pod_a != "$pod_b" ]] || fail "alice and bob do not have a worker each: '$pod_a' and '$pod_b'"
+
+step "the endpoint of the agents is TLS only"
+# Each sandbox that is Ready got its launch through the egress, over TLS on
+# both sides: the driver has no other listener. These are the parts.
+kubectl-ate get egress-policy "${ID[alice]}" -a "$ATESPACE" -o json |
+  jq -e --arg host "$LAUNCH_HOST" 'any(.rules[]?; .https.hostnames == [$host] and .https.ports.numbers == [17790])' >/dev/null ||
+  fail "the egress policy of alice has no https rule for the endpoint"
+# To the driver's port, not through the egress. kubectl takes a free local port.
+kubectl -n "$ATESPACE" port-forward svc/openshell-driver :17790 > "$TMP/driver-pf.log" 2>&1 & DRIVER_PF=$!
+launch_port=''
+for ((i = 0; i < 30; i++)); do
+  launch_port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) .*/\1/p' "$TMP/driver-pf.log")
+  [ -z "$launch_port" ] || break
+  sleep 1
+done
+[ -n "$launch_port" ] || fail "no port-forward to the driver"
+openssl s_client -connect "127.0.0.1:$launch_port" -servername "$LAUNCH_HOST" -CAfile "$WORK/egress-roots/ca.crt" \
+  -verify_return_error -verify_hostname "$LAUNCH_HOST" </dev/null > "$TMP/s_client.out" 2>&1 ||
+  { tail -5 "$TMP/s_client.out"; fail "the driver's certificate is not one of the launch CA for $LAUNCH_HOST"; }
+code=$(curl -s -o /dev/null -m 10 -w '%{http_code}' -X POST "http://127.0.0.1:$launch_port/v1/agent"); curl_rc=$?
+[ "$curl_rc" -ne 7 ] || fail "no connection to the driver's port"
+# A timeout shows no refusal.
+[ "$curl_rc" -ne 28 ] || fail "the driver did not close a connection with no TLS in 10 s"
+[ "$code" = 000 ] || fail "the driver answered a request with no TLS: HTTP $code"
+kill "$DRIVER_PF" 2>/dev/null; DRIVER_PF=''
+echo "an https rule, a certificate of the launch CA for $LAUNCH_HOST, no answer with no TLS (curl exit $curl_rc)"
 
 step "exec and logs"
 os sandbox exec alice -- cat /etc/resolv.conf || fail exec
