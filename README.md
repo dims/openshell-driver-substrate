@@ -63,8 +63,8 @@ flowchart TB
   kate -- "get, logs, suspend" --> api
   api -- "boot, checkpoint" --> worker
   worker --> vm
-  vm -- "agents: POST /v1/agent" --> egress
-  egress --> drv
+  vm -- "agents: POST /v1/agent, TLS" --> egress
+  egress -- "TLS" --> drv
   vm -- "supervisor session, exec" --> gw
 
   class cli,gw stock
@@ -115,8 +115,8 @@ typed values that the driver checks at start (`src/config.rs`;
 `harness/gateway/driver.toml.tmpl` is an example): the atespace and the worker
 selector, the `Control` address and credentials, the images (the agent,
 OpenShell's supervisor and sandbox images, and the image of a spec that names
-none), the default and the largest size, the address of the agents' endpoint
-and the driver's key, the gateway's address, more hosts a workload may
+none), the default and the largest size, the address of the agents' endpoint,
+its certificate and the driver's key, the gateway's address, more hosts a workload may
 reach, the token settings, and the uid and gid of the workloads
 (`[workload]`, 1000 for both when the file has no such table). Every actor
 gets its egress rules from it before its first resume: the agents' endpoint,
@@ -136,6 +136,13 @@ change the rule.
 Substrate's egress dials what cluster DNS answers for the name, so cluster
 DNS must answer it with the same address. Without the setting a sandbox does
 not have the name.
+The agents' endpoint serves TLS only, with the chain of
+`network.launch_tls_cert_file` and the key of
+`network.launch_tls_key_file`. The first certificate names
+`network.launch_host`, and the actors get an `https` rule for that name.
+Substrate's egress verifies the certificate against the bundle of roots of
+the install (`ate-setup --egress-upstream-ca-bundle-configmap`), which must
+hold its CA ([`docs/shortcomings.md`](docs/shortcomings.md), Security 1).
 Each path in the file is absolute. A supervisor reaches the gateway over TLS
 at `network.gateway_host`, with that name on the gateway's certificate. With
 no `images.default`, a spec must name its image.
@@ -145,9 +152,11 @@ one. The gateway mints the launch credentials per sandbox and per start. The
 driver makes from them what each container runs (`src/plan.rs`) and holds it
 in memory for the time of the start. At each boot of the actor, the agent of
 each container asks the driver for the part of its container in the launch
-(`POST /v1/agent`), until it gets it. The question
+(`POST /v1/agent`, over TLS), until it gets it. The question
 is in a box from the key of its container and names the actor's uid.
-atenet-egress puts a Substrate-minted actor JWT on the request. The driver
+atenet-egress ends the agent's TLS with a certificate of its own CA, which
+the agent verifies, puts a Substrate-minted actor JWT on the request and
+sends it to the driver over TLS. The driver
 answers only a box of an agent, and only when the box and the token name the
 same actor. In the actor, only the agent of a container has its key, so
 another process of the actor gets no answer. The driver seals the answer to a
@@ -194,7 +203,7 @@ harness/
   conformance/        the image and the list of unsupported tests for OpenShell's conformance tests
   manifests/          the WorkerPool
   scripts/prep-host.sh  packages, Docker, Go, kind, kubectl and Rust on Ubuntu 24.04
-  scripts/kind-up.sh    Substrate on kind, the pool and the atespace
+  scripts/kind-up.sh    Substrate on kind, the roots of its egress, the pool and the atespace
   scripts/gateway-up.sh the stock gateway and this driver in the cluster, the images of an actor, the openshell CLI
   scripts/client-config.sh a configuration home for a client that verifies the gateway's certificate
   scripts/gateway-test.sh two sandboxes through the gateway, start to finish
@@ -319,16 +328,19 @@ export PATH=${WORK:-$HOME/openshell-substrate}/bin:$PATH   # kubectl-ate, ahead 
 One command: it clones Substrate at `SUBSTRATE_REF` (default the commit in
 `substrate.rev`) under `WORK` (default `$HOME/openshell-substrate`, which
 holds the clone,
-`bin/` and `logs/`), builds `kubectl-ate`, creates the kind cluster and its
+`bin/`, `logs/` and `egress-roots/`), builds `kubectl-ate`, creates the kind cluster and its
 registry at `localhost:5001`, installs `ate-system` with the micro-VM class
 (`ate-setup --kind deploy ate-system --sandbox-classes=microvm`, with the
-bundled credential provider and at most 40 Postgres connections for each
-API server), and creates the pool of two micro-VM workers
+bundled credential provider, at most 40 Postgres connections for each
+API server, and the ConfigMap `openshell-egress-roots` as the bundle of
+roots of the egress), and creates the pool of two micro-VM workers
 and the atespace `ate-openshell-microvm`. Steps already done are skipped,
-except the pool: a rerun gives it the `POOL_REPLICAS` and the
+except two. A rerun copies the public roots of the egress image into the
+ConfigMap again. A rerun gives the pool the `POOL_REPLICAS` and the
 `WORKER_MEMORY` that are set, and a change of the memory replaces the
 workers. A rerun fails on a cluster that has the install of another
-Substrate commit: delete the cluster first. The `ate-system` phase prints
+Substrate commit, or an install that does not mount the ConfigMap: delete
+the cluster first. The `ate-system` phase prints
 nothing for most of the run, and its progress is in
 `$WORK/logs/install.log`. The last lines are `workers: 2 active` and
 `== <time> done`. Knobs: `WORK`, `SUBSTRATE_REF`, `SUBSTRATE_RELEASE` (a
@@ -338,6 +350,14 @@ takes the images that the release published to
 `POOL_REPLICAS` (the workers of the pool, 2 in a new pool), `WORKER_MEMORY`
 (the memory of a worker in whole gibibytes, `2Gi` in a new pool),
 `POST_KIND_HOOK`.
+
+The egress of the install verifies each `https` origin against the
+ConfigMap, in the place of the public roots of its image. `kind-up.sh` makes
+a launch CA under `$WORK/egress-roots`, which signs the certificate of the
+driver's endpoint in step 3, and puts it into the ConfigMap with a copy of
+those public roots. The CA has a name constraint for the names under
+`<atespace>.svc.cluster.local`. No test shows that the egress enforces it
+([`docs/shortcomings.md`](docs/shortcomings.md), Security 1).
 
 In this step and the later ones `kubectl-ate` prints `Warning: no
 --token-file given`. The harness works as the shared identity of the
@@ -368,11 +388,13 @@ harness/scripts/gateway-up.sh     # a first run takes about six minutes; three o
 This puts OpenShell's `openshell-gateway` image and this driver in one pod
 in the atespace, as OpenShell's own e2e runs an external driver: the driver
 serves `ComputeDriver` on a socket in a shared `emptyDir` and the endpoint of
-the agents on a port, with two Services, `openshell-gateway:17670` and
+the agents on a port, over TLS, with two Services, `openshell-gateway:17670` and
 `openshell-driver:17790`. It builds the driver image and the agent image from
 this checkout, mirrors OpenShell's `supervisor` and `sandbox` images from
 `quay.io/ai-openshell` into the registry, makes the gateway's TLS pair and
-Ed25519 JWT keys and the driver's key for its replies to the agents, renders
+Ed25519 JWT keys and the driver's key for its replies to the agents, makes
+a certificate for the driver's endpoint from the launch CA of step 1 at each
+run, renders
 `gateway.toml.tmpl` and `driver.toml.tmpl` of `harness/gateway` into
 ConfigMaps, labels the namespace for API access, gives the driver's
 ServiceAccount the `editor` role on the atespace, adds a server block for
@@ -486,7 +508,9 @@ The last line of a pass is `GATEWAY_TEST_EXIT=0`, `SOAK_PASS 10 of 10` with
 the directory of the logs, `POOL_TEST_EXIT=0` and `IMAGE_TEST_EXIT=0`.
 
 `gateway-test.sh` drives two sandboxes through the gateway: create to Ready,
-exec and logs, the egress allow-list, a chat, a refused suspend, stop and
+the TLS of the endpoint of the agents (an `https` rule in the policy of an
+actor, a certificate of the launch CA on the driver's port, and no answer
+to a request with no TLS), exec and logs, the egress allow-list, a chat, a refused suspend, stop and
 start (a file under `/sandbox` stays, the workload is a new one), a
 Substrate-side resume behind a stop (it fails, and the gateway stays
 Stopped), a gateway pod restart behind a stop, a Substrate-side suspend (a
@@ -606,7 +630,11 @@ the sandbox container has its part and waits for the supervisor's listener,
 question that failed
 (`the lookup of <host>`, `the request to <host>`, `<host> answered 401`,
 `403`, `404`, `409` or `503` with the driver's reason, or a reply that is for
-another container), `the child ended (<status>)`, `the wait for <address>
+another container; `the request to <host>: invalid peer certificate` is a
+certificate of the egress that the agent does not accept: the CA in
+`/run/ate/egress-ca.pem` does not sign it for the driver's name, the file
+holds a certificate that the agent cannot read, or the certificate is not
+valid at the clock of the guest), `the child ended (<status>)`, `the wait for <address>
 ended: <why>` when the other container has no child or nothing listens there
 after 60 s, and `the report: <why>` when a report got no 200. A text that repeats is one line.
 An agent asks again one second after a question that failed, and no more
@@ -616,7 +644,11 @@ again` when a part goes out a second time in one start: the first reply did
 not come to the agent, the agent of the sandbox container waits for the
 supervisor's listener and asks each 5 s, or another holder of the key of
 the container asked.
-It logs `agent request with a token that is refused` with the reason,
+It logs `connection with no TLS handshake` with the reason for a peer that
+speaks no TLS or does not take the driver's certificate,
+`connection whose TLS handshake did not end` for a peer that does not finish
+the handshake in 10 s,
+`agent request with a token that is refused` with the reason,
 `request in no box of an agent` for a body that no key of a container opens
 or that names no actor,
 `request of an agent of another actor` for a box that names another actor

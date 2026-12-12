@@ -346,10 +346,15 @@ needs a change upstream and what to fix first here.
    keeps failing is a warning in the log and silence to the gateway. Of the
    changes of an actor between two polls, the gateway gets the last state
    only (`src/watch.rs`).
-5. **A boot needs the driver, the egress and the IdP.** Each agent's
-   question goes through atenet-egress with a token that the driver checks
-   against the IdP's keys. While one of the three is down, no agent gets its
-   part: a create and a start fail at the probe timeout.
+5. **A boot needs the driver, the egress, the IdP and their certificates.**
+   Each agent's question goes over TLS through atenet-egress, with a token
+   that the driver checks against the IdP's keys. The agent verifies the
+   egress with the CA that Substrate writes into the actor (the trust bundle
+   `egress-mitm.ate.dev` in `src/shape.rs`). The egress makes a certificate
+   for the driver's name, and it verifies the driver's certificate against
+   its bundle of roots (Security 1). While one of the three is down, or one
+   of these certificates is missing, expired or not trusted, no agent gets
+   its part: a create and a start fail, at the probe timeout at the latest.
 6. **State directory housekeeping.** One corrupt file under `state_dir` stops
    the driver from starting, and `.json.tmp` leftovers are never removed
    (`src/registry.rs`). The driver does not read the state
@@ -364,44 +369,63 @@ needs a change upstream and what to fix first here.
    report `the agent's request: the message has version <n> and this side has
    version <m>`. An agent whose box names no actor gets 403 and makes no
    report, so its start fails at the probe timeout, and the driver's log has
-   `request in no box of an agent`. Delete such a sandbox and create it
-   again.
+   `request in no box of an agent`. A sandbox whose agent asks over plain
+   HTTP also keeps its plain HTTP rule for the endpoint. With that rule the
+   egress sends the token to the driver in the clear, so the driver refuses
+   the start of such a sandbox before the resume (`plain_launch_rule` in
+   `src/shape.rs`). Delete such a sandbox and create it again.
 
 ## Security
 
-1. **The hop to the driver is plain HTTP** from atenet-egress to the driver's
-   Service (`egress_rules` in `src/shape.rs`), so the actor JWT crosses the
-   cluster network in the clear. The requests and the replies do not: a
-   request is in a box from the key of the agent's container, and a reply is
-   in a box for a key of its question (`wire/src/lib.rs`). A reader of the hop
-   can use the token for its 600 s, from any pod. Without the key of a
-   container (item 2) it can make no request: the driver refuses a body that
-   is in no box of an agent or names no actor, and changes nothing. It can
-   send a request of that actor again. A question that it sends again gets a
-   reply that only the key of that question opens. During a start the driver
-   counts that part as handed out (`Start::taken`), and the agent's own
-   question then makes the line `part of a launch handed out again`. A report
-   that it sends again counts as a new report. With no start under way, a
-   sandbox that runs shows as Error until the next start. In a start that is
-   under way, the driver hands out no part after the report, unless the
-   report names the generation of another start (`src/tickets.rs`).
-   One who can change the traffic of the hop can also put the token of
-   another actor on a request. The driver refuses it, because the box names
-   the uid of its actor, and the driver reads that uid before the rest of the
-   box. No one on the hop can make a reply. Closing the rest takes an
-   `https` rule for the endpoint, which Substrate's egress intercepts and
-   re-originates over TLS. The driver must then serve TLS on the endpoint
-   (it serves only HTTP, `src/main.rs`), the agent must ask over TLS and
-   trust the CA of the egress (it asks over plain HTTP, `agent/src/http.rs`),
-   and the egress must trust the CA of the driver's certificate. The egress
-   verifies an origin against the public roots of its image, or against the
-   bundle of a ConfigMap that the install names
+1. **The egress verifies the driver against one bundle of roots for the
+   whole install.** An agent asks the driver over TLS. Substrate's egress
+   ends that TLS with a certificate of its own CA, which the agent verifies
+   (`/run/ate/egress-ca.pem`, `agent/src/http.rs`). It puts the actor JWT on
+   the request and sends it to the driver over TLS (the `https` rule of
+   `egress_rules` in `src/shape.rs`). The driver serves TLS only, with a
+   certificate for `network.launch_host` (`tls` in `src/endpoint.rs`). So
+   the token does not cross the cluster network in the clear. A sandbox of
+   a driver before TLS keeps a plain rule, and the driver refuses its start
+   (State 7). The egress reads the token. It does not read the requests and
+   the replies: a request is in a box from the key of the agent's container,
+   and a reply is in a box for a key of its question (`wire/src/lib.rs`).
+   The egress verifies the driver's certificate against the bundle of a
+   ConfigMap that the install names
    (`ate-setup --egress-upstream-ca-bundle-configmap`). The bundle takes the
-   place of the public roots, for each actor and each `https` origin of the
-   install. When actors of the install reach public origins through `https`
-   rules, the operator puts the public roots and the CA of the driver into
-   one bundle. A holder of a CA in the bundle can make a certificate that
-   the egress accepts for any host. The harness sets no bundle.
+   place of the public roots of the egress, for each actor and each `https`
+   origin of the install. When actors of the install reach public origins
+   through `https` rules, the bundle must hold the public roots too
+   (Harness 8). A holder of the key of a CA in the bundle can make a
+   certificate that the egress accepts for any `https` origin of the
+   install. The CA of the harness has a name constraint for the names under
+   `<atespace>.svc.cluster.local`, and no test shows that the egress
+   enforces it. Its key is a file on the harness host
+   (`$WORK/egress-roots`, `kind-up.sh`).
+   The driver asks a client for no certificate: each pod that reaches its
+   Service can send it a request, and the token decides. The token is with
+   the egress, and with one that the egress takes for the driver: a holder
+   of the key of the driver's certificate, or of a CA in the bundle, that
+   also gets the traffic of the Service. Such a one can use the token for
+   its 600 s. Without the key of a container (item 2) it can make no
+   request: the driver refuses a body that is in no box of an agent or names
+   no actor, and changes nothing. It can send a request of that actor again.
+   A question that it sends again gets a reply that only the key of that
+   question opens. During a start the driver counts that part as handed out
+   (`Start::taken`), and the agent's own question then makes the line `part
+   of a launch handed out again`. A report that it sends again counts as a
+   new report. With no start under way, a sandbox that runs shows as Error
+   until the next start. In a start that is under way, the driver hands out
+   no part after the report, unless the report names the generation of
+   another start (`src/tickets.rs`). It can also put the token of another
+   actor on a request. The driver refuses it, because the box names the uid
+   of its actor, and the driver reads that uid before the rest of the box.
+   It can make no reply.
+   The driver reads its certificate at its start only. A new one needs a
+   restart of the driver, and nothing warns before one expires (State 5).
+   The driver checks the names and the key of the certificate, not its
+   dates. The endpoint has no limit on connections: a handshake that does
+   not end is closed after 10 s, and a peer that sends nothing after its
+   handshake keeps its connection.
 2. **A template holds the keys of its agents.** The driver makes a key for
    each container from its own key (`src/keys.rs`) and puts it in the
    environment of that container. A template is shared, and Substrate gives an
@@ -417,15 +441,18 @@ needs a change upstream and what to fix first here.
    writes `part of a launch handed out again`, or answers 409 after a
    report. With a question key of mixed order it learns a few bits of the
    driver's key and no more: the driver refuses only a key of low order
-   (`wire/src/lib.rs`). On the hop it can read the requests of the agents,
-   and one that changes the traffic there can put a
+   (`wire/src/lib.rs`). In the place of the egress, or of one that the
+   egress takes for the driver (item 1), it can read the requests of the
+   agents, and it can put a
    question of its own in the place of an agent's: the agent then gets no
    answer that it takes, and asks again. It makes no reply, and no
    agent takes the part of another actor or of the other container. It has
-   the token as a reader of the hop (item 1), or as a workload whose policy
-   names the
-   driver's host: the supervisor then carries its request to the egress, which
-   puts the actor's token on it. The driver does not refuse such a policy. The
+   the token in that place. Known from the code only: the egress puts the
+   token on each request of the actor that the `https` rule allows, and on
+   no request without TLS, because the actor has no plain HTTP rule for the
+   host. Whether a workload whose policy names the driver's host gets the
+   token on a request over TLS was not run. The driver does not refuse such
+   a policy. The
    holders of a key are each one with the `viewer` role on the atespace
    (`GetActorTemplate`), Substrate's store and the worker nodes. A snapshot
    does not hold it (item 3). In the actor the key is in the environment of
@@ -489,7 +516,8 @@ needs a change upstream and what to fix first here.
    NetworkPolicy on the gateway or the driver's Service, the whole namespace
    labelled for API access, the CLI of the walkthrough and of
    `gateway-test.sh` not verifying the gateway (`client-config.sh` makes a
-   configuration home that does), the TLS and signing keys and the driver's key copied into the
+   configuration home that does), the TLS and signing keys, the driver's
+   key and the key of its certificate copied into the
    `last-applied` annotation by `kubectl apply`, and `ttl_secs` omitted so
    session tokens never expire
    (`harness/gateway/gateway.toml.tmpl`, `gateway-up.sh`).
@@ -500,9 +528,12 @@ needs a change upstream and what to fix first here.
    of the connection, but not on an endpoint with `tls: skip`, whose bytes
    it does not read. A workload with such an endpoint on a port can name
    another host in its request, and it reaches each host that its actor has
-   a plain HTTP rule for on that port: the endpoint of the agents, a plain
+   a plain HTTP rule for on that port: a plain
    HTTP host of `network.egress`, and the operator's host on a port that
-   the policy names for it. Run at the OpenShell pin before `v0.1.12` with
+   the policy names for it. Known from the code only: the egress selects an
+   `https` rule by the SNI of a connection, so a workload with such an
+   endpoint on the port of the endpoint of the agents can ask that endpoint
+   over TLS (item 2). Run at the OpenShell pin before `v0.1.12` with
    an actor that had a plain
    HTTP rule for a second host on the port of a `tls: skip` endpoint: the
    workload got a file from the second host. Through an endpoint with no
@@ -541,6 +572,20 @@ needs a change upstream and what to fix first here.
    domains in the sandbox's `resolv.conf`, so workloads need fully qualified
    names; `prep-host.sh` pipes remote installers into a root shell and sets
    host sysctls.
+8. **The roots of the egress are the harness's.** `kind-up.sh` installs
+   Substrate with the ConfigMap `openshell-egress-roots` as the bundle of
+   the egress (Security 1): the launch CA, and a copy of the public roots of
+   the egress image. Each run of `kind-up.sh` makes the copy again, so
+   after a change of that image the copy is old until the next run. The
+   script reads the roots from the `envoy` container, so it does not work
+   with another data plane of the egress. It refuses a cluster whose
+   install does not mount the ConfigMap: delete the cluster and install
+   again. The launch CA signs for the names of one atespace, the
+   `ATESPACE` of the run of `kind-up.sh` that made it, so one `$WORK`
+   serves one atespace. The launch CA is valid for 365 days and nothing
+   renews it. For a new CA, remove `$WORK/egress-roots`, then run
+   `kind-up.sh` and `gateway-up.sh` again. Each run of `gateway-up.sh` makes
+   a new certificate for the driver.
 
 ## Operations
 
@@ -551,9 +596,10 @@ needs a change upstream and what to fix first here.
    ends, it ends each other process of its
    container, so nothing of a generation stays. It has no signal handler
    (Security 4), so SIGTERM does not end it; how long a graceful stop of its
-   container then takes is not measured. It asks the driver over plain HTTP
+   container then takes is not measured. It asks the driver over TLS
    with fixed limits: 3 s to connect, 10 s for each read or write, and
-   4 MiB for an answer (`agent/src/http.rs`). The driver reads the body of a
+   4 MiB for an answer (`agent/src/http.rs`). It reads the CA of the egress
+   again for each request. The driver reads the body of a
    request only after it accepted the token, 64 KiB at most and for 10 s at
    most (`src/endpoint.rs`).
 3. **A driver restart ends the watch stream.** The gateway reopens it after
@@ -571,7 +617,8 @@ needs a change upstream and what to fix first here.
 1. **CI runs no cluster.** `cargo test --workspace --lib`
    (`src/driver/sequences.rs` runs the driver's sequences against an
    in-memory Substrate, `src/fake.rs`, and one test of `src/endpoint.rs`
-   builds the agent and runs it against the endpoint), the agent's own tests,
+   builds the agent and runs it against the endpoint over TLS, with no
+   egress between them), the agent's own tests,
    fmt, clippy, shellcheck and `py_compile` (`.github/workflows/ci.yml`).
 2. **Untested in the repository:** the verifier's later fetches of the key
    set (for an unknown key after 10 s, for any key after 300 s), and the
@@ -588,7 +635,10 @@ needs a change upstream and what to fix first here.
    actor, or ends the child of an agent in a sandbox that runs. No script
    repeats the checks of what a workload reads, signals and
    reaches inside the actor (Security 2, 4 and 5): they ran by hand at the
-   OpenShell pin before `v0.1.12`.
+   OpenShell pin before `v0.1.12`. No script shows that the egress refuses
+   a certificate of the launch CA for a name outside the atespace, or what
+   the endpoint gives a workload whose policy names the driver's host
+   (Security 1 and 2).
 4. **3 of OpenShell's 95 conformance tests cannot run.**
    `harness/scripts/conformance.sh` runs the other 92, by hand, and skips
    the 3 of `harness/conformance/unsupported.txt`. The 92 pass at the pins
@@ -633,13 +683,10 @@ needs a change upstream and what to fix first here.
 
 ## What to fix first
 
-1. TLS on the hop from the egress to the driver: an `https` rule for the
-   endpoint, TLS in the driver and in the agent, and a bundle with the CA of
-   the driver for the egress (Security 1).
-2. Agent keys that are of one sandbox and that a reader of a template does
+1. Agent keys that are of one sandbox and that a reader of a template does
    not get, which needs a secret value for each actor in Substrate
    (Security 2).
-3. Durable lifecycle records with phases, reconciled against Substrate at
+2. Durable lifecycle records with phases, reconciled against Substrate at
    startup and on a schedule, and fault tests that interrupt each phase,
    race a stop with a start, and recreate an actor under the same name
    (State 3, Tests 3).

@@ -81,7 +81,7 @@ flowchart TB
   sup -- "allowed connections, atunnel" --> egress
   egress --> model
   sup -. "POST /v1/agent, supervisor session, exec" .-> egress
-  egress -. "the agent's request + actor JWT" .-> driver
+  egress -. "the agent's request + actor JWT, over TLS" .-> driver
   egress -. "supervisor session" .-> gw
 
   class gw stock
@@ -100,8 +100,8 @@ Three trust domains meet here:
 | Domain | Runs | Trusts |
 |---|---|---|
 | OpenShell gateway and this driver | one pod in the atespace (`harness/scripts/gateway-up.sh`), or the driver alone on a host | `ate-api-server` over TLS with a bearer token whose audience is `api.ate-system.svc`; the IdP's JWKS for the actor JWTs on the endpoint of the agents |
-| Substrate control plane and node agents | namespace `ate-system`, one atelet per node, one ateworker per worker pod | Kubernetes RBAC, image digests, the object store |
-| The guest | one micro-VM per actor | its own kernel and cloud-hypervisor; inside it, each agent trusts the driver's key in its arguments and the actor uid Substrate writes under `/run/ate`, seals each request with the key in its container's environment and opens a reply with the key of its question, the sandbox trusts only the gateway keys in its bootstrap and the same actor uid, and the supervisor the gateway's CA from its files |
+| Substrate control plane and node agents | namespace `ate-system`, one atelet per node, one ateworker per worker pod | Kubernetes RBAC, image digests, the object store; for an `https` origin such as the endpoint of the agents, the roots of the install |
+| The guest | one micro-VM per actor | its own kernel and cloud-hypervisor; inside it, each agent trusts the driver's key in its arguments, and the actor uid and the CA of the egress that Substrate writes under `/run/ate`, seals each request with the key in its container's environment and opens a reply with the key of its question, the sandbox trusts only the gateway keys in its bootstrap and the same actor uid, and the supervisor the gateway's CA from its files |
 
 ## Components
 
@@ -123,7 +123,9 @@ reach the supervisor's first report and 300 s after it to reach Ready
 `src/main.rs` takes `--bind-socket`, `--config` and `--log-level`, reads the
 configuration file (one TOML file of typed values, `src/config.rs`) and exits
 on its first error, binds the socket, serves `ComputeDriverServer` with
-reflection, and the endpoint of the agents. On SIGTERM the driver takes no new
+reflection, and the endpoint of the agents over TLS, with the certificate of
+the configuration file. It exits when that certificate does not name
+`network.launch_host`. On SIGTERM the driver takes no new
 connection on the socket, ends its watch streams, lets the calls in flight
 finish and exits. The deadlines of their `Control` calls bound that wait, and
 the kubelet ends it at the pod's grace period. The endpoint of the agents
@@ -244,14 +246,14 @@ The shape is code, and a change to a template field needs a driver build:
 | Environment | One variable in each container, `OPENSHELL_SUBSTRATE_AGENT_KEY`: the key of that container's agent. |
 | `agent` volume | The agent image (`images.agent`): one static binary, at `/opt/openshell-substrate` in both containers. |
 | `runtime` volume | OpenShell's sandbox image (`images.sandbox`), at `/.openshell/runtime` in the sandbox container, for `openshell-sandbox`. |
-| `identity` volume | The actor's uid from Substrate, as `/run/ate/actor-uid` in both containers. |
+| `identity` volume | The actor's uid and the CA of Substrate's egress, from Substrate, as `/run/ate/actor-uid` and `/run/ate/egress-ca.pem` in both containers. |
 | Wakeup probes | `GET /healthz` on port 17902 (sandbox) and 17901 (supervisor), which the agents answer. An activation has 120 s for both. |
 | Snapshots | Rootfs fidelity, and no golden snapshot: a snapshot holds files and no memory, and each actor boots its own containers. |
 | Limits | The size of the micro-VM. |
 
 The agent's arguments are in the template too, so the agent holds no path and
-no address of its own: the driver's endpoint and public key, Substrate's
-resolver in the actor, the probe port, and for the sandbox role the workload's
+no address of its own: the driver's endpoint and public key, the file with
+the CA of the egress, Substrate's resolver in the actor, the probe port, and for the sandbox role the workload's
 uid and gid (`workload` in the configuration file), the resolver file and the
 directories of the root phase (`src/layout.rs`). A worker selector names the pool that decides the sandbox
 class (micro-VM in the harness). Substrate mounts a tmpfs at `/tmp`, where the
@@ -302,7 +304,9 @@ ready when it exists.
   of this driver has no durable dir.
 - **atenet** is one binary in two roles. The egress terminates the actor's
   outbound `CONNECT`s and allows only the hosts and ports the actor's
-  `EgressPolicy` names, 403 otherwise. The router, Substrate's mTLS ingress,
+  `EgressPolicy` names, 403 otherwise. For an `https` rule it ends the
+  actor's TLS with a certificate of its own CA, puts the credential of the
+  rule on the request and asks the origin over TLS. The router, Substrate's mTLS ingress,
   has no way into a sandbox: the sandbox's network broker refuses `accept(2)`
   from a non-loopback peer, so the workload is reached through the gateway.
 
@@ -362,7 +366,8 @@ is one boot of its container:
   supervisor's agent that comes first waits in the driver for the one of the
   sandbox container, for 2 s at most, and gets a `503` then
   (`src/endpoint.rs`).
-- A question is `POST /v1/agent` to the driver through the egress: the uid
+- A question is `POST /v1/agent` to the driver, over TLS through the egress,
+  which the agent verifies with `/run/ate/egress-ca.pem`: the uid
   of the actor, which the agent reads from `/run/ate/actor-uid` at its start,
   and the public half of a key that
   the agent makes for the question. It is in a box to the driver's key from
@@ -574,7 +579,7 @@ sequenceDiagram
   API->>W: Run
   W->>W: boot the micro-VM, start the two containers
   W->>AG: wakeup probes, again and again
-  AG->>D: ask, through the egress with the actor JWT
+  AG->>D: ask, over TLS through the egress with the actor JWT
   D-->>AG: the part of each container in the launch (see Credentials)
   AG-->>W: 200 from both containers
   W-->>API: RUNNING
@@ -774,9 +779,9 @@ sequenceDiagram
   Note over D,EG: CreateActorEgressPolicy on the first create, then ResumeActor
   Note over SU,SB: the boot: each agent asks the driver for its part, and again 1 s after a question that failed
   SU->>EG: POST /v1/agent, a box from the key of the supervisor container: ask, the actor uid, a key for the question
-  Note over EG,SU: plain HTTP to the host and port of network.launch_host
-  EG->>D: the same request with Authorization: Bearer <actor JWT>
-  Note over D,EG: the EgressPolicy rule replaces the header with the actor JWT, audience = the driver, 600 s
+  Note over EG,SU: TLS to the host and port of network.launch_host. The egress answers with a certificate of its own CA, which the agent verifies with /run/ate/egress-ca.pem
+  EG->>D: the same request with Authorization: Bearer <actor JWT>, over TLS
+  Note over D,EG: the https rule of the EgressPolicy replaces the header with the actor JWT, audience = the driver, 600 s. The egress verifies the driver's certificate against the roots of the install
   Note over GW,EG: the driver verifies the JWT against the IdP's JWKS: signature, issuer, audience, expiry, sub = actor/<atespace>/<name>. The uid of the token must be the uid of the ticket and the uid in the box
   SB->>D: ask, in a box from the key of the sandbox container, with the directory that the workload starts in
   D-->>SB: the sandbox's manifest, in a box for the key of that question. It names the address 169.254.17.2:17777
@@ -794,7 +799,9 @@ sequenceDiagram
 Seven things make this safe:
 
 1. The egress mints the actor JWT only for that actor's own request, so the
-   driver knows which actor asks without a shared secret in any image.
+   driver knows which actor asks without a shared secret in any image. The
+   token goes to the driver over TLS, and the egress verifies the driver's
+   certificate first.
 2. The driver takes a request only in a box from the key of a container. The
    agent of the container has that key from its environment, and its child
    and the workload do not. So another process of the actor gets nothing from
@@ -806,7 +813,8 @@ Seven things make this safe:
 4. The driver hands out a launch only while a start of that actor is under
    way, and each part in a box from its own key to the key of the question.
    That key is the agent's alone, and it makes a new one for each question.
-   So a reader of the plain HTTP hop gets the box and not the launch, and the
+   So the egress, which ends the TLS of the hop, gets the box and not the
+   launch, and the
    agent takes a reply from the driver's key only, which the template gives
    it, and only as the answer to a question that it sent.
 5. The box of a reply names the uid of the actor and the container that the
@@ -829,7 +837,8 @@ is under way (`src/endpoint.rs`).
 The endpoint checks the token, the atespace and the registry before it reads
 the body of a request. It reads 64 KiB at most, for 10 s at most.
 
-The limits of this, the plain HTTP hop, the token on it, the keys of the
+The limits of this, the one bundle of roots that the egress verifies the
+driver against, the keys of the
 agents in each template, one uid for the agent and the workload, and the
 TLS key of the boundary inside each snapshot, are in
 [shortcomings.md](shortcomings.md).
