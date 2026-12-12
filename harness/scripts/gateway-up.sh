@@ -131,7 +131,7 @@ step "driver image"
 export SUBSTRATE_DIR=${SUBSTRATE_DIR:-$WORK/substrate}
 # A build for a target that the environment names writes to another place.
 rm -f "$REPO/target/release/openshell-driver-substrate"
-cargo build -q --release --manifest-path "$REPO/Cargo.toml" --target-dir "$REPO/target" -p openshell-driver-substrate
+cargo build -q --release --locked --manifest-path "$REPO/Cargo.toml" --target-dir "$REPO/target" -p openshell-driver-substrate
 mkdir -p "$DIR/image"
 cp "$REPO/target/release/openshell-driver-substrate" "$DIR/image/"
 cp "$REPO/harness/gateway/driver.Dockerfile" "$DIR/image/Dockerfile"
