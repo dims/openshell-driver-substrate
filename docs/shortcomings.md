@@ -138,10 +138,7 @@ needs a change upstream and what to fix first here.
     policy change of a sandbox that exists adds neither the host nor a port,
     a Cedar policy gives no rule, a sandbox made before the setting has no
     rule for the name, and one made with it keeps the rule when the setting
-    is gone. The egress keeps a connection open after a response, and the
-    supervisor closes the workload's connection only when the upstream does:
-    a client that sends `Connection: close` and reads to the end of the
-    connection waits until its own time limit. Cluster DNS must answer the
+    is gone. Cluster DNS must answer the
     name with the same address, because the egress dials what cluster DNS
     answers; `gateway-up.sh` adds that answer to CoreDNS, another install
     must add its own. The supervisor dials the address for OpenShell's other
@@ -602,9 +599,7 @@ needs a change upstream and what to fix first here.
   only for the runtime generation it started with (`sandbox_auth.rs`), so no
   supervisor can attach to a running sandbox after a resume; no deadline for
   Provisioning after Ready and no `stop` or `start` from it; Stopped and
-  Suspended phases that reject every sandbox token; a relay that closes the
-  workload's connection after a request with `Connection: close` only when
-  the upstream closes its side. What would close the
+  Suspended phases that reject every sandbox token. What would close the
   memory gap (Lifecycle 1) is a suspend and resume contract that keeps the
   running workload and reattaches its supervisor at the new generation. The
   driver would then ask for memory snapshots.
