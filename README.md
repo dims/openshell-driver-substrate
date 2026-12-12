@@ -14,7 +14,7 @@ runs OpenShell's supervisor image, both unchanged. A stock
 create` reaches `Ready` in a few seconds, and `exec`, `logs`, `stop`, `start`
 and `delete` work. The workload in [`examples/helpdesk`](examples/helpdesk)
 runs inside a real OpenShell sandbox, and its egress is mediated by the
-supervisor. On amd64 the lifecycle test passes, and 92 of OpenShell's 95
+supervisor. On amd64 the lifecycle test passes, and 96 of OpenShell's 99
 conformance tests pass. The last arm64 run was at the OpenShell pin before
 `v0.1.12`: the lifecycle test passed, and 89 of that pin's 92 conformance
 tests.
@@ -541,11 +541,12 @@ harness/scripts/conformance.sh    # about twenty minutes
 
 `conformance.sh` builds OpenShell's `openshell-conformance` program at the
 pinned commit, registers the harness gateway with `client-config.sh` in a CLI
-config directory of its own, and runs the suite one test at a time: 92 of the
-95 run. The other 3 are named in `harness/conformance/unsupported.txt` and
-are reported as skipped: two send bytes that are not HTTP to a server on the
-test machine, and the client of one waits for the end of a connection that
-stays open ([`docs/shortcomings.md`](docs/shortcomings.md)). 24 of the 92
+config directory of its own, and runs the suite one test at a time:
+96 of the 99 run. The other 3 are named in
+`harness/conformance/unsupported.txt` and are reported as skipped: two send
+bytes that are not HTTP to a server on the test machine, and one counts the
+connections at its server and fails in some runs
+([`docs/shortcomings.md`](docs/shortcomings.md)). Many of the tests that run
 start a server on this host, which a sandbox reaches as
 `host.openshell.internal`, so the script checks first that a pod reaches a
 listener here by that name. An argument is a filter

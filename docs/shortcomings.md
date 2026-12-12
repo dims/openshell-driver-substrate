@@ -584,17 +584,19 @@ needs a change upstream and what to fix first here.
    repeats the checks of what a workload reads, signals and
    reaches inside the actor (Security 2, 4 and 5): they ran by hand at the
    OpenShell pin before `v0.1.12`.
-4. **3 of OpenShell's 95 conformance tests cannot run.**
-   `harness/scripts/conformance.sh` runs the other 92, by hand, and skips
-   the 3 of `harness/conformance/unsupported.txt`. The 92 pass at the pins
-   on amd64. The last arm64 run was at the OpenShell pin before `v0.1.12`,
-   where the 89 that ran passed. Of the 3,
+4. **3 of OpenShell's conformance tests are skipped.**
+   `harness/scripts/conformance.sh` runs the others, by hand, and skips
+   the 3 of `harness/conformance/unsupported.txt`. The 96 that run pass at the
+   pins on amd64. The last arm64 run was at the OpenShell pin before
+   `v0.1.12`, where the 89 that ran passed. Two of the 3,
    `network_egress::tls_skip_relays_opaque_bytes` and
-   `network_egress::fail_open_middleware_relays_uninspectable_traffic` send
-   bytes that are not HTTP, and the client of
-   `credential_gating::profile_endpoints_bind_static_credentials` reads to
-   the end of a connection that stays open (What a gateway user loses,
-   item 11).
+   `network_egress::fail_open_middleware_relays_uninspectable_traffic`, send
+   bytes that are not HTTP (What a gateway user loses, item 11). The third,
+   `network_egress::ambiguous_policy_update_is_rejected_and_active_policy_kept`,
+   failed in 8 of 20 runs: it counts the connections that its server
+   accepts, and Substrate's egress can send a request on a connection that
+   is already open
+   ([OpenShell issue 6517](https://github.com/ai-openshell/openshell/issues/6517)).
 
 ## What needs a change upstream
 
