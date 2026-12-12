@@ -1,12 +1,19 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! One POST to the driver, over plain HTTP: the egress of the actor puts the
-//! actor's token in place of the one here.
+//! One POST to the driver, over TLS. The egress of the actor answers with a
+//! certificate of its own CA for the driver's name, and puts the actor's
+//! token in place of the one here.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddrV4, TcpStream};
+use std::sync::Arc;
 use std::time::Duration;
+
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -31,18 +38,55 @@ impl Response {
     }
 }
 
-/// POST `body` to `path` at `address`, for the host name `host`.
-pub fn post(address: SocketAddrV4, host: &str, path: &str, body: &[u8]) -> io::Result<Response> {
-    let mut stream = TcpStream::connect_timeout(&address.into(), CONNECT_TIMEOUT)?;
+/// POST `body` to `path` at `address`, over TLS to a server whose
+/// certificate names `host` and comes from a CA of `roots`, which is PEM.
+pub fn post(
+    address: SocketAddrV4,
+    host: &str,
+    roots: &[u8],
+    path: &str,
+    body: &[u8],
+) -> io::Result<Response> {
+    let mut store = RootCertStore::empty();
+    for certificate in CertificateDer::pem_slice_iter(roots) {
+        let certificate = certificate.map_err(io::Error::other)?;
+        store.add(certificate).map_err(io::Error::other)?;
+    }
+    if store.is_empty() {
+        return Err(io::Error::other("the CA file has no certificate"));
+    }
+    let config = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_root_certificates(store)
+        .with_no_client_auth();
+    let name = ServerName::try_from(host.to_string()).map_err(io::Error::other)?;
+    let connection = ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
+    let stream = TcpStream::connect_timeout(&address.into(), CONNECT_TIMEOUT)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    write!(
-        stream,
+    let host = format!("{host}:{}", address.port());
+    exchange(&mut StreamOwned::new(connection, stream), &host, path, body)
+}
+
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// One POST on `stream`, and its answer.
+fn exchange(
+    stream: &mut (impl Read + Write),
+    host: &str,
+    path: &str,
+    body: &[u8],
+) -> io::Result<Response> {
+    let head = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer x\r\n\
          Content-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
-    )?;
-    stream.write_all(body)?;
+    );
+    stream.write_all(&[head.as_bytes(), body].concat())?;
+    stream.flush()?;
     // The answer ends with its body: a proxy can keep the connection.
     let mut answer = Vec::new();
     let mut buffer = [0; 8192];
@@ -113,6 +157,10 @@ fn unchunk(mut rest: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
+
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    use rustls::pki_types::PrivateKeyDer;
+    use rustls::{ServerConfig, ServerConnection};
 
     use super::*;
 
@@ -203,7 +251,8 @@ mod tests {
             // The connection stays until the client has its answer.
             wait.recv().unwrap();
         });
-        let response = post(address, "driver.svc:17790", "/v1/agent", b"{}").unwrap();
+        let mut stream = TcpStream::connect(address).unwrap();
+        let response = exchange(&mut stream, "driver.svc:17790", "/v1/agent", b"{}").unwrap();
         assert_eq!(
             response,
             Response {
@@ -213,5 +262,90 @@ mod tests {
         );
         done.send(()).unwrap();
         served.join().unwrap();
+    }
+
+    /// A CA, in PEM, and the TLS of a server with a certificate of that CA
+    /// for `name`.
+    fn pki(name: &str) -> (String, Arc<ServerConfig>) {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new([]).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_pem = ca.self_signed(&ca_key).unwrap().pem();
+        let ca = Issuer::new(ca, ca_key);
+        let key = KeyPair::generate().unwrap();
+        let certificate = CertificateParams::new([name.to_string()])
+            .unwrap()
+            .signed_by(&key, &ca)
+            .unwrap();
+        let key = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
+        let tls = ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.der().clone()], key)
+            .unwrap();
+        (ca_pem, Arc::new(tls))
+    }
+
+    const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody";
+
+    /// A server that answers the first bytes of each connection: over TLS,
+    /// or in the clear with no `tls`.
+    fn serve(tls: Option<Arc<ServerConfig>>) -> SocketAddrV4 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+            panic!("an IPv4 listener has an IPv4 address");
+        };
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.unwrap();
+                // A client that refuses the server ends the connection.
+                let _ = match &tls {
+                    Some(tls) => {
+                        let connection = ServerConnection::new(tls.clone()).unwrap();
+                        answer(StreamOwned::new(connection, stream))
+                    }
+                    None => answer(stream),
+                };
+            }
+        });
+        address
+    }
+
+    fn answer(mut stream: impl Read + Write) -> io::Result<()> {
+        let _request = stream.read(&mut [0; 4096])?;
+        stream.write_all(ANSWER)?;
+        stream.flush()
+    }
+
+    #[test]
+    fn a_post_takes_only_a_server_with_a_certificate_of_the_ca_for_the_host() {
+        let (ca, tls) = pki("driver.test");
+        let address = serve(Some(tls));
+        let post =
+            |address, host, roots: &str| post(address, host, roots.as_bytes(), "/v1/agent", b"{}");
+        assert_eq!(
+            post(address, "driver.test", &ca).unwrap(),
+            Response {
+                status: 200,
+                body: b"body".to_vec()
+            }
+        );
+
+        let refused = |address, host, roots| post(address, host, roots).unwrap_err().to_string();
+        let (other_ca, _) = pki("driver.test");
+        for (host, roots) in [("driver.test", &other_ca), ("other.test", &ca)] {
+            let refusal = refused(address, host, roots);
+            assert!(
+                refusal.starts_with("invalid peer certificate"),
+                "{host}: {refusal}"
+            );
+        }
+        assert_eq!(
+            refused(address, "driver.test", ""),
+            "the CA file has no certificate"
+        );
+        // A server with no TLS.
+        refused(serve(None), "driver.test", &ca);
     }
 }

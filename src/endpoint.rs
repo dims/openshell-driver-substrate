@@ -1,13 +1,16 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The endpoint of the agents. An agent POSTs a `wire::Request` in a box
-//! from the key of its container, and Substrate's egress puts the actor's
-//! token on it. The token says which actor sends the request, and the key
-//! says which container of it. The key is the same in each actor, so the box
-//! names the actor too. The answer to a question is in a box to the key of
-//! the question, and that box names the actor and the container.
+//! The endpoint of the agents, over TLS only. An agent POSTs a
+//! `wire::Request` in a box from the key of its container. Substrate's egress
+//! ends the agent's TLS, puts the actor's token on the request and sends it
+//! over TLS to the driver, whose certificate it verifies. The token says
+//! which actor sends the request, and the key says which container of it.
+//! The key is the same in each actor, so the box names the actor too. The
+//! answer to a question is in a box to the key of the question, and that box
+//! names the actor and the container.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +23,16 @@ use axum::routing::post;
 use openshell_core::driver_utils::{
     SUPERVISOR_EXIT_WORKSPACE_VALIDATION_FAILED, WORKSPACE_VALIDATION_FAILED_MESSAGE,
 };
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::client::verify_server_name;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use tokio_rustls::rustls::server::ParsedCertificate;
+use tokio_rustls::server::TlsStream;
 use wire::{Manifest, Request, Role, SecretKey};
 
 use crate::jwt::{self, ActorJwtVerifier};
@@ -37,6 +50,8 @@ const HOLD: Duration = Duration::from_secs(2);
 const NO_CHILD: &str = "NoChild";
 /// The driver reads this many bytes of a request. A message is much shorter.
 const BODY_LIMIT: usize = 64 * 1024;
+/// A connection has this long for its TLS handshake.
+const HANDSHAKE: Duration = Duration::from_secs(10);
 
 pub struct Endpoint {
     pub atespace: String,
@@ -55,6 +70,86 @@ pub fn router(endpoint: Arc<Endpoint>) -> Router {
     Router::new()
         .route(wire::PATH, post(agent))
         .with_state(endpoint)
+}
+
+/// The TLS of the endpoint, from a certificate chain and the key of its
+/// first certificate, both in PEM. That certificate names `host`: Substrate's
+/// egress verifies the name that the agents ask for.
+pub fn tls(chain: &[u8], key: &[u8], host: &str) -> Result<Arc<ServerConfig>, String> {
+    let chain = CertificateDer::pem_slice_iter(chain)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("the certificate chain: {e}"))?;
+    let leaf = chain.first().ok_or("the certificate chain is empty")?;
+    let leaf = ParsedCertificate::try_from(leaf).map_err(|e| format!("the certificate: {e}"))?;
+    let name = ServerName::try_from(host).map_err(|e| format!("the name {host}: {e}"))?;
+    verify_server_name(&leaf, &name)
+        .map_err(|e| format!("the certificate does not name {host}: {e}"))?;
+    let key = PrivateKeyDer::from_pem_slice(key).map_err(|e| format!("the key: {e}"))?;
+    // The graph has two crypto providers of rustls, so the default builder
+    // has none.
+    let mut config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .map_err(|e| format!("the certificate and the key: {e}"))?;
+    // `axum::serve` speaks HTTP/1 here.
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// A listener of `axum::serve` that hands out a connection after its TLS
+/// handshake.
+pub struct Listener {
+    local: SocketAddr,
+    accepted: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+}
+
+impl Listener {
+    pub fn new(
+        mut listener: tokio::net::TcpListener,
+        tls: Arc<ServerConfig>,
+    ) -> std::io::Result<Self> {
+        let local = listener.local_addr()?;
+        let acceptor = TlsAcceptor::from(tls);
+        let (sender, accepted) = mpsc::channel(1);
+        tokio::spawn(async move {
+            loop {
+                let (stream, peer) = axum::serve::Listener::accept(&mut listener).await;
+                let (acceptor, sender) = (acceptor.clone(), sender.clone());
+                // A task for each handshake: a peer that sends nothing holds
+                // no other one.
+                tokio::spawn(async move {
+                    match tokio::time::timeout(HANDSHAKE, acceptor.accept(stream)).await {
+                        Ok(Ok(stream)) => {
+                            let _ = sender.send((stream, peer)).await;
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(%peer, %err, "connection with no TLS handshake");
+                        }
+                        Err(_) => {
+                            tracing::warn!(%peer, "connection whose TLS handshake did not end")
+                        }
+                    }
+                });
+            }
+        });
+        Ok(Self { local, accepted })
+    }
+}
+
+impl axum::serve::Listener for Listener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let accepted = self.accepted.recv().await;
+        accepted.expect("the accept task runs as long as the process")
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        Ok(self.local)
+    }
 }
 
 pub(crate) type Refusal = (StatusCode, &'static str);
@@ -276,6 +371,7 @@ mod tests {
     use axum::body::Bytes;
     use axum::http::{HeaderValue, Request as HttpRequest};
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
     use tower::util::MapRequestLayer;
 
@@ -557,7 +653,7 @@ mod tests {
         let sealed = fixture.sealed(Role::Supervisor, &request);
         let (status, sealed) = fixture.post(Some(&token), sealed).await;
         assert_eq!(status, StatusCode::OK);
-        // A reader of the template and of the hop has the keys of the
+        // A reader of the template and the egress have the keys of the
         // containers and not the key of the question.
         let driver = fixture.key.public();
         for other in [
@@ -826,6 +922,81 @@ mod tests {
         assert_eq!(log.lines().count(), 1, "{log}");
     }
 
+    /// A certificate that names `name` and signs itself, and its key, in PEM.
+    fn certificate(name: &str) -> (String, String) {
+        let made = rcgen::generate_simple_self_signed([name.to_string()]).unwrap();
+        (made.cert.pem(), made.signing_key.serialize_pem())
+    }
+
+    /// `app` behind the listener of the endpoint, with a certificate for
+    /// `name`: the port, and the certificate.
+    async fn serve(app: Router, name: &str) -> (u16, String) {
+        let (certificate, key) = certificate(name);
+        let tls = tls(certificate.as_bytes(), key.as_bytes(), name).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let listener = Listener::new(listener, tls).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (port, certificate)
+    }
+
+    #[tokio::test]
+    async fn the_endpoint_answers_over_tls_only() {
+        let fixture = fixture().await;
+        let (port, certificate) = serve(fixture.app.clone(), "driver.test").await;
+        // A peer that sends nothing holds no other one.
+        let _silent = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .add_root_certificate(reqwest::Certificate::from_pem(certificate.as_bytes()).unwrap())
+            .resolve("driver.test", ([127, 0, 0, 1], port).into())
+            .build()
+            .unwrap();
+        let url = format!("https://driver.test:{port}{}", wire::PATH);
+        // Sooner than the handshake of the silent peer ends.
+        let answer = tokio::time::timeout(HANDSHAKE / 2, client.post(url).send())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            answer.text().await.unwrap(),
+            "the request has no bearer token"
+        );
+
+        let mut plain = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let request = format!(
+            "POST {} HTTP/1.1\r\nHost: driver.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            wire::PATH
+        );
+        plain.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        // The driver ends the connection, which can be an error here.
+        let _ = plain.read_to_end(&mut answer).await;
+        assert!(
+            !answer.starts_with(b"HTTP/"),
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+    }
+
+    #[test]
+    fn the_certificate_of_the_endpoint_names_the_host_of_the_agents() {
+        let (certificate, key) = certificate("driver.test");
+        let tls = |host| tls(certificate.as_bytes(), key.as_bytes(), host);
+        assert!(tls("driver.test").is_ok());
+        let err = tls("other.test").unwrap_err();
+        assert!(
+            err.starts_with("the certificate does not name other.test"),
+            "{err}"
+        );
+    }
+
     /// The agent binary of `agent/` in the supervisor role, in a process
     /// group of its own with each child that it starts.
     struct Agent {
@@ -835,8 +1006,8 @@ mod tests {
 
     impl Agent {
         /// `actor_uid` is the file where Substrate writes the uid of the
-        /// actor.
-        fn start(endpoint: u16, driver: &SecretKey, actor_uid: &Path) -> Self {
+        /// actor, and `egress_ca` the one with the CA of its egress.
+        fn start(endpoint: u16, driver: &SecretKey, actor_uid: &Path, egress_ca: &Path) -> Self {
             let target = concat!(env!("CARGO_MANIFEST_DIR"), "/agent/target");
             let built = Command::new(env!("CARGO"))
                 .args(["build", "--quiet", "--manifest-path"])
@@ -865,6 +1036,8 @@ mod tests {
                 .args(["--driver-key", &driver.public().to_string()])
                 .arg("--actor-uid-file")
                 .arg(actor_uid)
+                .arg("--egress-ca-file")
+                .arg(egress_ca)
                 .args(["--dns", "127.0.0.1:53"])
                 .args(["--probe-port", &probe_port.to_string()])
                 .env(wire::KEY_ENV, container_key(driver, Role::Supervisor).hex())
@@ -920,7 +1093,8 @@ mod tests {
     }
 
     /// The two halves of a start, each of them the real one. A layer puts
-    /// the token of the actor on each request, as Substrate's egress does.
+    /// the token of the actor on each request, as Substrate's egress does,
+    /// and the agent takes the driver's certificate for the one of the egress.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_agent_binary_runs_what_the_endpoint_hands_out() {
         let fixture = fixture().await;
@@ -932,13 +1106,12 @@ mod tests {
                 .insert(header::AUTHORIZATION, token.clone());
             request
         });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let app = fixture.app.clone().layer(egress);
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (port, certificate) = serve(fixture.app.clone().layer(egress), "127.0.0.1").await;
 
         // The supervisor of the launch writes its process id.
         let dir = tempfile::tempdir().unwrap();
+        let egress_ca = dir.path().join("egress-ca.pem");
+        std::fs::write(&egress_ca, certificate).unwrap();
         let file = dir.path().join("child");
         let supervisor = Manifest {
             argv: ["/bin/sh", "-c", r#"echo $$ > "$0"; exec sleep 600"#]
@@ -956,7 +1129,7 @@ mod tests {
         // No start is under way: the probe gets no 200.
         let actor_uid = dir.path().join("actor-uid");
         std::fs::write(&actor_uid, "u1").unwrap();
-        let agent = Agent::start(port, &fixture.key, &actor_uid);
+        let agent = Agent::start(port, &fixture.key, &actor_uid, &egress_ca);
         until("the agent listens", || agent.probe().is_some());
         assert_eq!(agent.probe(), Some(503));
 

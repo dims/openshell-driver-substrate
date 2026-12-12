@@ -166,6 +166,11 @@ impl FakeControl {
         self.state().policies.get(actor).map(|p| p.rules.clone())
     }
 
+    /// Gives the actor's egress policy other rules.
+    pub fn set_policy_rules(&self, actor: &str, rules: Vec<ateapi::EgressRule>) {
+        self.state().policies.get_mut(actor).unwrap().rules = rules;
+    }
+
     pub fn actor_state(&self, name: &str) -> Option<ActorState> {
         self.state().actors.get(name).map(state_of)
     }

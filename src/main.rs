@@ -78,7 +78,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         notices: notices.clone(),
         key: key.clone(),
     });
-    let endpoint_listener = tokio::net::TcpListener::bind(&network.launch_listen).await?;
+    let (certificate, certificate_key) =
+        (&network.launch_tls_cert_file, &network.launch_tls_key_file);
+    let endpoint_tls = endpoint::tls(
+        read(certificate)?.as_bytes(),
+        read(certificate_key)?.as_bytes(),
+        &network.launch_host,
+    )
+    .map_err(|e| {
+        format!(
+            "{}, {}: {e}",
+            certificate.display(),
+            certificate_key.display()
+        )
+    })?;
+    let endpoint_listener = endpoint::Listener::new(
+        tokio::net::TcpListener::bind(&network.launch_listen).await?,
+        endpoint_tls,
+    )?;
     tracing::info!(listen = %network.launch_listen, "serving the endpoint of the agents");
 
     let control = ApiControl::new(&config.control)?;

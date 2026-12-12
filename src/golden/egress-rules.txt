@@ -1,7 +1,8 @@
 [
     EgressRule {
-        http: Some(
-            HttpRule {
+        http: None,
+        https: Some(
+            HttpsRule {
                 hostnames: [
                     "openshell-driver.ate-openshell-microvm.svc.cluster.local",
                 ],
@@ -33,9 +34,9 @@
                         ],
                     },
                 ),
+                tls_effects: None,
             },
         ),
-        https: None,
         tls_passthrough: None,
     },
     EgressRule {

@@ -20,6 +20,8 @@ ActorTemplate {
                 "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
                 "--actor-uid-file",
                 "/run/ate/actor-uid",
+                "--egress-ca-file",
+                "/run/ate/egress-ca.pem",
                 "--dns",
                 "169.254.17.1:53",
                 "--probe-port",
@@ -110,6 +112,8 @@ ActorTemplate {
                 "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
                 "--actor-uid-file",
                 "/run/ate/actor-uid",
+                "--egress-ca-file",
+                "/run/ate/egress-ca.pem",
                 "--dns",
                 "169.254.17.1:53",
                 "--probe-port",
@@ -203,6 +207,17 @@ ActorTemplate {
                                 },
                             ),
                             trust_bundle: None,
+                        },
+                        SystemInfoDataSource {
+                            actor_metadata: None,
+                            trust_bundle: Some(
+                                TrustBundleDataSource {
+                                    names: [
+                                        "egress-mitm.ate.dev",
+                                    ],
+                                    path: "egress-ca.pem",
+                                },
+                            ),
                         },
                     ],
                 },

@@ -123,6 +123,11 @@ pub struct Network {
     /// hexadecimal digits, from `openssl rand -hex 32`. Each template has
     /// the public half, so a new key gives each new sandbox a new template.
     pub launch_key_file: PathBuf,
+    /// The endpoint's certificate chain, the leaf first, and the key of the
+    /// leaf, in PEM. The leaf names `launch_host`, and Substrate's egress
+    /// trusts the CA that signs the chain.
+    pub launch_tls_cert_file: PathBuf,
+    pub launch_tls_key_file: PathBuf,
     /// The gateway as a supervisor reaches it: over TLS, with this name on
     /// the gateway's certificate.
     pub gateway_host: String,
@@ -283,6 +288,14 @@ pub fn parse(text: &str) -> Result<Config, String> {
             control.bearer_token_file.as_ref(),
         ),
         ("network.launch_key_file", Some(&network.launch_key_file)),
+        (
+            "network.launch_tls_cert_file",
+            Some(&network.launch_tls_cert_file),
+        ),
+        (
+            "network.launch_tls_key_file",
+            Some(&network.launch_tls_key_file),
+        ),
         ("network.gateway_ca_file", network.gateway_ca_file.as_ref()),
         ("tokens.jwks_ca_file", Some(&tokens.jwks_ca_file)),
     ] {
@@ -354,6 +367,14 @@ pub(crate) mod tests {
             }
         );
         assert_eq!(config.network.launch_port, 17790);
+        assert_eq!(
+            config.network.launch_tls_cert_file,
+            Path::new("/etc/openshell-driver-tls/tls.crt")
+        );
+        assert_eq!(
+            config.network.launch_tls_key_file,
+            Path::new("/etc/openshell-driver-tls/tls.key")
+        );
         assert!(!config.network.egress[0].tls);
         // With one host of EGRESS_HOSTS.
         let more = r#"port = 11434 }, { host = "api.example.com", port = 443, tls = true }]"#;
@@ -568,6 +589,18 @@ pub(crate) mod tests {
                 "launch_key_file = \"/etc",
                 "launch_key_file = \"etc",
                 "network.launch_key_file is not an absolute path",
+            ),
+            (
+                "an endpoint with no certificate",
+                "launch_tls_cert_file = \"/etc/openshell-driver-tls/tls.crt\"\n",
+                "",
+                "missing field `launch_tls_cert_file`",
+            ),
+            (
+                "a relative key of the certificate",
+                "launch_tls_key_file = \"/etc",
+                "launch_tls_key_file = \"etc",
+                "network.launch_tls_key_file is not an absolute path",
             ),
         ] {
             assert_eq!(text.matches(from).count(), 1, "{what}");

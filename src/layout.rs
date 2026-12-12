@@ -50,9 +50,11 @@ pub const SANDBOX_DIR: &str = "/.openshell/channel/sandbox";
 /// Where openshell-sandbox puts the supervisor's CA for the workload.
 pub const SUPERVISOR_CA_DIR: &str = "/run/openshell-supervisor-ca";
 
-/// The uid of this actor, from Substrate, in each container.
+/// The uid of this actor and the CA of Substrate's egress, from Substrate,
+/// in each container.
 pub const IDENTITY_DIR: &str = "/run/ate";
 pub const ACTOR_UID_FILE: &str = "actor-uid";
+pub const EGRESS_CA_FILE: &str = "egress-ca.pem";
 
 /// The workload's working directory and home in an image with no
 /// `WORKDIR`: OpenShell's default.

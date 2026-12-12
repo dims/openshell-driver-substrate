@@ -20,7 +20,11 @@ name = "agent"
 
 [dependencies]
 libc = "0.2"
+# The TLS to the egress of the actor.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 wire = { package = "openshell-substrate-wire", path = "../wire" }
 
 [dev-dependencies]
+# The certificates of the servers that the tests play.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"

@@ -33,6 +33,10 @@ const AGENT_VOLUME: &str = "agent";
 const RUNTIME_VOLUME: &str = "runtime";
 const IDENTITY_VOLUME: &str = "identity";
 
+/// Substrate's name for the trust bundle of the CA that its egress answers
+/// an `https` rule with.
+const EGRESS_CA: &str = "egress-mitm.ate.dev";
+
 /// Seconds that the agents of an actor have at a wakeup to run the launch
 /// of the start: the supervisor to its listener, then the sandbox.
 const PROBE_TIMEOUT_SECS: i32 = 120;
@@ -184,7 +188,8 @@ pub fn is_ours(template_name: &str) -> bool {
 /// both unchanged. The first process of each is the agent, from an image
 /// volume. `key` is the driver's key: an agent seals each request to it
 /// with the key in its container's environment, and takes from it only a
-/// reply for its container of the actor in the identity volume. The
+/// reply for its container of the actor in the identity volume. The volume
+/// also has the CA of Substrate's egress, which answers the agent's TLS. The
 /// supervisor keeps its own container: the sandbox's resolver points at the
 /// sandbox's relay, and the supervisor's policy DNS needs the actor's
 /// resolver for upstream lookups.
@@ -210,6 +215,8 @@ pub fn template(
             &key.public().to_string(),
             "--actor-uid-file",
             &format!("{}/{}", layout::IDENTITY_DIR, layout::ACTOR_UID_FILE),
+            "--egress-ca-file",
+            &format!("{}/{}", layout::IDENTITY_DIR, layout::EGRESS_CA_FILE),
             "--dns",
             &layout::ACTOR_DNS.to_string(),
             "--probe-port",
@@ -321,15 +328,24 @@ pub fn template(
             ateapi::Volume {
                 name: IDENTITY_VOLUME.to_string(),
                 system_info: Some(ateapi::SystemInfoVolumeSource {
-                    data_sources: vec![ateapi::SystemInfoDataSource {
-                        actor_metadata: Some(ateapi::ActorMetadataDataSource {
-                            items: vec![ateapi::ActorMetadataItem {
-                                field: ateapi::ActorMetadataField::Uid as i32,
-                                path: layout::ACTOR_UID_FILE.to_string(),
-                            }],
-                        }),
-                        ..Default::default()
-                    }],
+                    data_sources: vec![
+                        ateapi::SystemInfoDataSource {
+                            actor_metadata: Some(ateapi::ActorMetadataDataSource {
+                                items: vec![ateapi::ActorMetadataItem {
+                                    field: ateapi::ActorMetadataField::Uid as i32,
+                                    path: layout::ACTOR_UID_FILE.to_string(),
+                                }],
+                            }),
+                            ..Default::default()
+                        },
+                        ateapi::SystemInfoDataSource {
+                            trust_bundle: Some(ateapi::TrustBundleDataSource {
+                                names: vec![EGRESS_CA.to_string()],
+                                path: layout::EGRESS_CA_FILE.to_string(),
+                            }),
+                            ..Default::default()
+                        },
+                    ],
                 }),
                 ..Default::default()
             },
@@ -386,10 +402,29 @@ fn is_pattern(host: &str) -> bool {
 /// OpenShell's name for the host of the operator.
 const HOST_ALIAS: &str = "host.openshell.internal";
 
+/// Whether `rules` let a plain HTTP request reach the endpoint of the
+/// agents, as the rules of a driver before TLS do. The egress puts the
+/// actor's JWT on such a request and sends it in the clear.
+pub fn plain_launch_rule(config: &Config, rules: &[ateapi::EgressRule]) -> bool {
+    let network = &config.network;
+    let port = i32::from(network.launch_port);
+    rules
+        .iter()
+        .filter_map(|rule| rule.http.as_ref())
+        .any(|http| {
+            http.hostnames.contains(&network.launch_host)
+                && http
+                    .ports
+                    .as_ref()
+                    .is_some_and(|ports| ports.numbers.contains(&port))
+        })
+}
+
 /// The egress rules of an actor, and the hosts of `policy` that get none.
-/// Every actor gets the endpoint of the agents, with the actor's JWT put on
-/// the request; the gateway, whose TLS passes through; and the hosts the
-/// operator lets the workloads reach. With `network.egress_from_policy` an
+/// Every actor gets the endpoint of the agents, whose TLS the egress ends
+/// to put the actor's JWT on the request and starts again to the driver;
+/// the gateway, whose TLS passes through; and the hosts the operator lets
+/// the workloads reach. With `network.egress_from_policy` an
 /// actor also gets the hosts of its sandbox's policy: port 80 as plain
 /// HTTP, each other port as TLS that passes through, because the policy
 /// does not say which of the two a host speaks. Substrate refuses two rules
@@ -408,11 +443,11 @@ pub fn egress_rules(
             ..Default::default()
         })
     };
-    let http = |hostnames: &[String], port, effects| ateapi::EgressRule {
+    let http = |hostnames: &[String], port| ateapi::EgressRule {
         http: Some(ateapi::HttpRule {
             hostnames: hostnames.to_vec(),
             ports: ports(port),
-            effects,
+            effects: None,
         }),
         ..Default::default()
     };
@@ -436,18 +471,22 @@ pub fn egress_rules(
     };
     let one = std::slice::from_ref::<String>;
     let mut rules = vec![
-        http(
-            one(&network.launch_host),
-            network.launch_port,
-            Some(actor_jwt),
-        ),
+        ateapi::EgressRule {
+            https: Some(ateapi::HttpsRule {
+                hostnames: vec![network.launch_host.clone()],
+                ports: ports(network.launch_port),
+                effects: Some(actor_jwt),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
         tls(one(&network.gateway_host), network.gateway_port),
     ];
     rules.extend(network.egress.iter().map(|e| {
         if e.tls {
             tls(one(&e.host), e.port)
         } else {
-            http(one(&e.host), e.port, None)
+            http(one(&e.host), e.port)
         }
     }));
     let configured: BTreeSet<(&str, u16)> = [
@@ -524,7 +563,7 @@ pub fn egress_rules(
         // Substrate takes 256 hostnames in a rule.
         for names in names.chunks(256) {
             rules.push(if port == 80 {
-                http(names, port, None)
+                http(names, port)
             } else {
                 tls(names, port)
             });
@@ -627,13 +666,37 @@ pub(crate) mod tests {
 
     /// `rule` as its kind, its ports and its hostnames.
     fn brief(rule: &ateapi::EgressRule) -> String {
-        let (kind, names, ports) = match (&rule.http, &rule.tls_passthrough) {
-            (Some(http), _) => ("http", &http.hostnames, &http.ports),
-            (_, Some(tls)) => ("tls", &tls.hostnames, &tls.ports),
+        let (kind, names, ports) = match (&rule.http, &rule.https, &rule.tls_passthrough) {
+            (Some(http), _, _) => ("http", &http.hostnames, &http.ports),
+            (_, Some(https), _) => ("https", &https.hostnames, &https.ports),
+            (_, _, Some(tls)) => ("tls", &tls.hostnames, &tls.ports),
             _ => panic!("{rule:?}"),
         };
         let numbers = &ports.as_ref().unwrap().numbers;
         format!("{kind} {numbers:?} {}", names.join(" "))
+    }
+
+    #[test]
+    fn the_endpoint_of_the_agents_is_an_https_rule_with_the_token_of_the_actor() {
+        let config = example();
+        let rules = egress_rules(&config, None).0;
+        assert_eq!(
+            brief(&rules[0]),
+            "https [17790] openshell-driver.ate-openshell-microvm.svc.cluster.local"
+        );
+        let effects = rules[0].https.as_ref().unwrap().effects.as_ref().unwrap();
+        let [header] = effects.replace_headers.as_slice() else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(header.header, "Authorization");
+        assert_eq!(
+            header.actor_jwt.as_ref().unwrap().audiences,
+            [config.tokens.audience.as_str()]
+        );
+        // A plain request for the endpoint gets no token.
+        let host = &config.network.launch_host;
+        let mut plain = rules.iter().filter_map(|rule| rule.http.as_ref());
+        assert!(plain.all(|http| !http.hostnames.contains(host)));
     }
 
     #[test]
@@ -727,7 +790,7 @@ pub(crate) mod tests {
     fn name_is_stable_and_dns_safe_and_covers_each_input() {
         let config = example();
         let base = name(&template(&config, &key(), IMAGE, config.size.default));
-        assert_eq!(base, "oshl-fcd457b94e1fa986");
+        assert_eq!(base, "oshl-bdaaf6ea15b1efc1");
         assert!(is_ours(&base));
         assert!(
             base.chars()

@@ -14,6 +14,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rustls::pki_types::PrivateKeyDer;
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use wire::{File, Manifest, Request, Role, SecretKey};
 
 /// The uid of the agent's actor.
@@ -39,6 +41,9 @@ struct Driver {
     given: Arc<Mutex<usize>>,
     /// Where Substrate writes the uid of the agent's actor.
     actor: tempfile::NamedTempFile,
+    /// Where Substrate writes the CA of its egress. The driver of the test
+    /// has a certificate that signs itself.
+    egress_ca: tempfile::NamedTempFile,
     /// The container that the driver makes its replies for. The agent of a
     /// test is the supervisor of `ACTOR`.
     to: Arc<Mutex<(&'static str, Role)>>,
@@ -58,6 +63,20 @@ impl Driver {
         let (key, agent) = (SecretKey::generate(), SecretKey::generate());
         let actor = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(actor.path(), format!("{ACTOR}\n")).unwrap();
+        let made = rcgen::generate_simple_self_signed(["127.0.0.1".to_string()]).unwrap();
+        let egress_ca = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(egress_ca.path(), made.cert.pem()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let tls = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![made.cert.der().clone()],
+                PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        let tls = Arc::new(tls);
         let to = Arc::new(Mutex::new((ACTOR, Role::Supervisor)));
         let holds = Arc::new(Mutex::new(holds));
         let forges = Arc::new(Mutex::new(false));
@@ -71,7 +90,9 @@ impl Driver {
         let given = Arc::new(Mutex::new(0));
         let gave = given.clone();
         std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
+            for stream in listener.incoming().flatten() {
+                let connection = ServerConnection::new(tls.clone()).unwrap();
+                let mut stream = StreamOwned::new(connection, stream);
                 // The agent of a test that ended sends no whole request.
                 let Some(body) = read_body(&mut stream) else {
                     continue;
@@ -106,6 +127,7 @@ impl Driver {
                 );
                 stream.write_all(head.as_bytes()).unwrap();
                 stream.write_all(&body).unwrap();
+                stream.flush().unwrap();
                 // The test is over when nothing takes the request.
                 let _ = seen.send(request);
             }
@@ -115,6 +137,7 @@ impl Driver {
             key,
             agent,
             actor,
+            egress_ca,
             to,
             holds,
             given,
@@ -162,7 +185,7 @@ impl Driver {
 /// Longer than the time between two questions of an agent with no part.
 const QUIET: Duration = Duration::from_millis(1500);
 
-fn read_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
+fn read_body(stream: &mut impl Read) -> Option<Vec<u8>> {
     let mut request = Vec::new();
     let mut buffer = [0; 4096];
     loop {
@@ -228,6 +251,8 @@ fn command(driver: &Driver, role: &str, probe_port: u16) -> Command {
         .args(["--driver-key", &driver.key.public().to_string()])
         .arg("--actor-uid-file")
         .arg(driver.actor.path())
+        .arg("--egress-ca-file")
+        .arg(driver.egress_ca.path())
         .args(["--dns", "127.0.0.1:53"])
         .args(["--probe-port", &probe_port.to_string()])
         .env(wire::KEY_ENV, driver.agent.hex());

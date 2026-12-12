@@ -435,7 +435,10 @@ async fn a_stop_before_the_first_snapshot_leaves_a_sandbox_that_waits_for_its_st
 
     f.fake.take_calls();
     f.start("s1", "generation-2").await.unwrap();
-    assert_eq!(f.fake.take_calls(), ["GetActor s1", "ResumeActor s1"]);
+    assert_eq!(
+        f.fake.take_calls(),
+        ["GetActor s1", "GetActorEgressPolicy s1", "ResumeActor s1"]
+    );
     assert!(has(&f.get("s1").await, "Ready", "True"));
 }
 
@@ -595,7 +598,10 @@ async fn stop_decides_again_and_start_fails_when_a_later_actor_has_the_name() {
     f.fake.before("ResumeActor", again(ActorState::Suspended));
     let err = f.start("s1", "generation-2").await.unwrap_err();
     assert_eq!(err.code(), Code::Aborted);
-    assert_eq!(f.fake.take_calls(), ["GetActor s1", "ResumeActor s1"]);
+    assert_eq!(
+        f.fake.take_calls(),
+        ["GetActor s1", "GetActorEgressPolicy s1", "ResumeActor s1"]
+    );
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
 }
 
@@ -607,10 +613,44 @@ async fn start_plans_a_new_launch_and_resumes() {
     f.fake.take_calls();
     f.take_took();
     f.start("s1", "generation-2").await.unwrap();
-    assert_eq!(f.fake.take_calls(), ["GetActor s1", "ResumeActor s1"]);
+    assert_eq!(
+        f.fake.take_calls(),
+        ["GetActor s1", "GetActorEgressPolicy s1", "ResumeActor s1"]
+    );
     assert_eq!(f.state("s1"), Some(ActorState::Running));
     f.took_one("generation-2");
     assert_eq!(generation_of(&f.tickets, "s1"), None);
+}
+
+#[tokio::test]
+async fn start_refuses_an_actor_whose_policy_sends_the_token_with_no_tls() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    // The rule of a driver before TLS.
+    let network = config().network;
+    f.fake.set_policy_rules(
+        "s1",
+        vec![ateapi::EgressRule {
+            http: Some(ateapi::HttpRule {
+                hostnames: vec![network.launch_host],
+                ports: Some(ateapi::Ports {
+                    numbers: vec![i32::from(network.launch_port)],
+                    ..Default::default()
+                }),
+                effects: None,
+            }),
+            ..Default::default()
+        }],
+    );
+    f.fake.take_calls();
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert_eq!(
+        f.fake.take_calls(),
+        ["GetActor s1", "GetActorEgressPolicy s1"]
+    );
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
 }
 
 #[tokio::test]
@@ -646,7 +686,12 @@ async fn start_suspends_an_actor_that_runs_and_reverts_a_crashed_one_before_the_
         f.start("s1", "generation-2").await.unwrap();
         assert_eq!(
             f.fake.take_calls(),
-            ["GetActor s1", first, "ResumeActor s1"]
+            [
+                "GetActor s1",
+                "GetActorEgressPolicy s1",
+                first,
+                "ResumeActor s1"
+            ]
         );
         assert_eq!(f.state("s1"), Some(ActorState::Running), "{state:?}");
         f.took_one("generation-2");
@@ -699,6 +744,7 @@ async fn a_resume_goes_again_while_substrate_loses_the_claim_of_a_worker() {
         f.fake.take_calls(),
         [
             "GetActor s1",
+            "GetActorEgressPolicy s1",
             "ResumeActor s1",
             "ResumeActor s1",
             "ResumeActor s1",
@@ -727,6 +773,7 @@ async fn a_resume_stops_at_the_fourth_lost_claim() {
         f.fake.take_calls(),
         [
             "GetActor s1",
+            "GetActorEgressPolicy s1",
             "ResumeActor s1",
             "ResumeActor s1",
             "ResumeActor s1",
@@ -762,6 +809,7 @@ async fn a_start_waits_for_a_worker_with_room_and_a_create_does_not() {
         f.fake.take_calls(),
         [
             "GetActor s1",
+            "GetActorEgressPolicy s1",
             "ResumeActor s1",
             "ResumeActor s1",
             "ResumeActor s1",
@@ -788,7 +836,7 @@ async fn a_start_that_finds_no_room_in_two_minutes_fails_with_substrates_text() 
         err.message(),
         "no worker has room for the actor; waited 120 s in 61 resumes"
     );
-    assert_eq!(f.fake.take_calls().len(), 62);
+    assert_eq!(f.fake.take_calls().len(), 63);
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
     assert_eq!(generation_of(&f.tickets, "s1"), None);
 }
@@ -854,6 +902,7 @@ async fn a_start_with_a_report_fails_and_frees_the_worker() {
         f.fake.take_calls(),
         [
             "GetActor s1",
+            "GetActorEgressPolicy s1",
             "ResumeActor s1",
             "GetActor s1",
             "RevertActor s1"
@@ -870,7 +919,10 @@ async fn a_start_with_a_report_fails_and_frees_the_worker() {
         assert_eq!(reported, Reported::Known);
     });
     f.start("s1", "generation-3").await.unwrap();
-    assert_eq!(f.fake.take_calls(), ["GetActor s1", "ResumeActor s1"]);
+    assert_eq!(
+        f.fake.take_calls(),
+        ["GetActor s1", "GetActorEgressPolicy s1", "ResumeActor s1"]
+    );
 }
 
 #[tokio::test]
@@ -927,7 +979,10 @@ async fn a_second_start_of_an_actor_fails_while_the_first_is_under_way() {
     let err = f.start("s1", "generation-3").await.unwrap_err();
     assert_eq!(err.code(), Code::Aborted);
     assert_eq!(err.message(), "another start of actor s1 is under way");
-    assert_eq!(f.fake.take_calls(), ["GetActor s1"]);
+    assert_eq!(
+        f.fake.take_calls(),
+        ["GetActor s1", "GetActorEgressPolicy s1"]
+    );
     // The agents of the boot get the launch of the first start.
     let generation = generation_of(&f.tickets, "s1").unwrap();
     assert!(generation.starts_with("generation-2-"), "{generation}");

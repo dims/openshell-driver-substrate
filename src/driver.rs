@@ -712,6 +712,25 @@ impl ComputeDriver for SubstrateComputeDriver {
                 actor: Some(actor_ref.clone()),
             })
             .await?;
+        // An actor of a driver before TLS keeps its plain rule and its agents.
+        match self
+            .control
+            .get_actor_egress_policy(ateapi::GetActorEgressPolicyRequest {
+                actor: Some(actor_ref.clone()),
+                name: "default".to_string(),
+            })
+            .await
+        {
+            Ok(policy) if shape::plain_launch_rule(&self.config, &policy.rules) => {
+                return Err(Status::failed_precondition(format!(
+                    "the egress policy of actor {actor_name} sends its token to the driver with no TLS: delete the sandbox and create it again"
+                )));
+            }
+            // With no policy the egress passes no request of the actor.
+            Ok(_) => {}
+            Err(status) if status.code() == tonic::Code::NotFound => {}
+            Err(status) => return Err(status),
+        }
         self.registry
             .put(&actor_name, &sandbox.name)
             .map_err(|e| registry_error(&actor_name, &e))?;

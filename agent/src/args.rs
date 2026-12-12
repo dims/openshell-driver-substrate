@@ -17,7 +17,7 @@ use wire::{PublicKey, Role};
 use crate::rootphase::RootPhase;
 
 pub const USAGE: &str = "\
-usage: agent supervisor|sandbox --endpoint HOST:PORT --driver-key KEY --actor-uid-file FILE --dns ADDRESS:PORT --probe-port PORT
+usage: agent supervisor|sandbox --endpoint HOST:PORT --driver-key KEY --actor-uid-file FILE --egress-ca-file FILE --dns ADDRESS:PORT --probe-port PORT
        the sandbox role also takes --uid UID --gid GID --resolver-file FILE --nameserver ADDRESS --private-dir DIR --public-dir DIR --workdir DIR";
 
 #[derive(Debug, PartialEq)]
@@ -29,6 +29,9 @@ pub struct Args {
     pub driver_key: PublicKey,
     /// Where Substrate writes the uid of this actor.
     pub actor_uid_file: PathBuf,
+    /// Where Substrate writes the CA of its egress, which answers the TLS
+    /// to the endpoint.
+    pub egress_ca_file: PathBuf,
     /// Substrate's resolver in the actor.
     pub dns: SocketAddrV4,
     /// Where the wakeup probe of this container asks.
@@ -95,6 +98,7 @@ impl Args {
             endpoint: flags.take("--endpoint")?,
             driver_key: flags.take("--driver-key")?,
             actor_uid_file: flags.take("--actor-uid-file")?,
+            egress_ca_file: flags.take("--egress-ca-file")?,
             dns: flags.take("--dns")?,
             probe_port: flags.take("--probe-port")?,
             root: match role {
@@ -134,6 +138,8 @@ mod tests {
             KEY,
             "--actor-uid-file",
             "/run/ate/actor-uid",
+            "--egress-ca-file",
+            "/run/ate/egress-ca.pem",
             "--dns",
             "169.254.17.1:53",
             "--probe-port",
@@ -176,6 +182,7 @@ mod tests {
                 },
                 driver_key: KEY.parse().unwrap(),
                 actor_uid_file: "/run/ate/actor-uid".into(),
+                egress_ca_file: "/run/ate/egress-ca.pem".into(),
                 dns: "169.254.17.1:53".parse().unwrap(),
                 probe_port: 17901,
                 root: None,
@@ -207,6 +214,9 @@ mod tests {
             "--gid is not an argument of the supervisor role"
         );
         assert_eq!(error(words("sandbox", &ROOT[2..])), "--uid is missing");
+        let mut no_ca = words("supervisor", &[]);
+        no_ca.retain(|word| !word.contains("egress-ca"));
+        assert_eq!(error(no_ca), "--egress-ca-file is missing");
         assert_eq!(
             error(words("supervisor", &["--probe-port"])),
             "--probe-port has no value"

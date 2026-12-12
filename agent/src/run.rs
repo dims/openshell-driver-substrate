@@ -235,7 +235,10 @@ impl Agent {
         let host = format!("{}:{}", endpoint.host, endpoint.port);
         let address = SocketAddrV4::new(address, endpoint.port);
         let sealed = request.seal(&self.actor, &self.args.driver_key, &self.key);
-        let response = http::post(address, &host, wire::PATH, &sealed)
+        // At each request: Substrate can write a new CA.
+        let ca = &self.args.egress_ca_file;
+        let roots = fs::read(ca).map_err(|e| no_answer(format!("{}: {e}", ca.display())))?;
+        let response = http::post(address, &endpoint.host, &roots, wire::PATH, &sealed)
             .map_err(|e| no_answer(format!("the request to {host}: {e}")))?;
         if response.status != 200 {
             return Err(NotTaken {
