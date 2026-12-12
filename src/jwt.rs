@@ -185,7 +185,9 @@ pub(crate) mod tests {
     }
 
     fn new_key() -> EncodingKey {
-        let pem = rcgen::KeyPair::generate().unwrap().serialize_pem();
+        let pem = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .serialize_pem();
         EncodingKey::from_ec_pem(pem.as_bytes()).unwrap()
     }
 
