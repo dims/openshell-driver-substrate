@@ -71,11 +71,15 @@ needs a change upstream and what to fix first here.
    `agent_socket_path` and `platform_config` are refused by name, as the
    docker driver does, and so are resource requests. The limits size the
    whole micro-VM, not a container.
-6. **No sandbox update, and no `openshell sandbox suspend` or `resume`.**
-   The driver advertises no capability beside the compute contract. Without
-   `openshell.compute.update-sandbox-configuration` the gateway refuses an
-   update of image, command or environment (its `UpdateSandbox` RPC; the CLI
-   at the pin has no command for it). Without
+6. **No update of a sandbox's workload, and no `openshell sandbox suspend`
+   or `resume`.**
+   The driver advertises no capability beside the compute contract. Known
+   from the code only: the gateway takes an update (its `UpdateSandbox`
+   RPC; the CLI at the pin has no command for it) only for a Stopped
+   sandbox. Without `openshell.compute.update-sandbox-configuration` it
+   answers an update of image, command or environment with
+   `UNIMPLEMENTED`, and it takes an update of labels or annotations alone,
+   which needs no driver. Without
    `openshell.compute.suspend-resume` it refuses a suspend: a resume would
    boot a new workload, as a start does (Lifecycle 1). A record that an
    earlier driver left Suspending or Suspended needs a `stop`, which the

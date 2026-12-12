@@ -9,7 +9,7 @@
 //! `shape.rs`). `create`/`start` -> `CreateActor`+`ResumeActor`, `stop` ->
 //! `SuspendActor`, `delete` -> `DeleteActor`. The driver runs as its own
 //! out-of-process binary (`main.rs`) speaking the same `ComputeDriverServer`
-//! protocol as OpenShell's in-tree Docker/Podman/Kubernetes drivers, so
+//! protocol as OpenShell's Docker/Podman/Kubernetes drivers, so
 //! wiring it in is gateway configuration, not a source change.
 
 pub use driver::SubstrateComputeDriver;

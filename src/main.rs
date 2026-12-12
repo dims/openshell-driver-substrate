@@ -3,7 +3,7 @@
 
 //! Standalone binary serving `openshell.compute.v1.ComputeDriver` over a
 //! Unix socket. Point an unmodified OpenShell gateway at the socket (the
-//! same out-of-process pattern its in-tree Docker/Podman/Kubernetes
+//! same out-of-process pattern its Docker/Podman/Kubernetes
 //! drivers use) to hand it Substrate as a compute backend.
 
 use std::future::IntoFuture;

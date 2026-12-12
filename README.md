@@ -163,7 +163,7 @@ report and reverts the actor to its last snapshot.
 The [Credentials](docs/architecture.md#credentials) section has the checks on
 both sides.
 
-The driver registers out of process over a Unix socket, as OpenShell's in-tree
+The driver registers out of process over a Unix socket, as OpenShell's
 `openshell-driver-podman` / `-docker` / `-kubernetes` / `-vm` binaries do. A
 stock gateway picks it up with
 `--compute-driver substrate --compute-driver-socket <path>`, or
@@ -555,8 +555,9 @@ last line is `CONFORMANCE_EXIT=<rc>`, and the report is
 
 One test holds four sandboxes at once and a worker runs one sandbox, so
 the pool gets five workers. The image is Ubuntu 24.04
-with the content of OpenShell's own test image, without its `USER` line, and
-its sandbox user has uid and gid 1000 (`harness/conformance/Dockerfile`).
+with the content of OpenShell's own test image, without `gh` and its `USER`
+line, and its sandbox user has uid and gid 1000
+(`harness/conformance/Dockerfile`).
 
 This step needs the default `OPENSHELL_VERSION`. `unsupported.txt` names
 tests of the suite at the pinned commit, and the suite tests the CLI of that
