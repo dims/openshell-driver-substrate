@@ -35,7 +35,7 @@ systemctl enable --now docker >/dev/null
 docker version --format '{{.Server.Version}}'
 
 step "go"
-GO_VERSION=${GO_VERSION:-$(curl -fsSL "$SUBSTRATE_RAW/go.mod" | awk '$1 == "go" {v = $2} END {print v}')}
+GO_VERSION=${GO_VERSION:-$(curl -fsSL "$SUBSTRATE_RAW/go.mod" | awk '$1 == "go" {v = $2} $1 == "toolchain" {t = substr($2, 3)} END {print (t != "" ? t : v)}')}
 if ! /usr/local/go/bin/go version 2>/dev/null | grep -q "go${GO_VERSION} "; then
   curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${ARCH}.tar.gz" -o /tmp/go.tgz
   rm -rf /usr/local/go && tar -C /usr/local -xzf /tmp/go.tgz && rm -f /tmp/go.tgz
