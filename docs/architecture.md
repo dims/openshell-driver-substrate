@@ -100,7 +100,8 @@ Three trust domains meet here:
 
 | Domain | Runs | Trusts |
 |---|---|---|
-| OpenShell gateway and this driver | one process in a pod of the atespace (`harness/scripts/gateway-up.sh`), or the driver alone beside a stock gateway | `ate-api-server` over TLS with a bearer token whose audience is `api.ate-system.svc`; the IdP's JWKS for the actor JWTs on the endpoint of the agents |
+| OpenShell gateway and this driver | one process in a pod of the atespace (`harness/scripts/gateway-up.sh`), or the driver alone beside a stock gateway | `ate-api-server` over TLS with a bearer token whose audience is `api.ate-system.svc`; the IdP's JWKS for the actor JWTs on the endpoint of the agents; in the linked form, the Kubernetes API with the pod's ServiceAccount token, to patch one Secret |
+| OpenShell's shared supervisor | one pod in the namespace `openshell-supervisor` (`harness/gateway/supervisor.yaml.tmpl`), with no Kubernetes credential and no ingress. It hosts no sandbox yet | the gateway's CA; it dials the gateway with the supervisor token from its Secret |
 | Substrate control plane and node agents | namespace `ate-system`, one atelet per node, one ateworker per worker pod | Kubernetes RBAC, image digests, the object store; for an `https` origin such as the endpoint of the agents, the roots of the install |
 | The guest | one micro-VM per actor | its own kernel and cloud-hypervisor; inside it, each agent trusts the driver's key in its arguments, and the actor uid and the CA of the egress that Substrate writes under `/run/ate`, seals each request with the key in its container's environment and opens a reply with the key of its question, the sandbox trusts only the gateway keys in its bootstrap and the same actor uid, and the supervisor the gateway's CA from its files |
 
@@ -130,7 +131,12 @@ certificate of the configuration file, and builds the driver. It fails on
 the first error of the file, and when that certificate does not name
 `network.launch_host`. The linked gateway calls it when it builds its
 driver, with the file that `[openshell.drivers.substrate] config_file`
-names, and ends with an error when the endpoint of the agents stops.
+names, and ends with an error when the endpoint of the agents stops. It
+also takes the gateway's shared supervision, so the gateway hosts its
+supervisor pool, and `gateway/src/token.rs` writes each supervisor token of
+the gateway to the Secret that `supervisor_namespace` and
+`supervisor_token_secret` of that table name. A supervisor pod reads its
+token there at each connection to the gateway.
 
 `src/main.rs` is the driver as its own process. It takes `--bind-socket`,
 `--config` and `--log-level`, calls the same start, binds the socket and

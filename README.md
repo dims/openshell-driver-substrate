@@ -177,7 +177,11 @@ The driver runs in two forms. `gateway/` builds `openshell-gateway-substrate`:
 OpenShell's gateway with the driver registered as `substrate`, as OpenShell's
 own gateway binary links its Kubernetes driver. The gateway's configuration
 selects it with `compute_driver = "substrate"` and names the driver's file in
-`[openshell.drivers.substrate] config_file`. The harness runs this form. The
+`[openshell.drivers.substrate] config_file`. In this form the gateway also
+hosts OpenShell's pool of shared supervisors, and the driver writes the
+gateway's supervisor token to the Secret that `supervisor_namespace` and
+`supervisor_token_secret` of that table name. No sandbox runs on the pool
+yet: each sandbox has its own supervisor. The harness runs this form. The
 binary `openshell-driver-substrate` serves the same driver out of process
 over a Unix socket, as OpenShell's in-tree `openshell-driver-podman` /
 `-docker` / `-vm` binaries do. A stock gateway picks it up with
@@ -396,6 +400,9 @@ harness/scripts/gateway-up.sh     # a first run takes about eleven minutes: thre
 This runs `openshell-gateway-substrate` as one pod in the atespace: the
 gateway on one port and the endpoint of the agents on another, over TLS,
 with two Services, `openshell-gateway:17670` and `openshell-driver:17790`.
+In the namespace `openshell-supervisor` it runs one pod of OpenShell's
+supervisor image in shared mode, with an empty Secret for its token and a
+Role that lets the gateway's ServiceAccount patch that Secret only.
 It builds the gateway image and the agent image from this checkout, mirrors
 OpenShell's `supervisor` and `sandbox` images from
 `quay.io/ai-openshell` into the registry, makes the gateway's TLS pair and
