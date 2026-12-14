@@ -42,7 +42,7 @@ const READING_POLL: Duration = Duration::from_millis(50);
 pub struct Front {
     pub host: String,
     pub port: u16,
-    /// The only trust root of the relay's TLS.
+    /// The relay's TLS trust roots in PEM, from `relay.front_ca_file`.
     pub ca_pem: String,
 }
 
