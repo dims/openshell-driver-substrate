@@ -114,7 +114,8 @@ pub(crate) fn identity(
 }
 
 /// A listener of `axum::serve` that hands out a connection after its TLS
-/// handshake.
+/// handshake. Its task has the socket and ends when the `Listener` is gone:
+/// the port is free then.
 pub struct Listener {
     local: SocketAddr,
     accepted: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
@@ -130,7 +131,10 @@ impl Listener {
         let (sender, accepted) = mpsc::channel(1);
         tokio::spawn(async move {
             loop {
-                let (stream, peer) = axum::serve::Listener::accept(&mut listener).await;
+                let (stream, peer) = tokio::select! {
+                    connection = axum::serve::Listener::accept(&mut listener) => connection,
+                    () = sender.closed() => return,
+                };
                 let (acceptor, sender) = (acceptor.clone(), sender.clone());
                 // A task for each handshake: a peer that sends nothing holds
                 // no other one.
@@ -159,7 +163,7 @@ impl axum::serve::Listener for Listener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let accepted = self.accepted.recv().await;
-        accepted.expect("the accept task runs as long as the process")
+        accepted.expect("the accept task runs as long as its listener")
     }
 
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -1554,6 +1558,28 @@ pub(crate) mod tests {
         let listener = Listener::new(listener, tls).unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (port, certificate)
+    }
+
+    #[tokio::test]
+    async fn the_port_of_a_listener_that_is_gone_is_free() {
+        let (certificate, key) = certificate("driver.test");
+        let tls = tls(certificate.as_bytes(), key.as_bytes(), "driver.test").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener = Listener::new(listener, tls).unwrap();
+        let bind = || std::net::TcpListener::bind(address);
+        // The task of the listener has the port.
+        assert!(bind().is_err());
+
+        drop(listener);
+        // The task ends at its next turn, and each `yield_now` gives it one.
+        let free = async {
+            while bind().is_err() {
+                tokio::task::yield_now().await;
+            }
+        };
+        let free = tokio::time::timeout(HANDSHAKE / 2, free).await;
+        free.expect("the port of the listener is free");
     }
 
     #[tokio::test]

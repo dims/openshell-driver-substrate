@@ -112,7 +112,8 @@ async fn listeners(config: &config::Config) -> Result<Listeners, Error> {
         &relay.front_client_name,
     )
     .map_err(|e| format!("{}: {}", relay.front_ca_file.display(), of_files(e)))?;
-    // Both binds come first: the task of a `Listener` keeps its port.
+    // Both binds come first: a bind that fails then frees the other port at
+    // once. The port of a `Listener` is free only after its task ends.
     let bind = async |listen: &str| {
         let bound = tokio::net::TcpListener::bind(listen).await;
         bound.map_err(|e| format!("{listen}: {e}"))
@@ -186,6 +187,8 @@ pub async fn start(
     if let Err(err) = issuer.check() {
         tracing::warn!(%err, "no sandbox starts: the CA of the agents signs no certificate");
     }
+    let control = ApiControl::new(&config.control)?;
+    // The last step that can fail: a start that fails keeps no listener.
     let listeners = listeners(&config).await?;
     let launches = Launches::new(
         supervision,
@@ -209,7 +212,6 @@ pub async fn start(
         key: key.clone(),
     });
 
-    let control = ApiControl::new(&config.control)?;
     let driver =
         SubstrateComputeDriver::new(config, gateway, key, Arc::new(control), launches.clone());
     driver.recover().await;
@@ -226,6 +228,7 @@ pub async fn start(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::time::Duration;
 
     use axum::Router;
@@ -262,7 +265,8 @@ mod tests {
     }
 
     /// A deployment whose two listeners take a free port each. The name of
-    /// its front is `FRONT`.
+    /// its front is `FRONT`. It has no Substrate: a call to it fails at the
+    /// empty token, before it dials.
     fn deployment() -> Deployment {
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str, text: &str| {
@@ -273,9 +277,16 @@ mod tests {
         let (front_ca, agents_ca) = (ca("front"), ca("agents"));
         let (certificate, key) = endpoint::tests::certificate("driver.test");
         let mut config = config::tests::example();
+        config.state_dir = dir.path().join("state");
+        let ate_ca = file("ate-ca.crt", &ca("ate").0);
+        config.tokens.jwks_ca_file = ate_ca.clone();
+        config.control.endpoint = "127.0.0.1:1".to_string();
+        config.control.tls_ca_file = Some(ate_ca);
+        config.control.bearer_token_file = Some(file("token", ""));
         let (network, relay) = (&mut config.network, &mut config.relay);
         network.launch_host = "driver.test".to_string();
         network.launch_listen = "127.0.0.1:0".to_string();
+        network.launch_key_file = file("launch.key", &wire::SecretKey::generate().hex());
         network.launch_tls_cert_file = file("tls.crt", &certificate);
         network.launch_tls_key_file = file("tls.key", &key);
         relay.api_listen = "127.0.0.1:0".to_string();
@@ -290,6 +301,42 @@ mod tests {
             agents_ca,
             _dir: dir,
         }
+    }
+
+    /// The configuration file of `deployment`: the file of the harness with
+    /// the values of `deployment.config` that `deployment()` sets.
+    fn config_file(deployment: &Deployment) -> PathBuf {
+        let config = &deployment.config;
+        let (control, network, relay) = (&config.control, &config.network, &config.relay);
+        let path = |path: &Path| path.display().to_string();
+        let file = |file: &Option<PathBuf>| path(file.as_ref().unwrap());
+        let mut text = config::tests::example_text();
+        for (key, value) in [
+            ("state_dir", path(&config.state_dir)),
+            ("endpoint", control.endpoint.clone()),
+            ("tls_ca_file", file(&control.tls_ca_file)),
+            ("bearer_token_file", file(&control.bearer_token_file)),
+            ("launch_listen", network.launch_listen.clone()),
+            ("launch_host", network.launch_host.clone()),
+            ("launch_key_file", path(&network.launch_key_file)),
+            ("launch_tls_cert_file", path(&network.launch_tls_cert_file)),
+            ("launch_tls_key_file", path(&network.launch_tls_key_file)),
+            ("jwks_ca_file", path(&config.tokens.jwks_ca_file)),
+            ("front_ca_file", path(&relay.front_ca_file)),
+            ("front_client_name", relay.front_client_name.clone()),
+            ("client_ca_cert_file", path(&relay.client_ca_cert_file)),
+            ("client_ca_key_file", path(&relay.client_ca_key_file)),
+            ("api_listen", relay.api_listen.clone()),
+        ] {
+            let line = text
+                .lines()
+                .find(|line| line.starts_with(&format!("{key} = ")));
+            let line = line.unwrap_or_else(|| panic!("{key}")).to_string();
+            text = text.replace(&line, &format!("{key} = {value:?}"));
+        }
+        let file = deployment._dir.path().join("driver.toml");
+        std::fs::write(&file, text).unwrap();
+        file
     }
 
     /// `listener` serves one page. Its port.
@@ -681,6 +728,28 @@ mod tests {
             let front = Some(identity(&front_of(ca)));
             assert_eq!(ask(&certificate, api, front).await, Ok(StatusCode::OK));
         }
+    }
+
+    #[tokio::test]
+    async fn a_start_fails_at_a_file_of_the_control_before_it_binds_a_port() {
+        let mut deployment = deployment();
+        // The test has both ports for its whole run: a start that binds
+        // before it reads the file fails at a port.
+        let held = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let [launch, api] = held
+            .each_ref()
+            .map(|held| held.local_addr().unwrap().to_string());
+        let missing = deployment._dir.path().join("no-such-file.crt");
+        let config = &mut deployment.config;
+        (config.network.launch_listen, config.relay.api_listen) = (launch, api);
+        config.control.tls_ca_file = Some(missing.clone());
+
+        let started = start(&config_file(&deployment), SharedSupervision::new()).await;
+        let err = started.err().expect("a start with no CA of Substrate");
+        assert!(
+            err.to_string().contains(&missing.display().to_string()),
+            "{err}"
+        );
     }
 
     #[tokio::test]
