@@ -1,8 +1,9 @@
 # One member of the gateway's supervisor pool: OpenShell's supervisor image,
-# unchanged, in shared mode, as OpenShell's chart runs it. It dials the gateway
-# with the token that the gateway writes to the Secret. It has no Kubernetes
-# credential, and nothing connects to it. gateway-up.sh makes the namespace
-# and its copy of the gateway's CA.
+# unchanged, in shared mode, with the arguments and security context of
+# OpenShell's chart. It dials the gateway with the token that the gateway
+# writes to the Secret. It has no Kubernetes credential, and its NetworkPolicy
+# admits no ingress. gateway-up.sh makes the namespace and its copy of the
+# gateway's CA. The namespace is fixed: one gateway for each cluster.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -105,9 +106,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
-            # The cap that the gateway places by.
-            - name: OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES
-              value: "${SUPERVISOR_MAX_INSTANCES}"
           ports:
             - name: runtime
               containerPort: 5500
@@ -144,8 +142,7 @@ spec:
               readOnly: true
       volumes:
         - name: run
-          emptyDir:
-            medium: Memory
+          emptyDir: {}
         - name: logs
           emptyDir: {}
         - name: supervisor-token
