@@ -38,6 +38,7 @@ mod fake;
 pub mod jwt;
 pub mod keys;
 pub mod layout;
+pub mod leaf;
 mod lifecycle;
 pub mod limits;
 pub mod plan;

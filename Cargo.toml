@@ -56,6 +56,13 @@ serde_json = "1"
 # Already in the graph through openshell-core; declared here for the template
 # name and the mark of a launch.
 sha2 = "0.10"
+# The client certificate of the relay in an agent, for the key that the agent
+# names. The `x509-parser` feature reads that key and the CA that signs.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
+# Already in the graph through rcgen: the dates of that certificate.
+time = { version = "0.3", default-features = false }
+# Already in the graph through openshell-core: the end of the CA that signs.
+x509-parser = "0.18"
 # The messages to and from the agent.
 wire = { package = "openshell-substrate-wire", path = "wire" }
 tokio-stream = "0.1"
@@ -71,8 +78,6 @@ protoc-bin-vendored = "3"
 tempfile = "3"
 # The paused clock, for the tests that wait on a poll or a deadline.
 tokio = { version = "1.53", features = ["test-util"] }
-# A signing key and a CA certificate for the tests of the token verifier.
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 # The roots of the host in reqwest, as a gateway that links the driver has
 # them, for the test of the token verifier.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots-no-provider"] }
