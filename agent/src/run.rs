@@ -10,12 +10,13 @@
 //! the driver knows that the start has no child in a container: the wakeup
 //! ends then, and the driver fails the start with the report.
 
+use std::collections::BTreeSet;
 use std::convert::Infallible;
-use std::ffi::OsString;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::ffi::CString;
+use std::fs;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -193,7 +194,7 @@ impl Agent {
         // A question fails while no start of the actor is under way.
         let mut last = String::new();
         let manifest = loop {
-            match self.ask(prepared) {
+            match self.ask(&prepared.workdir) {
                 Ok(manifest) => break manifest,
                 Err(e) => {
                     log_change(&mut last, e.text);
@@ -204,7 +205,11 @@ impl Agent {
                 }
             }
         };
-        let (text, code) = match self.start(&manifest) {
+        let mut files = Files {
+            dir: prepared.private.as_fd(),
+            staged: Vec::new(),
+        };
+        let (text, code) = match self.start(&manifest, &mut files) {
             Ok((child, relay)) => {
                 self.passes.set(true);
                 let end = child::wait(child);
@@ -220,13 +225,7 @@ impl Agent {
             }
             Err(e) => (e, None),
         };
-        for file in &manifest.files {
-            match fs::remove_file(&file.path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => log(format_args!("{} stays: {e}", file.path)),
-            }
-        }
+        files.remove();
         Some((Some(manifest.generation), text, code))
     }
 
@@ -261,12 +260,12 @@ impl Agent {
         Ok(response)
     }
 
-    fn ask(&self, prepared: &Prepared) -> Result<Manifest, NotTaken> {
+    fn ask(&self, workdir: &str) -> Result<Manifest, NotTaken> {
         // A key for this question: the reply opens with it only.
         let question = SecretKey::generate();
         let request = Request::Ask {
             key: question.public(),
-            workdir: Some(prepared.workdir.clone()),
+            workdir: Some(workdir.to_string()),
             tls_spki: Some(self.tls.spki().to_string()),
         };
         let response = self.post(&request)?;
@@ -295,15 +294,23 @@ impl Agent {
     }
 
     /// Write the files and start the child, behind the relay of the
-    /// manifest.
-    fn start(&self, manifest: &Manifest) -> Result<(Pid, Option<relay::Listening>), String> {
+    /// manifest. `files` has each name that the agent reserved then.
+    fn start(
+        &self,
+        manifest: &Manifest,
+        files: &mut Files,
+    ) -> Result<(Pid, Option<relay::Listening>), String> {
+        // Before the first file: a manifest with a wrong one writes nothing.
+        let names = names(&self.args.root.private, &manifest.files)?;
         // The listener is there before the child.
         let relay = match &manifest.relay {
             Some(relay) => Some(self.relay(relay)?),
             None => None,
         };
-        for file in &manifest.files {
-            write_file(file).map_err(|e| format!("{}: {e}", file.path))?;
+        for (file, name) in manifest.files.iter().zip(names) {
+            files
+                .write(name, file)
+                .map_err(|e| format!("{}: {e}", file.path))?;
         }
         let child = child::start(&manifest.argv, &manifest.env)
             .map_err(|e| format!("the start of {:?}: {e}", manifest.argv))?;
@@ -328,30 +335,88 @@ fn actor_uid(file: &Path) -> io::Result<String> {
     }
 }
 
-/// A new file takes the place of the old one. A missing directory is made
-/// for this user only.
-fn write_file(file: &wire::File) -> io::Result<()> {
-    let path = Path::new(&file.path);
-    if let Some(parent) = path.parent() {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
+/// The name of a file while the agent writes it.
+fn new(name: &str) -> String {
+    format!("{name}.new")
+}
+
+/// The name of each file of a manifest in `dir`, the directory of the
+/// agent's files. Each file is directly in `dir`, and no file takes the
+/// name of another one, or the name that another one has while the agent
+/// writes it.
+fn names<'a>(dir: &Path, files: &'a [wire::File]) -> Result<Vec<&'a str>, String> {
+    let dir = dir.to_string_lossy();
+    let mut taken = BTreeSet::new();
+    let mut names = Vec::new();
+    for file in files {
+        let name = file
+            .path
+            .strip_prefix(&*dir)
+            .and_then(|name| name.strip_prefix('/'))
+            .filter(|name| !["", ".", ".."].contains(name) && !name.contains(['/', '\0']))
+            .ok_or_else(|| format!("{}: the file is not directly in {dir}", file.path))?;
+        if !taken.insert(name.to_string()) || !taken.insert(new(name)) {
+            return Err(format!(
+                "{}: another file of the manifest takes the name {name} or {}",
+                file.path,
+                new(name)
+            ));
+        }
+        names.push(name);
     }
-    let mut new = OsString::from(path);
-    new.push(".new");
-    match fs::remove_file(&new) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    Ok(names)
+}
+
+/// The files of a part in the directory of the agent's files. The agent
+/// names each one by the open directory and a name in it. A path is no
+/// name of it: the child can give the path of the directory to another
+/// one.
+struct Files<'a> {
+    dir: BorrowedFd<'a>,
+    /// The names that the agent reserved, two for each file, before it
+    /// opened the file. A file that the agent did not write can have one.
+    staged: Vec<CString>,
+}
+
+impl Files<'_> {
+    /// A new file with the name `name`. It has that name when it is whole.
+    fn write(&mut self, name: &str, file: &wire::File) -> io::Result<()> {
+        let (whole, begun) = (CString::new(name)?, CString::new(new(name))?);
+        self.staged.extend([whole.clone(), begun.clone()]);
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: openat reads a C string, and the directory is open.
+        let begun_file =
+            unsafe { libc::openat(self.dir.as_raw_fd(), begun.as_ptr(), flags, file.mode) };
+        if begun_file < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a new descriptor, which nothing else has.
+        let mut begun_file = fs::File::from(unsafe { OwnedFd::from_raw_fd(begun_file) });
+        begun_file.write_all(file.data.as_bytes())?;
+        let dir = self.dir.as_raw_fd();
+        // SAFETY: renameat reads two C strings, and the directory is open.
+        if unsafe { libc::renameat(dir, begun.as_ptr(), dir, whole.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(file.mode)
-        .open(&new)?
-        .write_all(file.data.as_bytes())?;
-    fs::rename(&new, path)
+
+    /// Each name that the agent reserved goes, also with a file that the
+    /// agent did not write.
+    fn remove(&self) {
+        for name in &self.staged {
+            // SAFETY: unlinkat reads a C string, and the directory is open.
+            if unsafe { libc::unlinkat(self.dir.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+                continue;
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::NotFound {
+                let name = name.to_string_lossy();
+                log(format_args!("the file {name} of the agent stays: {e}"));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

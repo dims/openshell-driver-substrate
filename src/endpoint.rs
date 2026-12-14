@@ -757,7 +757,7 @@ pub(crate) mod tests {
         let sandbox = container_key(&fixture.key);
         for request in [&question, &report] {
             for body in [
-                br#"{"version":12,"actor":"u1","body":{"failed":{"generation":"g2","text":"no child"}}}"#
+                br#"{"version":13,"actor":"u1","body":{"failed":{"generation":"g2","text":"no child"}}}"#
                     .to_vec(),
                 request.seal("u1", &driver, &other),
                 // The box of an agent of another driver.

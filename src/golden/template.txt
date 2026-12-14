@@ -34,7 +34,7 @@ ActorTemplate {
                 "--nameserver",
                 "127.0.0.53",
                 "--private-dir",
-                "/.openshell/channel/sandbox",
+                "/dev/shm/openshell-substrate",
                 "--public-dir",
                 "/run/openshell-supervisor-ca",
                 "--workdir",

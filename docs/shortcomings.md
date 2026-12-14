@@ -49,10 +49,12 @@ needs a change upstream and what to fix first here.
    OpenShell such as `/opt/openshell`, and one that holds such a directory
    (`/opt`, `/etc`, `/run`, `/var`): the start fails with the reason. A
    `WORKDIR` that is a link counts as
-   the directory behind the link. The driver also refuses its own
-   directories in the container (`/.openshell/runtime`,
-   `/.openshell/channel/sandbox`, `/opt/openshell-substrate`, `/run/ate`,
-   `/run/openshell-supervisor-ca`) and a directory around one. It keeps the
+   the directory behind the link. The driver also refuses OpenShell's
+   directory `/.openshell` with each directory in it, its own directories
+   in the container (`/opt/openshell-substrate`, `/run/ate`,
+   `/run/openshell-supervisor-ca`) and a directory around one. OpenShell's
+   rule for `/dev` refuses the directory of the sandbox's files,
+   `/dev/shm/openshell-substrate`. It keeps the
    directory of a sandbox's first start, and a later start in another one
    fails with the reason: the workload can put a link in the place of its
    working directory. Only an image with no `WORKDIR`, or with
@@ -463,28 +465,53 @@ needs a change upstream and what to fix first here.
    the token and no key gets 403, and the driver writes `request in no box of
    an agent`. The helpdesk policy has no rule for the driver's host, and the
    connection fails with `EACCES`.
-3. **Each snapshot carries the TLS key of the boundary of the last
-   launch.** A snapshot is the changes to the root file system of each
-   container. The agent of the sandbox container writes its files there
-   (`/.openshell/channel/sandbox`). `openshell-sandbox` unlinks its bootstrap
-   file, and the TLS pair of the boundary stays: it is in the snapshot of a
-   stop, in the object store. The supervisor's files, with the gateway's
-   tokens, sit on its container's `/tmp`, a tmpfs, and the key of each agent
-   is in the environment of its process: a rootfs snapshot holds neither.
-   The next start writes a new pair in the place of the old one. A template
+3. **The files of `openshell-sandbox` are in a tmpfs, outside OpenShell's
+   own directory.** The agent of the sandbox container writes the bootstrap
+   file and the TLS pair of the boundary into `/dev/shm/openshell-substrate`.
+   Its root phase makes that directory at each boot, for the uid of the
+   workload only. The start fails when `/dev/shm` is a link, is not in a
+   tmpfs or is in the file system of `/`, and when the directory is there
+   before the phase. A snapshot is the changes to the root file system of
+   each container, so it holds no file of a tmpfs that is not that file
+   system. That is so for the fidelity that the template asks for, `ROOTFS`
+   (`src/shape.rs`): a snapshot with memory keeps a tmpfs.
+   `openshell-sandbox` reads the three files and removes them before it
+   starts a workload. When its child ends, the agent removes each name that
+   it reserved for a file, also with a file that it did not write. A boot
+   that stops before that has the files in the tmpfs only.
+   OpenShell keeps each workload out of `/.openshell`, whatever its policy
+   grants: the Landlock rules that it applies to each workload leave that
+   directory out, and the runtime does not start on a kernel with no
+   Landlock ABI 3. `/dev/shm` is outside that directory. The workload has
+   the uid of `/dev/shm/openshell-substrate`, and it reads the directory
+   when the rules that OpenShell applies for the policy allow it: with a
+   grant of `/dev/shm`, `/dev` or `/`, and under `best_effort` with rules
+   that OpenShell could not apply. After a start that went well the
+   directory has no file.
+   This is so for a sandbox that this driver made. A sandbox of an older
+   driver keeps the agent and the arguments of its create, and the driver
+   refuses that agent for its wire version (State and recovery, item 7):
+   it does not start, and must be made again.
+   The key of the agent is in the environment of its process, and a rootfs
+   snapshot does not hold it.
+   A template
    holds the keys of the agents (item 2) and no credential of a sandbox.
 4. **In the sandbox container the agent and the workload are one uid.** After
    its root phase the agent has the uid of the workload and no capability.
    What keeps the workload from the agent, from `openshell-sandbox` and
-   from the files in `/.openshell/channel/sandbox` is OpenShell's confinement
-   of the workload: the Landlock ruleset built from the `--policy` the user
+   from the directory `/dev/shm/openshell-substrate` (item 3) is OpenShell's
+   confinement of the workload: the Landlock ruleset built from the
+   `--policy` the user
    passes, seccomp, and the brokered network. Under the helpdesk policy the
    workload reads no environment, memory or descriptor of either process, and
-   neither that directory nor `/run/ate/actor-uid`. The kernel refuses the
+   not `/run/ate/actor-uid`. That policy grants `/dev/null` and nothing
+   else in `/dev`, and OpenShell adds `/dev/urandom` to its rules. The
+   kernel refuses the
    read of the agent's environment and memory for one more reason: after its
-   root phase the agent sets itself not dumpable (`PR_SET_DUMPABLE`), in both
-   containers. A policy that grants `/.openshell` or `/` hands those files
-   over.
+   root phase the agent sets itself not dumpable (`PR_SET_DUMPABLE`), in the
+   container. A policy that grants `/` hands over that directory and
+   `/run/ate/actor-uid`. OpenShell keeps the workload out of `/.openshell`
+   then too.
    OpenShell refuses a signal of the workload to `openshell-sandbox` and
    delivers one to the agent, where the kernel drops it: the agent is process
    1 of its container and has no signal handler. A handler would let the

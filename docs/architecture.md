@@ -429,7 +429,7 @@ is one boot of its container:
   the allowed ones, serves `exec` and `connect` over its SSH relay, and writes
   Open Cybersecurity Schema Framework (OCSF) audit lines.
 - **sandbox**: `openshell-sandbox` on its bootstrap file and a TLS pair, mode
-  0600 below `/.openshell/channel/sandbox`. The agent starts it only when
+  0600 in `/dev/shm/openshell-substrate`. The agent starts it only when
   `169.254.17.2:17777` listens.
   `openshell-sandbox` reads its bootstrap and unlinks it, checks the
   `substrate.actor_uid` claim against `/run/ate/actor-uid`, refuses to run

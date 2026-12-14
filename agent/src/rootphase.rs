@@ -4,7 +4,7 @@
 //! The root phase of the sandbox container. The container starts as uid 0
 //! with CHOWN, DAC_OVERRIDE, SETGID, SETPCAP and SETUID, for five things
 //! that an unchanged image needs: the resolver file in `/etc`, a directory
-//! for the agent's files, a directory that the child fills for the
+//! for the agent's files in a tmpfs, a directory that the child fills for the
 //! workload, a working directory for the workload of an image that names
 //! none, and the drop to the workload's identity. DAC_OVERRIDE is for an
 //! image whose `/etc`, `/run` or `/` belongs to another user than root.
@@ -18,7 +18,8 @@
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// What the phase does. Every value comes from the agent's arguments.
@@ -31,8 +32,9 @@ pub struct RootPhase {
     /// The workload's identity, which is not root.
     pub uid: u32,
     pub gid: u32,
-    /// The directory of the agent's files. The phase makes it with its
-    /// parents, for the workload's identity only.
+    /// The directory of the agent's files. The phase makes it for the
+    /// workload's identity only, in a tmpfs that is not the file system of
+    /// `/`: a snapshot of the root file system has no file of it.
     pub private: PathBuf,
     /// A directory of the workload's identity that each user can read.
     pub public: PathBuf,
@@ -46,6 +48,10 @@ pub struct RootPhase {
 pub struct Prepared {
     /// The workload's working directory. The process is in it.
     pub workdir: String,
+    /// The directory of the agent's files, open. The agent names each file
+    /// by it and not by a path, which another process of the workload's
+    /// identity can give to another directory.
+    pub private: OwnedFd,
 }
 
 /// Why the phase did not end.
@@ -86,22 +92,29 @@ impl RootPhase {
         }
         let prepared = std::env::current_dir().and_then(|start| self.prepare(start));
         let dropped = drop_to(self.uid, self.gid);
-        ended(prepared, dropped, |workdir| {
-            std::env::set_current_dir(workdir).map_err(|e| at(Path::new(workdir), e))
+        ended(prepared, dropped, |prepared| {
+            let workdir = Path::new(&prepared.workdir);
+            std::env::set_current_dir(workdir).map_err(|e| at(workdir, e))
         })
-        .map(|workdir| Prepared { workdir })
     }
 
     /// The steps that need root, in a container that starts in `start`: the
-    /// `WORKDIR` of its image. The result is the workload's working
-    /// directory. The one of an image stays as the image has it.
-    fn prepare(&self, start: PathBuf) -> io::Result<String> {
+    /// `WORKDIR` of its image.
+    fn prepare(&self, start: PathBuf) -> io::Result<Prepared> {
         write_resolver(&self.resolver, &self.nameserver)?;
-        if let Some(parent) = self.private.parent() {
-            fs::create_dir_all(parent).map_err(|e| at(parent, e))?;
-        }
-        own_dir(&self.private, 0o700, self.uid, self.gid)?;
+        let root = Path::new("/");
+        let root = fs::metadata(root).map_err(|e| at(root, e))?.dev();
+        let private = private_dir(&self.private, self.uid, self.gid, root)?;
         own_dir(&self.public, 0o755, self.uid, self.gid)?;
+        Ok(Prepared {
+            workdir: self.working_dir(start)?,
+            private,
+        })
+    }
+
+    /// The workload's working directory in a container that starts in
+    /// `start`. The one of an image stays as the image has it.
+    fn working_dir(&self, start: PathBuf) -> io::Result<String> {
         // An image with no `WORKDIR` starts in `/`.
         let workdir = if start == Path::new("/") || start == self.workdir {
             own_dir(&self.workdir, 0o755, self.uid, self.gid)?;
@@ -179,6 +192,67 @@ fn own_dir(dir: &Path, mode: u32, uid: u32, gid: u32) -> io::Result<()> {
         )));
     }
     std::os::unix::fs::lchown(dir, Some(uid), Some(gid)).map_err(|e| at(dir, e))
+}
+
+/// A new directory `dir` of `uid:gid`, for that user only, open. Its parent
+/// is there, with no link at its name, and it is in a tmpfs on another
+/// device than `root`, the one of `/`. The phase makes no parent, and it
+/// takes no directory that is there: that one has what another process
+/// left.
+#[cfg(target_os = "linux")]
+fn private_dir(dir: &Path, uid: u32, gid: u32, root: u64) -> io::Result<OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    const DIRECTORY: libc::c_int =
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(io::Error::other(format!("{} has no parent", dir.display())));
+    };
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(|e| at(dir, e.into()))?;
+    let within = OpenOptions::new()
+        .read(true)
+        .custom_flags(DIRECTORY)
+        .open(parent)
+        .map_err(|e| at(parent, e))?;
+    // SAFETY: a statfs is integers only, and zero is one of each.
+    let mut system: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: fstatfs writes one statfs, and the directory is open.
+    if unsafe { libc::fstatfs(within.as_raw_fd(), &raw mut system) } != 0 {
+        return Err(at(parent, io::Error::last_os_error()));
+    }
+    let kind = i128::from(system.f_type);
+    if kind != i128::from(libc::TMPFS_MAGIC) {
+        return Err(io::Error::other(format!(
+            "{}: the file system is no tmpfs (type {kind:#x})",
+            parent.display()
+        )));
+    }
+    if within.metadata().map_err(|e| at(parent, e))?.dev() == root {
+        return Err(io::Error::other(format!(
+            "{}: the directory is in the file system of /",
+            parent.display()
+        )));
+    }
+    // SAFETY: mkdirat and openat read a C string, and the directory is open.
+    if unsafe { libc::mkdirat(within.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+        return Err(at(dir, io::Error::last_os_error()));
+    }
+    // SAFETY: as above.
+    let made = unsafe { libc::openat(within.as_raw_fd(), name.as_ptr(), DIRECTORY) };
+    if made < 0 {
+        return Err(at(dir, io::Error::last_os_error()));
+    }
+    // SAFETY: a new descriptor, which nothing else has.
+    let made = unsafe { OwnedFd::from_raw_fd(made) };
+    // The directory that is open, and not what its name is now.
+    std::os::unix::fs::fchown(&made, Some(uid), Some(gid)).map_err(|e| at(dir, e))?;
+    Ok(made)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn private_dir(_dir: &Path, _uid: u32, _gid: u32, _root: u64) -> io::Result<OwnedFd> {
+    Err(io::Error::other("the private directory needs Linux"))
 }
 
 /// The sequence of `enter_capability_free_identity` in openshell-sandbox:
@@ -265,7 +339,7 @@ fn drop_to(_uid: u32, _gid: u32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
 
@@ -334,16 +408,116 @@ mod tests {
         fs::create_dir(&image).unwrap();
         fs::set_permissions(&image, fs::Permissions::from_mode(0o750)).unwrap();
         assert_eq!(
-            phase.prepare(image.clone()).unwrap(),
+            phase.working_dir(image.clone()).unwrap(),
             image.to_str().unwrap()
         );
         assert_eq!(fs::metadata(&image).unwrap().mode() & 0o777, 0o750);
         assert!(!phase.workdir.exists());
 
         // An image with none starts in `/`.
-        assert_eq!(phase.prepare("/".into()).unwrap(), fallback);
+        assert_eq!(phase.working_dir("/".into()).unwrap(), fallback);
         assert_eq!(fs::metadata(&phase.workdir).unwrap().mode() & 0o777, 0o755);
-        assert_eq!(phase.prepare(phase.workdir.clone()).unwrap(), fallback);
+        assert_eq!(phase.working_dir(phase.workdir.clone()).unwrap(), fallback);
+    }
+
+    /// A directory in the tmpfs that each Linux has at `/dev/shm`, the user
+    /// and the group of the test process, and the device of `/`. The test
+    /// process is not root: it gives a directory to no other user.
+    #[cfg(target_os = "linux")]
+    fn shm() -> (tempfile::TempDir, u32, u32, u64) {
+        let shm = tempfile::tempdir_in("/dev/shm").unwrap();
+        let owner = fs::metadata(shm.path()).unwrap();
+        let root = fs::metadata("/").unwrap().dev();
+        (shm, owner.uid(), owner.gid(), root)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_private_directory_is_a_new_one_of_its_owner_only_and_open() {
+        use std::os::fd::AsRawFd;
+
+        let (shm, uid, gid, root) = shm();
+        let dir = shm.path().join("private");
+        let made = private_dir(&dir, uid, gid, root).unwrap();
+        let now = fs::symlink_metadata(&dir).unwrap();
+        assert!(now.is_dir());
+        assert_eq!(now.mode() & 0o7777, 0o700);
+        assert_eq!((now.uid(), now.gid()), (uid, gid));
+        // The child of the agent does not get the directory.
+        // SAFETY: fcntl reads the flags of a descriptor.
+        let flags = unsafe { libc::fcntl(made.as_raw_fd(), libc::F_GETFD) };
+        assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+        let held = fs::File::from(made).metadata().unwrap();
+        assert_eq!((held.dev(), held.ino()), (now.dev(), now.ino()));
+
+        // The owner is the one that the phase names.
+        let other = shm.path().join("other");
+        let refused = private_dir(&other, uid + 1, gid, root).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        let text = refused.to_string();
+        assert!(
+            text.starts_with(&format!("{}: ", other.display())),
+            "{text}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_private_directory_has_a_parent_in_a_tmpfs_that_is_not_the_file_system_of_the_root() {
+        let (shm, uid, gid, root) = shm();
+        let parent = shm.path().display();
+        let refused = |dir: &Path, root| private_dir(dir, uid, gid, root).unwrap_err();
+
+        // The file system of the processes: each Linux has it, and it is no
+        // tmpfs.
+        assert_eq!(
+            refused(Path::new("/proc/private"), root).to_string(),
+            "/proc: the file system is no tmpfs (type 0x9fa0)"
+        );
+
+        // A tmpfs that is the file system of `/`.
+        let device = fs::metadata(shm.path()).unwrap().dev();
+        assert_eq!(
+            refused(&shm.path().join("private"), device).to_string(),
+            format!("{parent}: the directory is in the file system of /")
+        );
+
+        // A link to a directory of the tmpfs.
+        let (real, link) = (shm.path().join("real"), shm.path().join("link"));
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let text = refused(&link.join("private"), root).to_string();
+        assert!(text.starts_with(&format!("{}: ", link.display())), "{text}");
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+
+        // The phase makes no parent.
+        let none = shm.path().join("none");
+        let error = refused(&none.join("private"), root);
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        let text = error.to_string();
+        assert!(text.starts_with(&format!("{}: ", none.display())), "{text}");
+        assert!(!none.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_private_directory_that_is_there_is_refused() {
+        let (shm, uid, gid, root) = shm();
+        let target = shm.path().join("target");
+        fs::create_dir(&target).unwrap();
+        for kind in ["a directory", "a file", "a link"] {
+            let dir = shm.path().join(kind);
+            match kind {
+                "a directory" => fs::create_dir(&dir).unwrap(),
+                "a file" => fs::write(&dir, "x").unwrap(),
+                _ => std::os::unix::fs::symlink(&target, &dir).unwrap(),
+            }
+            let refused = private_dir(&dir, uid, gid, root).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists, "{kind}");
+            let text = refused.to_string();
+            assert!(text.starts_with(&format!("{}: ", dir.display())), "{text}");
+        }
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
     }
 
     #[test]

@@ -540,7 +540,7 @@ pub(crate) mod tests {
     fn name_is_stable_and_dns_safe_and_covers_each_input() {
         let config = example();
         let base = name(&template(&config, &key(), IMAGE, config.size.default));
-        assert_eq!(base, "oshl-fae597eb8574a54b");
+        assert_eq!(base, "oshl-100559d3458249ac");
         assert!(is_ours(&base));
         assert!(
             base.chars()

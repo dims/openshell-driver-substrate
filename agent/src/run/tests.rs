@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::net::TcpStream;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -183,10 +183,11 @@ impl Driver {
         }
     }
 
-    /// An agent in the process of the test, after its start.
-    fn agent(&self) -> Agent {
+    /// An agent in the process of the test, after its start. Its files are
+    /// in `private`.
+    fn agent(&self, private: &Path) -> Agent {
         Agent {
-            args: Args::parse(words(self, NO_RESOLVER)).unwrap(),
+            args: Args::parse(words(self, NO_RESOLVER, private)).unwrap(),
             key: self.agent.clone(),
             actor: ACTOR.to_string(),
             tls: relay::Key::generate().unwrap(),
@@ -238,8 +239,8 @@ impl Driver {
 
 /// The arguments of the agent, as the template of `driver` has them. The
 /// kernel gives the port of the probe. No test runs the root phase: nothing
-/// is at its paths.
-fn words(driver: &Driver, resolver: SocketAddrV4) -> Vec<String> {
+/// is at its paths, but for `private`, the directory of the agent's files.
+fn words(driver: &Driver, resolver: SocketAddrV4, private: &Path) -> Vec<String> {
     [
         "--endpoint",
         &format!("127.0.0.1:{}", driver.port),
@@ -262,7 +263,7 @@ fn words(driver: &Driver, resolver: SocketAddrV4) -> Vec<String> {
         "--nameserver",
         "127.0.0.53",
         "--private-dir",
-        "/no-root-phase/private",
+        private.to_str().unwrap(),
         "--public-dir",
         "/no-root-phase/public",
         "--workdir",
@@ -291,6 +292,15 @@ fn read_body(stream: &mut impl Read) -> Option<Vec<u8>> {
         let read = stream.read(&mut buffer).ok().filter(|read| *read != 0)?;
         request.extend(&buffer[..read]);
     }
+}
+
+/// A directory of the agent's files in `dir`, as the root phase leaves it:
+/// for this user only, and open.
+fn private(dir: &Path) -> (PathBuf, OwnedFd) {
+    let private = dir.join("files");
+    fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
+    let open = fs::File::open(&private).unwrap().into();
+    (private, open)
 }
 
 fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -341,20 +351,23 @@ fn agent_process() {
     // The fixture reads the port that the kernel gave. A serial run of the
     // tests writes the name of this test first, with no end of the line.
     println!("\n{PROBE_PORT}{}", listener.local_addr().unwrap().port());
-    // No phase: the process stays in the directory of its start.
+    // No phase: the fixture made the directory of the agent's files, and
+    // the process stays in the directory of its start.
+    let private = fs::File::open(&args.root.private).unwrap().into();
     let workdir = std::env::current_dir().unwrap();
     let workdir = workdir.to_str().unwrap().to_string();
-    let Err(e) = boot(args, key, actor, listener, Ok(Prepared { workdir }));
+    let phase = Ok(Prepared { workdir, private });
+    let Err(e) = boot(args, key, actor, listener, phase);
     panic!("agent: {e}");
 }
 
 /// The test executable as the agent of `driver`: it runs `agent_process`
 /// only.
-fn command(driver: &Driver, resolver: SocketAddrV4) -> Command {
+fn command(driver: &Driver, resolver: SocketAddrV4, private: &Path) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["--ignored", "--exact", ENTRY, "--nocapture"])
-        .env(ARGS_ENV, words(driver, resolver).join("\n"))
+        .env(ARGS_ENV, words(driver, resolver, private).join("\n"))
         .env(wire::KEY_ENV, driver.agent.hex())
         .stdout(Stdio::piped());
     // macOS makes a new socket close-on-exec in a second step. One that
@@ -401,11 +414,15 @@ struct Process {
 
 impl Process {
     fn start(driver: &Driver) -> Self {
-        Self::spawn(command(driver, NO_RESOLVER))
+        Self::spawn(driver, NO_RESOLVER, |_| {})
     }
 
-    fn spawn(mut command: Command) -> Self {
+    /// `change` gives the command of the process what a test adds.
+    fn spawn(driver: &Driver, resolver: SocketAddrV4, change: impl FnOnce(&mut Command)) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let (private, _) = private(dir.path());
+        let mut command = command(driver, resolver, &private);
+        change(&mut command);
         let mut process = command.process_group(0).spawn().unwrap();
         let lines = lines(&mut process);
         // The value is there before the wait for the port: its drop ends
@@ -474,8 +491,13 @@ impl Process {
         }
     }
 
+    /// The directory of the agent's files.
+    fn private(&self) -> PathBuf {
+        self.dir.path().join("files")
+    }
+
     fn token(&self) -> PathBuf {
-        self.dir.path().join("files/token")
+        self.private().join("token")
     }
 
     /// The process id of the child of `generation`, when the child wrote it.
@@ -649,24 +671,239 @@ fn a_probe_of_the_tests_takes_the_status_line_only_and_ends_at_its_limit() {
 #[test]
 fn the_agent_process_of_a_serial_run_of_the_tests_takes_its_part() {
     let driver = Driver::start(Holds::NoStart);
-    let mut command = command(&driver, NO_RESOLVER);
-    command.env("RUST_TEST_THREADS", "1");
-    let agent = Process::spawn(command);
+    let agent = Process::spawn(&driver, NO_RESOLVER, |command| {
+        command.env("RUST_TEST_THREADS", "1");
+    });
     takes_its_part(&agent, &driver);
+}
+
+#[test]
+fn a_manifest_with_a_file_that_is_not_its_own_in_the_directory_of_the_agent_writes_nothing() {
+    let driver = Driver::start(Holds::NoStart);
+    let dir = tempfile::tempdir().unwrap();
+    let (private, open) = private(dir.path());
+    let agent = driver.agent(&private);
+    let at = |name: &str| format!("{}/{name}", private.display());
+    let outside = |path: String| {
+        let refused = format!("{path}: the file is not directly in {}", private.display());
+        (vec![path], refused)
+    };
+    let taken = |first: &str, second: &str| {
+        let refused = format!(
+            "{}: another file of the manifest takes the name {second} or {second}.new",
+            at(second)
+        );
+        (vec![at(first), at(second)], refused)
+    };
+    let started = dir.path().join("started");
+    for (paths, refused) in [
+        outside(dir.path().join("token").to_str().unwrap().to_string()),
+        outside(at("in/token")),
+        outside(at("../token")),
+        outside(at("..")),
+        outside(at(".")),
+        outside(at("")),
+        outside(private.to_str().unwrap().to_string()),
+        outside(format!("{}.new/token", private.display())),
+        outside("token".to_string()),
+        taken("token", "token"),
+        taken("token", "token.new"),
+        taken("token.new", "token"),
+    ] {
+        // A file of the agent comes first.
+        let files = [at("first")].into_iter().chain(paths).map(|path| File {
+            path,
+            mode: 0o600,
+            data: "x".to_string(),
+        });
+        let part = Manifest {
+            generation: "1".to_string(),
+            files: files.collect(),
+            env: BTreeMap::new(),
+            argv: ["/bin/sh", "-c", r#"echo started > "$0""#]
+                .map(str::to_string)
+                .into_iter()
+                .chain([started.to_str().unwrap().to_string()])
+                .collect(),
+            relay: None,
+        };
+        let mut files = Files {
+            dir: open.as_fd(),
+            staged: Vec::new(),
+        };
+        assert_eq!(agent.start(&part, &mut files).unwrap_err(), refused);
+        assert!(files.staged.is_empty(), "{refused}");
+        assert_eq!(fs::read_dir(&private).unwrap().count(), 0, "{refused}");
+        // The directory of the agent's files only: no other file, no other
+        // directory, and no child.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "{refused}");
+    }
+}
+
+#[test]
+fn the_agent_writes_a_new_file_only_and_removes_what_it_began() {
+    let dir = tempfile::tempdir().unwrap();
+    let (private, open) = private(dir.path());
+    let mut files = Files {
+        dir: open.as_fd(),
+        staged: Vec::new(),
+    };
+    let file = File {
+        path: "/no/path/of/the/agent".to_string(),
+        mode: 0o600,
+        data: "of the agent".to_string(),
+    };
+    files.write("token", &file).unwrap();
+    assert_eq!(read(&private.join("token")).unwrap(), "of the agent");
+    let mode = fs::metadata(private.join("token")).unwrap().permissions();
+    assert_eq!(mode.mode() & 0o777, 0o600);
+    assert!(!private.join("token.new").exists());
+
+    // Something has the name that a file has while the agent writes it.
+    let kept = dir.path().join("kept");
+    fs::write(&kept, "not of the agent").unwrap();
+    fs::write(private.join("file.new"), "not of the agent").unwrap();
+    std::os::unix::fs::symlink(&kept, private.join("link.new")).unwrap();
+    for name in ["file", "link"] {
+        let refused = files.write(name, &file).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::AlreadyExists, "{name}");
+    }
+    assert_eq!(read(&private.join("file.new")).unwrap(), "not of the agent");
+    assert_eq!(read(&kept).unwrap(), "not of the agent");
+
+    // Each name that the agent reserved goes, also one that it did not
+    // write, and not what a link names.
+    files.remove();
+    assert_eq!(fs::read_dir(&private).unwrap().count(), 0);
+    assert_eq!(read(&kept).unwrap(), "not of the agent");
+}
+
+#[test]
+fn a_file_outside_the_directory_of_the_agent_stays_when_a_manifest_names_it() {
+    let driver = Driver::start(Holds::NoStart);
+    let agent = Process::start(&driver);
+    let outside = agent.dir.path().join("outside");
+    let outside = outside.to_str().unwrap();
+    let files = [outside.to_string(), format!("{outside}.new")];
+    for file in &files {
+        fs::write(file, "not of the agent").unwrap();
+    }
+    let mut manifest = agent.manifest("1");
+    manifest.files.push(File {
+        path: outside.to_string(),
+        mode: 0o600,
+        data: "of the agent".to_string(),
+    });
+    driver.hold(Holds::Part(manifest));
+    // The report comes after the agent removed its files.
+    assert_eq!(
+        driver.report(),
+        Request::Failed {
+            generation: Some("1".to_string()),
+            text: format!(
+                "{outside}: the file is not directly in {}",
+                agent.private().display()
+            ),
+            code: None,
+        }
+    );
+    for file in &files {
+        assert_eq!(read(Path::new(file)).unwrap(), "not of the agent");
+    }
+    assert_eq!(read(&agent.token()), None);
+    assert_eq!(agent.child("1"), None);
+}
+
+#[test]
+fn the_agent_removes_its_files_from_the_directory_that_it_has_open() {
+    let driver = Driver::start(Holds::NoStart);
+    let agent = Process::start(&driver);
+    let (away, other) = (
+        agent.dir.path().join("away"),
+        agent.dir.path().join("other"),
+    );
+    fs::create_dir(&other).unwrap();
+    let files = [other.join("token"), other.join("token.new")];
+    for file in &files {
+        fs::write(file, "not of the agent").unwrap();
+    }
+    // As a workload that can write the directory: another directory gets
+    // its name.
+    let mut manifest = agent.manifest("1");
+    manifest.argv = ["/bin/sh", "-c", r#"mv "$0" "$1" && ln -s "$2" "$0""#]
+        .map(str::to_string)
+        .into_iter()
+        .chain(
+            [agent.private(), away.clone(), other.clone()]
+                .map(|dir| dir.to_str().unwrap().to_string()),
+        )
+        .collect();
+    driver.hold(Holds::Part(manifest));
+    assert_eq!(
+        driver.report(),
+        Request::Failed {
+            generation: Some("1".to_string()),
+            text: "the child ended (exit status: 0)".to_string(),
+            code: Some(0),
+        }
+    );
+    assert_eq!(fs::read_link(agent.private()).unwrap(), other);
+    assert_eq!(fs::read_dir(&away).unwrap().count(), 0);
+    for file in &files {
+        assert_eq!(read(file).unwrap(), "not of the agent");
+    }
+}
+
+#[test]
+fn a_file_that_the_agent_did_not_complete_goes_and_one_that_it_did_not_begin_stays() {
+    let driver = Driver::start(Holds::NoStart);
+    let agent = Process::start(&driver);
+    // A directory has the name of the first file: the file gets its name
+    // while the agent writes it, and no more.
+    fs::create_dir(agent.token()).unwrap();
+    let later = [
+        agent.private().join("later"),
+        agent.private().join("later.new"),
+    ];
+    for file in &later {
+        fs::write(file, "not of this start").unwrap();
+    }
+    let mut manifest = agent.manifest("1");
+    manifest.files.push(File {
+        path: later[0].to_str().unwrap().to_string(),
+        mode: 0o600,
+        data: "of this start".to_string(),
+    });
+    driver.hold(Holds::Part(manifest));
+    let Request::Failed {
+        generation,
+        text,
+        code,
+    } = driver.report()
+    else {
+        panic!("a report");
+    };
+    assert_eq!((generation.as_deref(), code), (Some("1"), None));
+    let token = format!("{}: ", agent.token().display());
+    assert!(text.starts_with(&token), "{text}");
+    assert!(agent.token().is_dir());
+    assert!(!agent.private().join("token.new").exists());
+    for file in &later {
+        assert_eq!(read(file).unwrap(), "not of this start");
+    }
+    assert_eq!(agent.child("1"), None);
 }
 
 #[test]
 fn each_question_of_a_boot_names_the_same_tls_key_and_has_its_own_key() {
     let driver = Driver::start(Holds::NoStart);
-    let agent = driver.agent();
-    let prepared = Prepared {
-        workdir: "/sandbox".to_string(),
-    };
+    let no_phase = Path::new("/no-root-phase/private");
+    let agent = driver.agent(no_phase);
     let spki = agent.tls.spki().to_string();
     assert_eq!(spki.len(), 2 * 91);
     // No start is under way: the agent asks again.
     let asks = [(); 2].map(|()| {
-        assert!(agent.ask(&prepared).is_err());
+        assert!(agent.ask("/sandbox").is_err());
         driver.question()
     });
     let [(first, first_tls), (second, second_tls)] = asks;
@@ -675,17 +912,25 @@ fn each_question_of_a_boot_names_the_same_tls_key_and_has_its_own_key() {
     assert_eq!(second_tls, Some(spki));
 
     // The next boot has another TLS key.
-    let again = driver.agent();
-    assert!(again.ask(&prepared).is_err());
+    let again = driver.agent(no_phase);
+    assert!(again.ask("/sandbox").is_err());
     assert_ne!(driver.question().1, first_tls);
 }
 
 #[test]
 fn a_part_with_a_relay_starts_its_child_behind_the_listener_of_the_relay() {
     let driver = Driver::start(Holds::NoStart);
-    let agent = driver.agent();
     let (ca_pem, ca) = ca();
     let dir = tempfile::tempdir().unwrap();
+    let (private, open) = private(dir.path());
+    let agent = driver.agent(&private);
+    let start = |part: &Manifest| {
+        let mut files = Files {
+            dir: open.as_fd(),
+            staged: Vec::new(),
+        };
+        agent.start(part, &mut files)
+    };
     let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
     let (token, started) = (path("files/token"), path("started"));
     let part = |listen: &str, key: &relay::Key| Manifest {
@@ -715,7 +960,7 @@ fn a_part_with_a_relay_starts_its_child_behind_the_listener_of_the_relay() {
     // The certificate is for the key of another boot.
     let other = relay::Key::generate().unwrap();
     assert_eq!(
-        agent.start(&part("127.0.0.1:0", &other)).unwrap_err(),
+        start(&part("127.0.0.1:0", &other)).unwrap_err(),
         "the relay: the client certificate is for another key than the TLS key of this agent"
     );
     no_child("another key");
@@ -723,12 +968,12 @@ fn a_part_with_a_relay_starts_its_child_behind_the_listener_of_the_relay() {
     // Another socket has the address of the relay.
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = taken.local_addr().unwrap().to_string();
-    let refused = agent.start(&part(&address, &agent.tls)).unwrap_err();
+    let refused = start(&part(&address, &agent.tls)).unwrap_err();
     let listener = format!("the relay: the listener on {address}: ");
     assert!(refused.starts_with(&listener), "{refused}");
     no_child("no listener");
 
-    let (child, relay) = agent.start(&part("127.0.0.1:0", &agent.tls)).unwrap();
+    let (child, relay) = start(&part("127.0.0.1:0", &agent.tls)).unwrap();
     let _child = Ends(child);
     let relay = relay.expect("the part has a relay");
     // The listener is there when the child starts.
@@ -771,7 +1016,6 @@ fn the_probe_gets_200_while_the_child_of_the_part_runs() {
     assert_eq!(read(&agent.token()).unwrap(), "token 1");
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&agent.token()), 0o600);
-    assert_eq!(mode(agent.token().parent().unwrap()), 0o700);
 
     // The agent has its part: it asks no more.
     driver.quiet(|_| {});
@@ -806,16 +1050,16 @@ fn the_probe_gets_200_while_the_child_of_the_part_runs() {
 #[test]
 fn an_agent_whose_start_ignores_the_signal_of_a_child_gets_the_status_of_its_child() {
     let driver = Driver::start(Holds::NoStart);
-    let mut command = command(&driver, NO_RESOLVER);
-    command.env(IGNORES_ENV, "1");
-    // SAFETY: signal is async-signal-safe and takes integers.
-    unsafe {
-        command.pre_exec(|| {
-            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
-            Ok(())
-        });
-    }
-    let agent = Process::spawn(command);
+    let agent = Process::spawn(&driver, NO_RESOLVER, |command| {
+        command.env(IGNORES_ENV, "1");
+        // SAFETY: signal is async-signal-safe and takes integers.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+    });
     takes_its_part(&agent, &driver);
     // SAFETY: kill takes two integers.
     unsafe { libc::kill(agent.child("1").unwrap(), libc::SIGKILL) };
@@ -900,7 +1144,7 @@ fn the_relay_of_a_part_takes_connections_while_the_child_runs() {
         }
     });
     let (resolver, _) = resolver();
-    let agent = Process::spawn(command(&driver, resolver));
+    let agent = Process::spawn(&driver, resolver, |_| {});
 
     // As the driver does it: a certificate for the key that the question
     // names.

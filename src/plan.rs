@@ -32,7 +32,7 @@ use wire::{File, Manifest, Relay};
 
 use crate::config::Workload;
 use crate::layout::{
-    ACTOR_UID_FILE, AGENT_DIR, CONTROL_ADDRESS, IDENTITY_DIR, RUNTIME_DIR, SANDBOX_BINARY,
+    ACTOR_UID_FILE, AGENT_DIR, CONTROL_ADDRESS, IDENTITY_DIR, OPENSHELL_DIR, SANDBOX_BINARY,
     SANDBOX_DIR, SUPERVISOR_CA_DIR,
 };
 
@@ -123,16 +123,12 @@ fn proxy_ca() -> Result<ProxyCaMaterial, String> {
 /// The workspace of a sandbox whose workload starts in `workdir`, by
 /// OpenShell's rule for the working directory of an image. OpenShell lets
 /// the workload write its workspace, so a directory of the driver in the
-/// sandbox container is none, and no directory around one.
+/// sandbox container is none, and no directory around one. OpenShell
+/// refuses `/dev` and each directory in it, so the directory of the
+/// sandbox's files is not in the list.
 pub fn workspace_root(workdir: &str) -> Result<String, String> {
     let root = openshell_core::driver_mounts::resolve_oci_workspace_root(workdir)?;
-    for own in [
-        SANDBOX_DIR,
-        RUNTIME_DIR,
-        SUPERVISOR_CA_DIR,
-        AGENT_DIR,
-        IDENTITY_DIR,
-    ] {
+    for own in [OPENSHELL_DIR, SUPERVISOR_CA_DIR, AGENT_DIR, IDENTITY_DIR] {
         openshell_core::driver_mounts::validate_workspace_control_path(&root, own)?;
     }
     Ok(root)
@@ -536,6 +532,40 @@ pub(crate) mod tests {
         crate::shape::tests::golden("launch.txt", &actual);
     }
 
+    // The agent writes each file of a manifest, and removes it only after
+    // its child. openshell-sandbox reads and removes the three files that
+    // its bootstrap names before it starts a workload, and no other one.
+    #[test]
+    fn the_files_of_a_launch_are_the_three_that_openshell_sandbox_reads() {
+        let manifest = planned("a").manifest(relay());
+        let argument = manifest.argv.iter().position(|word| word == "--bootstrap");
+        let bootstrap = &manifest.argv[argument.unwrap() + 1];
+        let file = manifest.files.iter().find(|file| file.path == *bootstrap);
+        let boundary: BoundaryConfig = serde_json::from_str(&file.unwrap().data).unwrap();
+        let BoundaryListener::RuntimeInitiatedTlsTcp { tls, .. } = boundary.listener else {
+            panic!("{:?}", boundary.listener);
+        };
+        let mut reads = [
+            PathBuf::from(bootstrap),
+            tls.certificate_chain_path,
+            tls.private_key_path,
+        ];
+        reads.sort();
+        let mut files: Vec<PathBuf> = manifest
+            .files
+            .iter()
+            .map(|file| (&file.path).into())
+            .collect();
+        files.sort();
+        assert_eq!(files, reads);
+        for (file, next) in files.iter().zip(&files[1..]) {
+            assert_ne!(file, next);
+        }
+        for file in &files {
+            assert_eq!(file.parent(), Some(std::path::Path::new(SANDBOX_DIR)));
+        }
+    }
+
     #[test]
     fn the_sandbox_dials_the_relay_with_the_route_of_its_instance() {
         let launch = planned("a");
@@ -686,15 +716,20 @@ pub(crate) mod tests {
         for refused in ["app", "/app/../etc", "/proc/1", "/dev", "/run", "/opt"] {
             assert!(workspace_root(refused).is_err(), "{refused}");
         }
-        // The directories of the driver, one in one and one around one.
+        // The directories of the driver, and one in the one of the sandbox's
+        // files.
+        let in_sandbox_dir = format!("{SANDBOX_DIR}/keys");
         for own in [
             SANDBOX_DIR,
-            RUNTIME_DIR,
+            &in_sandbox_dir,
+            crate::layout::RUNTIME_DIR,
             SUPERVISOR_CA_DIR,
             AGENT_DIR,
             IDENTITY_DIR,
-            "/.openshell/channel/sandbox/keys",
+            // Each directory of OpenShell's own one.
             "/.openshell",
+            "/.openshell/channel/sandbox/keys",
+            "/.openshell/channel/other",
         ] {
             assert!(workspace_root(own).is_err(), "{own}");
         }

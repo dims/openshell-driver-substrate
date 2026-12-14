@@ -31,12 +31,20 @@ pub const AGENT: &str = "/opt/openshell-substrate/agent";
 pub const PROBE_PATH: &str = "/healthz";
 pub const SANDBOX_PROBE_PORT: u16 = 17902;
 
+/// OpenShell's own directory in a container. The Landlock rules that
+/// openshell-sandbox needs for each workload leave it out, with all in it.
+pub const OPENSHELL_DIR: &str = "/.openshell";
+
 /// The stock sandbox image is an image volume of the sandbox container.
 pub const RUNTIME_DIR: &str = "/.openshell/runtime";
 pub const SANDBOX_BINARY: &str = "/.openshell/runtime/openshell-sandbox";
 
-/// The files of openshell-sandbox, for the workload's identity only.
-pub const SANDBOX_DIR: &str = "/.openshell/channel/sandbox";
+/// The files of openshell-sandbox, for the workload's identity only. The
+/// agent makes the directory at each boot in `/dev/shm`, and it refuses a
+/// start when that is not in a tmpfs that is not the file system of `/`:
+/// a snapshot of the root file system has no file of such a tmpfs. The
+/// name is the driver's, so no other program makes it.
+pub const SANDBOX_DIR: &str = "/dev/shm/openshell-substrate";
 
 /// Where openshell-sandbox puts the supervisor's CA for the workload.
 pub const SUPERVISOR_CA_DIR: &str = "/run/openshell-supervisor-ca";

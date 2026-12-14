@@ -1,8 +1,8 @@
 == sandbox
 generation: generation-1-cad5c8625b20ded2
-argv: ["/.openshell/runtime/openshell-sandbox", "--bootstrap", "/.openshell/channel/sandbox/bootstrap.json", "--log-level", "info"]
+argv: ["/.openshell/runtime/openshell-sandbox", "--bootstrap", "/dev/shm/openshell-substrate/bootstrap.json", "--log-level", "info"]
 relay: Some(Relay { listen: 169.254.17.2:17777, host: "front.test", port: 8443, ca_pem_bytes: 19, cert_pem_bytes: 20 })
-file: /.openshell/channel/sandbox/bootstrap.json 600
+file: /dev/shm/openshell-substrate/bootstrap.json 600
 {
   "auth_epoch": 1,
   "boundary_id": "s1",
@@ -19,8 +19,8 @@ file: /.openshell/channel/sandbox/bootstrap.json 600
     "kind": "runtime-initiated-tls-tcp",
     "route": "rt-000000000000000a",
     "tls": {
-      "certificate_chain_path": "/.openshell/channel/sandbox/server.crt",
-      "private_key_path": "/.openshell/channel/sandbox/server.key"
+      "certificate_chain_path": "/dev/shm/openshell-substrate/server.crt",
+      "private_key_path": "/dev/shm/openshell-substrate/server.key"
     }
   },
   "provisioning_evidence": {
@@ -49,9 +49,9 @@ file: /.openshell/channel/sandbox/bootstrap.json 600
     "uid": 1000
   }
 }
-file: /.openshell/channel/sandbox/server.crt 600
+file: /dev/shm/openshell-substrate/server.crt 600
 certificate chain a
-file: /.openshell/channel/sandbox/server.key 600
+file: /dev/shm/openshell-substrate/server.key 600
 private key a
 
 == registration
