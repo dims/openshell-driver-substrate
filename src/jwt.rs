@@ -331,6 +331,7 @@ pub(crate) mod tests {
         // one: the first is newer than JWKS_REFRESH_INTERVAL.
         assert_eq!(idp.fetches.load(Ordering::SeqCst), 1);
     }
+
     /// A gateway that links the driver builds reqwest with the roots of the
     /// host, which SSL_CERT_FILE names. The variable is of a child process:
     /// this one has more threads, and they read the environment.
@@ -347,7 +348,10 @@ pub(crate) mod tests {
                 .output()
                 .unwrap();
             let output = String::from_utf8_lossy(&child.stdout);
-            assert!(child.status.success(), "{output}");
+            assert!(
+                child.status.success() && output.contains("1 passed"),
+                "{output}"
+            );
             return;
         };
         let app = Router::new().route("/jwks", get(|| async { Json(JwkSet { keys: vec![] }) }));
