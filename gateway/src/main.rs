@@ -54,12 +54,16 @@ impl ComputeDriverFactory for Factory {
         }
         let table: Table = context.driver_config()?;
         let config_file = required(table.config_file, "config_file")?;
-        let namespace = required(table.supervisor_namespace, "supervisor_namespace")?;
-        let secret = required(table.supervisor_token_secret, "supervisor_token_secret")?;
+        let filled = |name: Option<String>| name.filter(|name| !name.is_empty());
+        let namespace = required(filled(table.supervisor_namespace), "supervisor_namespace")?;
+        let secret = required(
+            filled(table.supervisor_token_secret),
+            "supervisor_token_secret",
+        )?;
         let (driver, endpoint_server) = startup::start(&config_file)
             .await
             .map_err(|e| Error::execution(e.to_string()))?;
-        // After the driver's clients: this one sets the TLS provider of the process.
+        // This client makes aws-lc-rs the TLS provider of the process when it has none.
         let secrets = token::secrets(&namespace).map_err(Error::config)?;
         // The gateway hosts the supervisor pool from this call on.
         tokio::spawn(deliver_credentials(

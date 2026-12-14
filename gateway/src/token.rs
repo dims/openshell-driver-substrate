@@ -23,7 +23,8 @@ const PATCH: Duration = Duration::from_secs(30);
 pub fn secrets(namespace: &str) -> Result<Api<Secret>, String> {
     let config = kube::Config::incluster()
         .map_err(|e| format!("the pod has no Kubernetes credential: {e}"))?;
-    let client = kube::Client::try_from(config).map_err(|e| e.to_string())?;
+    let client =
+        kube::Client::try_from(config).map_err(|e| format!("no Kubernetes client: {e}"))?;
     Ok(Api::namespaced(client, namespace))
 }
 
@@ -48,17 +49,23 @@ pub async fn write(
         ..Secret::default()
     };
     let (params, patch) = (PatchParams::default(), Patch::Merge(&secret));
+    let full_name = format!("{}/{name}", secrets.namespace().unwrap_or_default());
     tokio::time::timeout(PATCH, secrets.patch(name, &params, &patch))
         .await
-        .map_err(|_| format!("the Secret {name} took no supervisor token in 30 s"))?
+        .map_err(|_| {
+            format!(
+                "the Secret {full_name} took no supervisor token in {} s",
+                PATCH.as_secs()
+            )
+        })?
         .map_err(|error| match &error {
-            kube::Error::Api(status) if status.code == 404 => {
-                format!("the Secret {name} of the supervisor token does not exist: create it empty")
-            }
-            kube::Error::Api(status) if status.code == 403 => format!(
-                "the gateway may not patch the Secret {name} of the supervisor token: its Role needs the verb patch on that Secret"
+            kube::Error::Api(status) if status.code == 404 => format!(
+                "the Secret {full_name} of the supervisor token does not exist: create it empty"
             ),
-            _ => format!("the Secret {name} did not take the supervisor token: {error}"),
+            kube::Error::Api(status) if status.code == 403 => format!(
+                "the gateway may not patch the Secret {full_name} of the supervisor token: its Role needs the verb patch on that Secret"
+            ),
+            _ => format!("the Secret {full_name} did not take the supervisor token: {error}"),
         })?;
     Ok(())
 }
