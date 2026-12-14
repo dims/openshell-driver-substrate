@@ -80,3 +80,5 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 tower = { version = "0.5", features = ["util"] }
 # The log lines of the endpoint, for the test that reads them.
 tracing-subscriber = "0.3"
+# Signals to the agent binary, in the test that runs it.
+libc = "0.2"

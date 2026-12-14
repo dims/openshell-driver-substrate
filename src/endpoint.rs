@@ -381,14 +381,20 @@ impl Endpoint {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::io::Write;
+    use std::net::TcpListener;
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Child, Command};
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
+    use std::time::Instant;
 
     use axum::body::Bytes;
-    use axum::http::Request as HttpRequest;
+    use axum::http::{HeaderValue, Request as HttpRequest};
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
+    use tower::util::MapRequestLayer;
     use wire::Manifest;
 
     use super::*;
@@ -1121,5 +1127,118 @@ pub(crate) mod tests {
             err.starts_with("the certificate does not name other.test"),
             "{err}"
         );
+    }
+
+    /// The agent binary of `agent/` in the sandbox role, in a process group
+    /// of its own.
+    struct Agent(Child);
+
+    impl Agent {
+        /// `dir` has the files that Substrate writes for the actor:
+        /// `actor-uid` and `egress-ca.pem`, the CA of its egress.
+        fn start(endpoint: u16, driver: &SecretKey, dir: &Path) -> Self {
+            let target = concat!(env!("CARGO_MANIFEST_DIR"), "/agent/target");
+            let built = Command::new(env!("CARGO"))
+                .args(["build", "--quiet", "--manifest-path"])
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/agent/Cargo.toml"))
+                .args(["--target-dir", target])
+                .status()
+                .unwrap();
+            assert!(built.success(), "the agent builds");
+            // The agent listens on each address, and macOS refuses that for
+            // a port that a socket of another user has.
+            let probe_port = loop {
+                let port = TcpListener::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port();
+                match TcpListener::bind(("0.0.0.0", port)) {
+                    Ok(_) => break port,
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+                    Err(e) => panic!("a listener on port {port} of each address: {e}"),
+                }
+            };
+            let process = Command::new(format!("{target}/debug/openshell-substrate-agent"))
+                .arg(Role::Sandbox.name())
+                .args(["--endpoint", &format!("127.0.0.1:{endpoint}")])
+                .args(["--driver-key", &driver.public().to_string()])
+                .arg("--actor-uid-file")
+                .arg(dir.join("actor-uid"))
+                .arg("--egress-ca-file")
+                .arg(dir.join("egress-ca.pem"))
+                .args(["--dns", "127.0.0.1:53"])
+                .args(["--probe-port", &probe_port.to_string()])
+                .args(["--uid", "1000", "--gid", "1000"])
+                .arg("--resolver-file")
+                .arg(dir.join("resolv.conf"))
+                .args(["--nameserver", "127.0.0.53"])
+                .arg("--private-dir")
+                .arg(dir.join("private"))
+                .arg("--public-dir")
+                .arg(dir.join("public"))
+                .arg("--workdir")
+                .arg(dir.join("sandbox"))
+                .env(wire::KEY_ENV, container_key(driver).hex())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            Self(process)
+        }
+    }
+
+    impl Drop for Agent {
+        fn drop(&mut self) {
+            let group = i32::try_from(self.0.id()).unwrap();
+            // SAFETY: kill takes two integers. A negative id is a process group.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+            let _ = self.0.wait();
+        }
+    }
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let begin = Instant::now();
+        while !done() {
+            assert!(begin.elapsed() < Duration::from_secs(30), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The two halves of a report, each of them the real one. A layer puts
+    /// the token of the actor on each request, as Substrate's egress does,
+    /// and the agent takes the driver's certificate for the one of the
+    /// egress. The agent starts a child as root only, so the one of a test
+    /// reports that and asks for nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_agent_binary_reports_to_the_endpoint_that_it_is_not_root() {
+        // SAFETY: geteuid reads one value of the process.
+        let euid = unsafe { libc::geteuid() };
+        assert_ne!(euid, 0, "run the tests as another user than root");
+        let fixture = fixture().await;
+        let token = format!("Bearer {}", fixture.idp.token(&claims()));
+        let token = HeaderValue::try_from(token).unwrap();
+        let egress = MapRequestLayer::new(move |mut request: HttpRequest<Body>| {
+            request
+                .headers_mut()
+                .insert(header::AUTHORIZATION, token.clone());
+            request
+        });
+        let (port, certificate) = serve(fixture.app.clone().layer(egress), "127.0.0.1").await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("egress-ca.pem"), certificate).unwrap();
+        std::fs::write(dir.path().join("actor-uid"), "u1").unwrap();
+
+        let _start = fixture.start("g1");
+        let _agent = Agent::start(port, &fixture.key, dir.path());
+        let failed = || fixture.tickets.failed("alice", "u1");
+        until("the agent reports", || failed().is_some());
+        assert_eq!(
+            failed().unwrap(),
+            format!(
+                "the sandbox container: the container starts as uid {euid}: Substrate did not apply the template's run_as_user"
+            )
+        );
+        // The agent asked for nothing: no launch began.
+        assert_eq!(fixture.registry.launch("alice"), None);
     }
 }
