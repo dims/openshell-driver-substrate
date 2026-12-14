@@ -1,11 +1,3 @@
 # The tests of OpenShell's conformance suite that this driver cannot run, as
-# OPENSHELL_TEST_UNSUPPORTED entries: <test>=<reason>. A sandbox reaches a
-# server on the test machine through Substrate's egress, which is an HTTP
-# proxy. The first two tests send bytes that are not HTTP, and the egress
-# answers them with 400. The client of the third sends Connection: close and
-# reads to the end of the connection, which the supervisor closes only when
-# the upstream does, and the egress keeps it open.
-# harness/scripts/conformance.sh joins the lines.
-conformance::network_egress::tls_skip_relays_opaque_bytes=https://github.com/agent-substrate/substrate/issues/3873
-conformance::network_egress::fail_open_middleware_relays_uninspectable_traffic=https://github.com/agent-substrate/substrate/issues/3873
-conformance::credential_gating::profile_endpoints_bind_static_credentials=https://github.com/dims/openshell-driver-substrate/blob/main/docs/shortcomings.md
+# OPENSHELL_TEST_UNSUPPORTED entries: <test>=<reason>, one in a line.
+# harness/scripts/conformance.sh joins the lines. The list is empty.

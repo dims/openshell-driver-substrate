@@ -1,0 +1,23 @@
+# For the time of a conformance run only. The tests start servers on the
+# test host, on ports that they pick, and a member of the supervisor pool
+# dials them for a sandbox. The policy supervisor-egress does not let a
+# member dial the address of the test host, so this one adds that address.
+# conformance.sh makes it for its run and deletes its own at its end.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: supervisor-to-test-host
+  namespace: openshell-supervisor
+  labels:
+    openshell-conformance-run: "${CONFORMANCE_RUN}"
+spec:
+  podSelector:
+    matchLabels:
+      app: openshell-supervisor
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: ${HOST_GATEWAY_IP}/32
+      ports:
+        - protocol: TCP

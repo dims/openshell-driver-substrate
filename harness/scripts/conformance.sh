@@ -5,10 +5,13 @@
 # client-config.sh, waits for the gateway, then runs the suite. Needs the Ubuntu image of
 # harness/conformance/build.sh, built before gateway-up.sh so that it is the
 # gateway's default image. Many tests start a server on this host, which a
-# sandbox reaches as host.openshell.internal: the script checks first that a
-# pod of the cluster reaches one. The last line
+# sandbox reaches as host.openshell.internal: a member of the supervisor pool
+# dials it. For the time of the run the script lets the members dial this
+# host (harness/conformance/host-servers.yaml.tmpl), and it checks first that
+# a sandbox reaches a server here. The last line
 # printed is CONFORMANCE_EXIT=<rc>: 0 every test passed, 1 a test failed,
-# 2 tests could not run.
+# 2 tests could not run, or the script could not show that what it made in
+# the cluster and in the gateway is gone.
 #
 #   harness/scripts/conformance.sh [FILTER]...
 #
@@ -35,13 +38,57 @@ PKI=$WORK/gateway/pki
 SRC=$WORK/openshell
 OUT=$WORK/logs/conformance/$(date -u +%Y%m%dT%H%M%SZ)
 export PATH=$WORK/bin:$PATH
-rc=2 PF='' LISTENER=''
+rc=2 PF='' LISTENER='' HOST_POLICY='' PROBE=''
 
 step() { printf '\n== %s %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
 fail() { echo "FAILED: $*" >&2; exit 2; }
+probe_state() {  # stdout: absent or owned, for the probe sandbox of this run in the gateway
+  local list
+  list=$(openshell sandbox list --selector "openshell-conformance-run=$CONFORMANCE_RUN" -o json 2>/dev/null) || return 1
+  # One whole page: no sandbox, or the probe with the label of this run. Each other answer is none.
+  jq -ser --arg probe "$PROBE" --arg run "$CONFORMANCE_RUN" '
+    if length != 1 or .[0].next_page_token != "" then error("not one whole page")
+    else .[0].sandboxes |
+      if . == [] then "absent"
+      elif type == "array" and length == 1 and .[0].name == $probe and .[0].labels["openshell-conformance-run"] == $run
+      then "owned"
+      else error("not the probe of this run")
+      end
+    end' <<<"$list" 2>/dev/null
+}
+remove_probe() {  # the probe sandbox of this run leaves the gateway
+  local i state
+  # The label shows that a sandbox is of this run, and the name does not. The
+  # delete is by name, after the check.
+  state=$(probe_state) || return 1
+  case $state in
+    absent) return 0 ;;
+    owned) ;;
+    *) return 1 ;;
+  esac
+  openshell sandbox delete "$PROBE" >/dev/null 2>&1
+  for ((i = 0; i < 30; i++)); do
+    state=$(probe_state) && [ "$state" = absent ] && return 0
+    sleep 2
+  done
+  return 1
+}
 finish() {
-  [ -z "$PF" ] || kill "$PF" 2>/dev/null
-  [ -z "$LISTENER" ] || kill "$LISTENER" 2>/dev/null
+  local left
+  if [ -n "$HOST_POLICY" ]; then
+    kubectl -n openshell-supervisor delete networkpolicy -l "openshell-conformance-run=$CONFORMANCE_RUN" \
+      --field-selector metadata.name=supervisor-to-test-host >/dev/null
+    left=$(kubectl -n openshell-supervisor get networkpolicy supervisor-to-test-host --ignore-not-found -o name) && [ -z "$left" ] ||
+      { echo "FAILED: no proof that the network policy supervisor-to-test-host is gone after the run: delete it when no other run uses it" >&2; rc=2; }
+  fi
+  # The delete needs the port-forward.
+  if [ -n "$PROBE" ]; then
+    remove_probe ||
+      { echo "FAILED: no proof that the sandbox $PROBE of this run is gone: delete the one with the label openshell-conformance-run=$CONFORMANCE_RUN" >&2; rc=2; }
+  fi
+  # The next run finds the two ports free.
+  [ -z "$LISTENER" ] || { kill "$LISTENER" 2>/dev/null; wait "$LISTENER" 2>/dev/null; }
+  [ -z "$PF" ] || { kill "$PF" 2>/dev/null; wait "$PF" 2>/dev/null; }
   echo "CONFORMANCE_EXIT=$rc"
   exit "$rc"
 }
@@ -51,7 +98,7 @@ OPENSHELL_TEST_UNSUPPORTED=$(grep -v '^#' "$REPO/harness/conformance/unsupported
 export OPENSHELL_TEST_UNSUPPORTED
 
 step "tools"
-for t in cargo git kubectl openssl python3 ssh ssh-keygen openshell; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
+for t in cargo git jq kubectl openssl python3 ssh ssh-keygen openshell; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
 [[ $OPENSHELL_VERSION =~ ^[0-9a-f]{40}$ ]] || fail "OPENSHELL_VERSION must be a commit, and it is $OPENSHELL_VERSION"
 # The suite tests the CLI of its own commit.
 built_at "$(openshell --version)" "$OPENSHELL_VERSION" "$SRC" ||
@@ -64,7 +111,12 @@ TEST_IMAGE=$CONFORMANCE_IMAGE
 driver_toml=$(kubectl -n "$ATESPACE" get configmap openshell-driver-config -o jsonpath='{.data.driver\.toml}')
 grep -qxF "default = \"$TEST_IMAGE\"" <<<"$driver_toml" ||
   fail "the gateway's default image is not $TEST_IMAGE: run gateway-up.sh after harness/conformance/build.sh"
-grep -q '^host_gateway_ip = ' <<<"$driver_toml" || fail "the driver has no host_gateway_ip: run gateway-up.sh"
+HOST_GATEWAY_IP=$(sed -n 's/^host_gateway_ip = "\(.*\)"$/\1/p' <<<"$driver_toml")
+[[ $HOST_GATEWAY_IP =~ ^[0-9]+(\.[0-9]+){3}$ ]] || fail "the driver's host_gateway_ip is no IPv4 address: run gateway-up.sh"
+# What this run makes in the cluster, in the gateway and on this host carries
+# the id, and the run deletes only what carries it.
+CONFORMANCE_RUN=$(openssl rand -hex 16) || fail "openssl made no id for the run"
+export HOST_GATEWAY_IP CONFORMANCE_RUN
 mkdir -p "$OUT"
 
 step "openshell-conformance at $OPENSHELL_VERSION"
@@ -97,17 +149,42 @@ export OPENSHELL_TEST_PYTHON_IMAGE=${OPENSHELL_TEST_PYTHON_IMAGE:-$TEST_IMAGE}
 echo "test images: base $OPENSHELL_TEST_BASE_IMAGE, python $OPENSHELL_TEST_PYTHON_IMAGE"
 
 step "host.openshell.internal"
-python3 "$REPO/harness/scripts/listen-once.py" "$OUT/host-probe.port" &
+render() { "$REPO/harness/scripts/render.sh" "$REPO/harness/conformance/$1"; }
+HOST_POLICY=1
+# Not apply: a policy of the name that is there is not of this run.
+render host-servers.yaml.tmpl | kubectl create -f - >/dev/null || fail "no network policy for the servers of this host"
+python3 "$REPO/harness/scripts/listen-once.py" "$OUT/host-probe.port" "$CONFORMANCE_RUN" &
 LISTENER=$!
 for _ in $(seq 50); do [ -s "$OUT/host-probe.port" ] && break; sleep 0.1; done
 [ -s "$OUT/host-probe.port" ] || fail "listen-once.py wrote no port"
-kubectl -n "$ATESPACE" exec deploy/openshell-gateway -- \
-  timeout 10 bash -c "exec 3<>/dev/tcp/host.openshell.internal/$(cat "$OUT/host-probe.port")" > "$OUT/host-probe.log" 2>&1 || {
+HOST_PROBE_PORT=$(cat "$OUT/host-probe.port")
+export HOST_PROBE_PORT
+render host-probe.yaml.tmpl > "$OUT/host-probe.yaml" || fail "no policy for the sandbox of the host probe"
+# The gateway takes a name of 19 characters.
+PROBE=probe-${CONFORMANCE_RUN:0:8}
+openshell sandbox create --name "$PROBE" --label "openshell-conformance-run=$CONFORMANCE_RUN" --from "$TEST_IMAGE" \
+  --policy "$OUT/host-probe.yaml" --detach -- sleep infinity > "$OUT/host-probe.log" 2>&1 ||
+  { cat "$OUT/host-probe.log" >&2; fail "the create of the host probe sandbox"; }
+phase=''
+for ((i = 0; i < 90; i++)); do
+  phase=$(openshell sandbox get "$PROBE" -o json 2>/dev/null | jq -r '.phase // empty')
+  [ "$phase" != Ready ] || break
+  sleep 2
+done
+[ "$phase" = Ready ] || fail "the host probe sandbox is '$phase', not Ready"
+# The answer of listen-once.py for this run, not one of another server on the port.
+probe='import sys, urllib.request; answer = urllib.request.urlopen(sys.argv[1] + sys.argv[2], timeout=20)'
+probe+='; sys.exit(None if answer.status == 204 and answer.headers["X-Probe"] == sys.argv[2] else "the answer is not of listen-once.py")'
+openshell sandbox exec "$PROBE" -- python3 -c "$probe" \
+  "http://host.openshell.internal:$HOST_PROBE_PORT/" "$CONFORMANCE_RUN" >> "$OUT/host-probe.log" 2>&1 || {
   cat "$OUT/host-probe.log" >&2
-  fail "a pod does not reach this host as host.openshell.internal: see the host firewall notes of the README"
+  fail "a sandbox does not reach this host as host.openshell.internal: see the host firewall notes of the README"
 }
+wait "$LISTENER" || fail "listen-once.py got no request of the host probe sandbox"
 LISTENER=''
-echo "a pod reaches this host"
+remove_probe || fail "the host probe sandbox did not leave the gateway"
+PROBE=''
+echo "a sandbox reaches this host"
 
 step "ready"
 "$CONF" list > "$OUT/list.txt" || fail "openshell-conformance list"

@@ -5,8 +5,7 @@
 # client certificates of the agents,
 # the Services the actors dial, the access policy the driver needs, the images
 # the driver puts into each actor, the certificate of the driver's endpoint
-# from the launch CA of kind-up.sh, the name host.openshell.internal in
-# cluster DNS, and the openshell CLI on this host. Needs a
+# from the launch CA of kind-up.sh, and the openshell CLI on this host. Needs a
 # cluster from kind-up.sh and an image for the sandboxes that name none, from
 # harness/conformance/build.sh or examples/helpdesk/build.sh. Rerun after any
 # of them changes.
@@ -258,23 +257,6 @@ else
   render "$REPO/harness/gateway/access-policy.yaml.tmpl" > "$DIR/access-policy.yaml"
   kubectl-ate create access-policy -a "$ATESPACE" -f "$DIR/access-policy.yaml" >/dev/null
 fi
-
-step "cluster DNS"
-# Substrate's egress resolves host.openshell.internal again, with cluster DNS.
-# CoreDNS does not start with a zone that is there two times, so a rerun
-# replaces the block.
-corefile=$(kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}')
-[ -n "$corefile" ] || fail "the ConfigMap coredns of kube-system has no Corefile"
-{
-  sed '/^# openshell harness$/,/^# end of openshell harness$/d' <<<"$corefile"
-  printf '# openshell harness\nhost.openshell.internal:53 {\n    hosts {\n        %s host.openshell.internal\n    }\n}\n# end of openshell harness\n' "$HOST_GATEWAY_IP"
-} > "$DIR/Corefile"
-if [ "$(cat "$DIR/Corefile")" != "$corefile" ]; then
-  kubectl -n kube-system create configmap coredns --from-file=Corefile="$DIR/Corefile" --dry-run=client -o yaml | kubectl replace -f - >/dev/null
-  kubectl -n kube-system rollout restart deployment/coredns >/dev/null
-  kubectl -n kube-system rollout status deployment/coredns --timeout=120s >/dev/null
-fi
-echo "host.openshell.internal is $HOST_GATEWAY_IP"
 
 step "configuration and pod"
 # The configuration last, with the restart: conformance.sh reads it as what
