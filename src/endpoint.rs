@@ -260,26 +260,12 @@ impl Endpoint {
                 workdir,
                 tls_spki,
             }) => {
-                // The start fails with the reason.
-                let refuse = |why: &str, answer: &'static str| {
-                    let text = format!("the sandbox container: {why}");
-                    self.report(name, &uid, None, &text);
-                    (StatusCode::CONFLICT, answer)
-                };
+                let refuse = |why: &str, answer| self.refuse(name, &uid, why, answer);
                 let (Some(workdir), Some(tls_spki)) = (workdir, tls_spki) else {
                     return Err(refuse(NO_KEY, NO_KEY));
                 };
-                let tls_key = leaf::spki_der(&tls_spki).map_err(|err| match err {
-                    leaf::KeyError::Refused(why) => refuse(why, why),
-                    // No report: the start goes on.
-                    leaf::KeyError::Unchecked => {
-                        tracing::warn!(
-                            actor = name,
-                            "agent question whose key the driver could not check"
-                        );
-                        NO_CHECK
-                    }
-                })?;
+                let tls_key =
+                    leaf::spki_der(&tls_spki).map_err(|err| self.key_error(name, &uid, err))?;
                 let workdir = self.workspace(name, &workdir).map_err(|why| {
                     let answer = "the working directory of the container is no workspace";
                     refuse(&why, answer)
@@ -338,6 +324,28 @@ impl Endpoint {
                     StatusCode::BAD_REQUEST,
                     "the request is no message of this version",
                 ))
+            }
+        }
+    }
+
+    /// The start fails with the reason `why`, and the agent gets `answer`.
+    fn refuse(&self, name: &str, uid: &str, why: &str, answer: &'static str) -> Refusal {
+        let text = format!("the sandbox container: {why}");
+        self.report(name, uid, None, &text);
+        (StatusCode::CONFLICT, answer)
+    }
+
+    /// The answer to a question whose key `leaf::spki_der` did not take.
+    fn key_error(&self, name: &str, uid: &str, err: leaf::KeyError) -> Refusal {
+        match err {
+            leaf::KeyError::Refused(why) => self.refuse(name, uid, why, why),
+            // No report: the start goes on.
+            leaf::KeyError::Unchecked => {
+                tracing::warn!(
+                    actor = name,
+                    "agent question whose key the driver could not check"
+                );
+                NO_CHECK
             }
         }
     }
@@ -443,6 +451,7 @@ pub(crate) mod tests {
     /// `claims()` is the one of actor `ws/alice`, uid `u1`.
     struct Fixture {
         app: Router,
+        endpoint: Arc<Endpoint>,
         tickets: Arc<Tickets>,
         registry: Arc<Registry>,
         notices: Notices,
@@ -467,17 +476,19 @@ pub(crate) mod tests {
         let notices = Notices::default();
         let pooled = pooled_with(registry.clone(), tickets.clone(), notices.clone());
         let key = SecretKey::generate();
-        Fixture {
+        let endpoint = Arc::new(Endpoint {
+            atespace: "ws".to_string(),
+            verifier: idp.verifier(),
+            registry: registry.clone(),
+            tickets: tickets.clone(),
+            launches: pooled.launches.clone(),
+            notices: notices.clone(),
             key: key.clone(),
-            app: router(Arc::new(Endpoint {
-                atespace: "ws".to_string(),
-                verifier: idp.verifier(),
-                registry: registry.clone(),
-                tickets: tickets.clone(),
-                launches: pooled.launches.clone(),
-                notices: notices.clone(),
-                key,
-            })),
+        });
+        Fixture {
+            key,
+            app: router(endpoint.clone()),
+            endpoint,
             tickets,
             registry,
             notices,
@@ -848,6 +859,21 @@ pub(crate) mod tests {
             failed(),
             "the sandbox container: the working directory '/srv' is not the one of the first start"
         );
+    }
+
+    #[tokio::test]
+    async fn a_key_that_the_driver_could_not_check_is_no_report_and_the_start_goes_on() {
+        let fixture = fixture().await;
+        let mut notices = fixture.notices.subscribe();
+        let start = fixture.start("g1");
+        let unchecked = leaf::KeyError::Unchecked;
+        let (status, _) = fixture.endpoint.key_error("alice", "u1", unchecked);
+        assert_eq!(status, 503);
+        assert_eq!(fixture.tickets.failed("alice", "u1"), None);
+        assert!(notices.try_recv().is_err());
+        // The agent asks again, and gets the manifest of the same start.
+        fixture.ask().await.unwrap();
+        assert!(start.taken());
     }
 
     #[tokio::test]
