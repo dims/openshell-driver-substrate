@@ -8,6 +8,7 @@
 //! driver about the certificate that a connection shows. A certificate ends
 //! when the CA ends, so the driver signs none with a CA that ends soon.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rcgen::{
@@ -16,8 +17,11 @@ use rcgen::{
 };
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, UtcOffset};
-use tokio_rustls::rustls::pki_types::CertificateDer;
+use tokio_rustls::rustls::RootCertStore;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, UnixTime};
+use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use wire::SecretKey;
 use x509_parser::extensions::{ParsedExtension, X509Extension};
 use x509_parser::oid_registry::{OID_X509_EXT_BASIC_CONSTRAINTS, OID_X509_EXT_KEY_USAGE, Oid};
@@ -38,6 +42,19 @@ const BEFORE: Duration = Duration::from_secs(5 * 60);
 /// boot dials the front with its certificate, and the certificate ends when
 /// the CA ends.
 const MARGIN: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The first second of the certificate that the load signs as a proof:
+/// 2000-01-01T00:00:00Z. The certificate is valid for [`PROOF_LENGTH`], and
+/// the load checks it in the middle of that time, so the clock and the
+/// dates of the CA are no reason to refuse a CA.
+const PROOF_START: Duration = Duration::from_secs(946_684_800);
+const PROOF_LENGTH: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What the driver says of a key file that it cannot read. The text of the
+/// parser is not in it: that text can have lines of the key.
+const NO_KEY: &str = "the key: it is not PEM, it is not a private key that the driver can read, \
+     or its first block is not the key (a file of `openssl ecparam -genkey` starts with an \
+     EC PARAMETERS block)";
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -61,10 +78,14 @@ fn date(time: SystemTime) -> Result<OffsetDateTime, String> {
     OffsetDateTime::from_unix_timestamp(seconds).map_err(|e| e.to_string())
 }
 
-/// The DER of the key that `tls_spki` of a question names: 182 lower-case
-/// hexadecimal digits of the SubjectPublicKeyInfo of an uncompressed ECDSA
-/// P-256 key, and nothing else.
-pub fn spki_der(tls_spki: &str) -> Result<Vec<u8>, &'static str> {
+/// The key of the TLS client of an agent: the DER SubjectPublicKeyInfo that
+/// [`spki_der`] took.
+pub struct ClientKey(Vec<u8>);
+
+/// The key that `tls_spki` of a question names: 182 lower-case hexadecimal
+/// digits of the SubjectPublicKeyInfo of an uncompressed ECDSA P-256 key,
+/// and nothing else. The key is a point of the curve.
+pub fn spki_der(tls_spki: &str) -> Result<ClientKey, &'static str> {
     const REFUSED: &str =
         "the key of the TLS client is not the SubjectPublicKeyInfo of a P-256 key";
     let digits = tls_spki.as_bytes();
@@ -82,7 +103,15 @@ pub fn spki_der(tls_spki: &str) -> Result<Vec<u8>, &'static str> {
     if der[..P256_SPKI_HEAD.len()] != P256_SPKI_HEAD || der[P256_SPKI_HEAD.len()] != 0x04 {
         return Err(REFUSED);
     }
-    Ok(der)
+    // A key agreement with the point fails when it is not on the curve.
+    let point = &der[P256_SPKI_HEAD.len()..];
+    if aws_lc_rs::kx_group::SECP256R1
+        .start_and_complete(point)
+        .is_err()
+    {
+        return Err("the key is not a point of P-256");
+    }
+    Ok(ClientKey(der))
 }
 
 /// A client certificate of an agent.
@@ -104,10 +133,18 @@ pub struct Issuer {
 impl Issuer {
     /// From the certificate of the CA and its key, both in PEM. The key is
     /// the one of the certificate, and the certificate is one of a CA that
-    /// can sign a certificate. The dates of the certificate are no reason to
-    /// refuse it here: [`Issuer::check`] reads them.
+    /// can sign a certificate. As a proof, the CA signs one certificate, and
+    /// that certificate passes the check that the front makes of a TLS
+    /// client certificate: the chain to this CA, the name constraints of
+    /// the CA, and the use of a client. The front refuses each certificate
+    /// of a CA whose name has one attribute type more than once, because
+    /// the name of the issuer in a certificate that the driver signs has
+    /// that type one time. It also refuses each certificate of a CA with a
+    /// directoryName name constraint. The proof has dates of its own, so
+    /// the clock and the dates of the CA are no reason to refuse a CA here:
+    /// [`Issuer::check`] reads them.
     pub fn new(certificate: &str, key: &str) -> Result<Self, String> {
-        let key = KeyPair::from_pem(key).map_err(|e| format!("the key: {e}"))?;
+        let key = KeyPair::from_pem(key).map_err(|_| NO_KEY.to_string())?;
         let certificate = CertificateDer::from_pem_slice(certificate.as_bytes())
             .map_err(|e| format!("the certificate: {e}"))?;
         let (_, parsed) = x509_parser::parse_x509_certificate(&certificate)
@@ -143,7 +180,36 @@ impl Issuer {
         let not_after = parsed.validity().not_after.to_datetime();
         let issuer = rcgen::Issuer::from_ca_cert_der(&certificate, key)
             .map_err(|e| format!("the certificate: {e}"))?;
-        Ok(Self { issuer, not_after })
+        let issuer = Self { issuer, not_after };
+        issuer.prove(certificate).map_err(|e| {
+            format!(
+                "the certificate: a certificate that it signs does not pass the check of a \
+                 TLS client certificate: {e}"
+            )
+        })?;
+        Ok(issuer)
+    }
+
+    /// The CA signs a certificate for a new key, and that certificate passes
+    /// the check that the front makes of a TLS client certificate, with the
+    /// certificate `ca` of the CA as the root.
+    fn prove(&self, ca: CertificateDer<'static>) -> Result<(), String> {
+        let key =
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string())?;
+        let key = ClientKey(key.subject_public_key_info());
+        let start = UNIX_EPOCH + PROOF_START;
+        let leaf = self.issue(&key, date(start)?, date(start + PROOF_LENGTH)?)?;
+        let mut roots = RootCertStore::empty();
+        roots.add(ca).map_err(|e| e.to_string())?;
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let middle = UnixTime::since_unix_epoch(PROOF_START + PROOF_LENGTH / 2);
+        verifier
+            .verify_client_cert(leaf.der(), &[], middle)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     /// An error when the CA ends in less than [`MARGIN`] from now. The dates
@@ -170,23 +236,36 @@ impl Issuer {
         ))
     }
 
-    /// A client certificate for the key of `spki_der`, which `spki_der`
-    /// returned. It ends when the CA ends. A CA that ends in less than
-    /// [`MARGIN`] signs nothing.
-    pub fn sign(&self, spki_der: &[u8]) -> Result<Leaf, String> {
-        self.sign_at(spki_der, SystemTime::now())
+    /// A client certificate for the key. It ends when the CA ends. A CA
+    /// that ends in less than [`MARGIN`] signs nothing.
+    pub fn sign(&self, key: &ClientKey) -> Result<Leaf, String> {
+        self.sign_at(key, SystemTime::now())
     }
 
-    fn sign_at(&self, spki_der: &[u8], now: SystemTime) -> Result<Leaf, String> {
+    fn sign_at(&self, key: &ClientKey, now: SystemTime) -> Result<Leaf, String> {
         self.check_at(now)?;
-        let key = SubjectPublicKeyInfo::from_der(spki_der).map_err(|e| e.to_string())?;
+        let certificate = self.issue(key, date(now - BEFORE)?, self.not_after)?;
+        Ok(Leaf {
+            pem: certificate.pem(),
+            sha256: hex(&Sha256::digest(certificate.der())),
+        })
+    }
+
+    /// A client certificate of the CA for the key, with these dates.
+    fn issue(
+        &self,
+        key: &ClientKey,
+        not_before: OffsetDateTime,
+        not_after: OffsetDateTime,
+    ) -> Result<rcgen::Certificate, String> {
+        let key = SubjectPublicKeyInfo::from_der(&key.0).map_err(|e| e.to_string())?;
         let mut params = CertificateParams::default();
         params.distinguished_name = DistinguishedName::new();
         params
             .distinguished_name
             .push(DnType::CommonName, "openshell-substrate-agent");
-        params.not_before = date(now - BEFORE)?;
-        params.not_after = self.not_after;
+        params.not_before = not_before;
+        params.not_after = not_after;
         let mut serial: [u8; 16] = random();
         // A positive number of 16 bytes.
         serial[0] = (serial[0] & 0x7f) | 0x40;
@@ -194,25 +273,18 @@ impl Issuer {
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         params.use_authority_key_identifier_extension = true;
-        let certificate = params
+        params
             .signed_by(&key, &self.issuer)
-            .map_err(|e| e.to_string())?;
-        Ok(Leaf {
-            pem: certificate.pem(),
-            sha256: hex(&Sha256::digest(certificate.der())),
-        })
+            .map_err(|e| e.to_string())
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::Arc;
-
-    use rcgen::{BasicConstraints, CustomExtension, IsCa};
-    use tokio_rustls::rustls::RootCertStore;
-    use tokio_rustls::rustls::crypto::aws_lc_rs;
-    use tokio_rustls::rustls::pki_types::UnixTime;
-    use tokio_rustls::rustls::server::WebPkiClientVerifier;
+    use rcgen::{
+        BasicConstraints, CustomExtension, GeneralSubtree, IsCa, NameConstraints, RsaKeySize,
+        SigningKey,
+    };
 
     use super::*;
 
@@ -244,10 +316,87 @@ pub(crate) mod tests {
         params
     }
 
-    /// The certificate of `params`, which signs itself, and its key, in PEM.
+    /// A name of these attributes.
+    fn name(attributes: &[(DnType, &str)]) -> DistinguishedName {
+        let mut name = DistinguishedName::new();
+        for (kind, value) in attributes {
+            name.push(kind.clone(), *value);
+        }
+        name
+    }
+
+    /// The certificate of `params`, which the key signs for itself, and the
+    /// key, in PEM.
+    fn signed_with(params: CertificateParams, key: &KeyPair) -> (String, String) {
+        (params.self_signed(key).unwrap().pem(), key.serialize_pem())
+    }
+
+    /// As `signed_with`, with a new P-384 key.
     fn signed(params: CertificateParams) -> (String, String) {
-        let key = KeyPair::generate().unwrap();
-        (params.self_signed(&key).unwrap().pem(), key.serialize_pem())
+        signed_with(params, &KeyPair::generate().unwrap())
+    }
+
+    /// A PEM block of the label for the DER, in lines of 64 characters.
+    fn pem(label: &str, der: &[u8]) -> String {
+        const DIGITS: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut text = format!("-----BEGIN {label}-----\n");
+        for (group, bytes) in der.chunks(3).enumerate() {
+            let mut three = [0; 3];
+            three[..bytes.len()].copy_from_slice(bytes);
+            let bits = u32::from_be_bytes([0, three[0], three[1], three[2]]);
+            for digit in 0..4 {
+                let index = (bits >> (18 - 6 * digit)) & 63;
+                text.push(if digit <= bytes.len() {
+                    char::from(DIGITS[index as usize])
+                } else {
+                    '='
+                });
+            }
+            if group % 16 == 15 {
+                text.push('\n');
+            }
+        }
+        format!("{}\n-----END {label}-----\n", text.trim_end())
+    }
+
+    /// The SEC1 key file of a P-256 key, as `openssl ecparam -genkey` writes
+    /// it after the parameters: the key, the curve and the point.
+    fn sec1(key: &KeyPair) -> String {
+        // In the PKCS#8 that rcgen writes, the key is at these bytes, and
+        // the point is the end.
+        let pkcs8 = key.serialize_der();
+        let mut der = vec![0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20];
+        der.extend(&pkcs8[36..68]);
+        der.extend([
+            0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+        ]);
+        der.extend([0xa1, 0x44, 0x03, 0x42, 0x00]);
+        der.extend(&pkcs8[pkcs8.len() - 65..]);
+        pem("EC PRIVATE KEY", &der)
+    }
+
+    /// The CA of `params` with an Ed25519 key, where each `stand_in` of the
+    /// names is the attribute type `oid` (both in DER): rcgen writes one
+    /// attribute of a type in a name. The key signs the result.
+    fn ca_with_type(params: CertificateParams, stand_in: &[u8], oid: &[u8]) -> (String, String) {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let mut der = params.self_signed(&key).unwrap().der().to_vec();
+        let (_, parsed) = x509_parser::parse_x509_certificate(&der).unwrap();
+        let mut signed = parsed.tbs_certificate.as_ref().to_vec();
+        let start = der.windows(signed.len()).position(|bytes| bytes == signed);
+        let start = start.unwrap();
+        for at in 0..=signed.len() - stand_in.len() {
+            if signed[at..].starts_with(stand_in) {
+                signed[at..at + oid.len()].copy_from_slice(oid);
+            }
+        }
+        der[start..start + signed.len()].copy_from_slice(&signed);
+        // The signature of an Ed25519 key is the last 64 bytes.
+        let signature = key.sign(&signed).unwrap();
+        let end = der.len() - signature.len();
+        der[end..].copy_from_slice(&signature);
+        (pem("CERTIFICATE", &der), key.serialize_pem())
     }
 
     /// A CA of the name: its certificate and its key, in PEM. It ends in the
@@ -310,10 +459,19 @@ pub(crate) mod tests {
 
     #[test]
     fn the_key_of_a_question_is_the_spki_of_a_p256_key_and_nothing_else() {
+        let refused =
+            Some("the key of the TLS client is not the SubjectPublicKeyInfo of a P-256 key");
         let (_, spki) = client_key();
-        let der = spki_der(&spki).unwrap();
+        let ClientKey(der) = spki_der(&spki).unwrap();
         assert_eq!(der.len(), 91);
         assert_eq!(hex(&der), spki);
+        // One other bit in each byte of the head and in the mark of the
+        // point.
+        for at in 0..=P256_SPKI_HEAD.len() {
+            let mut other = der.clone();
+            other[at] ^= 0x01;
+            assert_eq!(spki_der(&hex(&other)).err(), refused, "{at}");
+        }
 
         let other_curve = hex(&KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
             .unwrap()
@@ -326,7 +484,7 @@ pub(crate) mod tests {
         // The same key with the OID of another curve (secp256k1 has 5 bytes,
         // so the length changes: here the last byte of the OID only).
         let other_oid = format!("{}08{}", &spki[..44], &spki[46..]);
-        for refused in [
+        for other in [
             "",
             &spki[2..],
             &format!("{spki}00"),
@@ -338,47 +496,143 @@ pub(crate) mod tests {
             &compressed,
             &other_oid,
         ] {
-            assert!(spki_der(refused).is_err(), "{refused}");
+            assert_eq!(spki_der(other).err(), refused, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_key_of_a_question_is_a_point_of_the_curve() {
+        let ClientKey(good) = spki_der(&client_key().1).unwrap();
+        let point =
+            |coordinates: [u8; 64]| [&good[..=P256_SPKI_HEAD.len()], &coordinates[..]].concat();
+        // A good key with one other bit in a coordinate.
+        let mut near = good.clone();
+        near[P256_SPKI_LEN - 1] ^= 0x01;
+        for refused in [point([0x00; 64]), point([0xff; 64]), near] {
+            assert_eq!(
+                spki_der(&hex(&refused)).err(),
+                Some("the key is not a point of P-256")
+            );
         }
     }
 
     #[test]
     fn a_leaf_is_a_client_certificate_of_the_ca_of_the_agents_for_the_key_of_the_question() {
-        let (ca_certificate, ca_key) = ca("agents");
+        // A CA with a P-256 key and a name of more than a CN.
+        let mut params = ca_params("agents");
+        params.distinguished_name = name(&[
+            (DnType::OrganizationName, "example"),
+            (DnType::OrganizationalUnitName, "sandboxes"),
+            (DnType::CommonName, "agents"),
+        ]);
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let (ca_certificate, ca_key) = signed_with(params, &ca_key);
         let (other_ca, _) = ca("front");
         let issuer = Issuer::new(&ca_certificate, &ca_key).unwrap();
         let (_, spki) = client_key();
-        let der = spki_der(&spki).unwrap();
-        let leaf = issuer.sign(&der).unwrap();
+        let key = spki_der(&spki).unwrap();
+        let leaf = issuer.sign(&key).unwrap();
 
         // The chain and the use: a client of this CA and of no other one.
         verify_client(&ca_certificate, &leaf.pem).unwrap();
         assert!(verify_client(&other_ca, &leaf.pem).is_err());
-        // The key is the one of the question, byte for byte.
         let certificate = CertificateDer::from_pem_slice(leaf.pem.as_bytes()).unwrap();
-        assert!(certificate.windows(der.len()).any(|bytes| bytes == der));
         assert_eq!(leaf.sha256, hex(&Sha256::digest(&certificate)));
         assert_eq!(leaf.sha256.len(), 64);
 
         let (_, parsed) = x509_parser::parse_x509_certificate(&certificate).unwrap();
-        assert_eq!(parsed.public_key().raw, der);
-        let usage = parsed.extended_key_usage().unwrap().unwrap().value;
-        assert!(usage.client_auth && !usage.server_auth && !usage.any);
-        assert!(!parsed.is_ca());
+        // The key is the one of the question, byte for byte.
+        assert_eq!(parsed.public_key().raw, key.0);
+        // The name of each agent.
+        assert_eq!(parsed.subject().to_string(), "CN=openshell-substrate-agent");
+        // The extensions, each one with its OID, its critical mark and its
+        // DER, and no other one: no basic constraints and no other name.
+        let ca_der = CertificateDer::from_pem_slice(ca_certificate.as_bytes()).unwrap();
+        let (_, ca_parsed) = x509_parser::parse_x509_certificate(&ca_der).unwrap();
+        let key_id = ca_parsed
+            .extensions()
+            .iter()
+            .find_map(|extension| match extension.parsed_extension() {
+                ParsedExtension::SubjectKeyIdentifier(id) => Some(id.0),
+                _ => None,
+            })
+            .unwrap();
+        let authority = [&[0x30, 0x16, 0x80, 0x14], key_id].concat();
+        let mut extensions: Vec<(String, bool, &[u8])> = parsed
+            .extensions()
+            .iter()
+            .map(|extension| {
+                let oid = extension.oid.to_id_string();
+                (oid, extension.critical, extension.value)
+            })
+            .collect();
+        extensions.sort();
+        assert_eq!(
+            extensions,
+            [
+                // The key usage: digitalSignature only.
+                ("2.5.29.15".to_string(), true, &[0x03, 0x02, 0x07, 0x80][..]),
+                // The authority key identifier: the key identifier of the CA.
+                ("2.5.29.35".to_string(), false, &authority[..]),
+                // The extended key usage: clientAuth only.
+                (
+                    "2.5.29.37".to_string(),
+                    false,
+                    &[
+                        0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02
+                    ][..]
+                ),
+            ]
+        );
         // It is valid from five minutes before the clock of the driver to
         // the end of the CA.
         let now = seconds(SystemTime::now());
         let (from, to) = validity(&leaf.pem);
         assert!((now - 310..=now - 290).contains(&from), "{from} {now}");
         assert_eq!(to, validity(&ca_certificate).1);
+    }
 
-        // Each certificate has its own serial number.
-        let again = issuer.sign(&der).unwrap();
-        assert_ne!(again.sha256, leaf.sha256);
-        let again = CertificateDer::from_pem_slice(again.pem.as_bytes()).unwrap();
-        let (_, again) = x509_parser::parse_x509_certificate(&again).unwrap();
-        assert_ne!(again.raw_serial(), parsed.raw_serial());
-        assert_eq!(parsed.raw_serial().len(), 16);
+    #[test]
+    fn the_serial_number_of_a_leaf_is_a_positive_number_of_16_random_bytes() {
+        let (certificate, key) = ca("agents");
+        let issuer = Issuer::new(&certificate, &key).unwrap();
+        let key = spki_der(&client_key().1).unwrap();
+        let serials: Vec<Vec<u8>> = (0..32)
+            .map(|_| {
+                let leaf = issuer.sign(&key).unwrap();
+                let der = CertificateDer::from_pem_slice(leaf.pem.as_bytes()).unwrap();
+                let (_, parsed) = x509_parser::parse_x509_certificate(&der).unwrap();
+                parsed.raw_serial().to_vec()
+            })
+            .collect();
+        for serial in &serials {
+            assert_eq!(serial.len(), 16, "{serial:02x?}");
+            // The first bit is 0 for a positive number, and the next one is
+            // 1 for a number of 16 bytes.
+            assert_eq!(serial[0] & 0xc0, 0x40, "{serial:02x?}");
+        }
+        // No byte has one value in all the serial numbers.
+        for at in 0..16 {
+            let first = serials[0][at];
+            assert!(serials.iter().any(|serial| serial[at] != first), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_ca_with_a_key_of_each_kind_signs_a_leaf() {
+        let keys = [
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256),
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384),
+            KeyPair::generate_for(&rcgen::PKCS_ED25519),
+            KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, RsaKeySize::_2048),
+        ];
+        let client = spki_der(&client_key().1).unwrap();
+        for key in keys {
+            let (certificate, key) = signed_with(ca_params("agents"), &key.unwrap());
+            let issuer = Issuer::new(&certificate, &key).unwrap();
+            let leaf = issuer.sign(&client).unwrap();
+            verify_client(&certificate, &leaf.pem).unwrap();
+        }
     }
 
     #[test]
@@ -386,7 +640,7 @@ pub(crate) mod tests {
         let (certificate, key) = ca("agents");
         assert!(Issuer::new(&certificate, &key).is_ok());
         let err = Issuer::new(&certificate, "no key").err().unwrap();
-        assert!(err.starts_with("the key: "), "{err}");
+        assert_eq!(err, NO_KEY);
         let err = Issuer::new("no certificate", &key).err().unwrap();
         assert!(err.starts_with("the certificate: "), "{err}");
         // The key of another CA of the same name.
@@ -395,6 +649,51 @@ pub(crate) mod tests {
             Issuer::new(&certificate, &other_key).err().unwrap(),
             "the key: it is not the key of the certificate"
         );
+    }
+
+    #[test]
+    fn an_error_of_the_load_has_no_text_of_the_key_file() {
+        let p256 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ed25519 = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        // The curve P-256, as the EC PARAMETERS block names it.
+        let parameters = pem(
+            "EC PARAMETERS",
+            &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
+        );
+        // Each key file with the key that it has.
+        let files = [
+            ("PKCS#8 P-256", &p256, p256.serialize_pem()),
+            ("SEC1 P-256", &p256, sec1(&p256)),
+            ("PKCS#8 Ed25519", &ed25519, ed25519.serialize_pem()),
+        ];
+        for (kind, key, file) in files {
+            let certificate = ca_params("agents").self_signed(key).unwrap().pem();
+            assert!(Issuer::new(&certificate, &file).is_ok(), "{kind}");
+            let lines: Vec<&str> = file.lines().collect();
+            let (first, body) = (lines[0], &lines[1..lines.len() - 1]);
+            let broken = [
+                (
+                    "an empty line in the body",
+                    file.replacen(body[0], &format!("{}\n", body[0]), 1),
+                ),
+                ("the first half", file[..file.len() / 2].to_string()),
+                (
+                    "the end of another block",
+                    format!("{first}\n{}\n-----END CERTIFICATE-----\n", body.join("\n")),
+                ),
+                ("the parameters first", format!("{parameters}{file}")),
+            ];
+            for (form, broken) in broken {
+                let err = Issuer::new(&certificate, &broken).err().unwrap();
+                // No 12 characters of a line of the body.
+                let leak = |line: &&str| {
+                    let mut runs = line.as_bytes().windows(12);
+                    runs.any(|run| err.contains(std::str::from_utf8(run).unwrap()))
+                };
+                assert!(!body.iter().any(leak), "{kind}, {form}");
+                assert_eq!(err, NO_KEY, "{kind}, {form}");
+            }
+        }
     }
 
     #[test]
@@ -435,11 +734,14 @@ pub(crate) mod tests {
             }),
             refused("its key usage does not parse")
         );
-        // The basic constraints of a CA, two times.
+        // The basic constraints of a CA, two times. The proof refuses this
+        // CA too, and this is not its text.
         let twice = load(|params| {
             params.custom_extensions = extension(&[2, 5, 29, 19], &[0x30, 3, 1, 1, 0xff]);
         });
-        assert!(twice.unwrap().starts_with("the certificate: "));
+        let twice = twice.unwrap();
+        assert!(twice.starts_with("the certificate: "), "{twice}");
+        assert!(!twice.contains("TLS client certificate"), "{twice}");
 
         // A CA with no key usage, as openssl makes one from `CA:TRUE` only.
         let mut params = ca_params("agents");
@@ -454,12 +756,75 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_issuer_is_a_ca_whose_certificates_the_front_takes() {
+        // What the load says, with the reason of the check at its end.
+        let refused = |(certificate, key): (String, String), reason: &str| {
+            let err = Issuer::new(&certificate, &key).err().unwrap();
+            let text = "the certificate: a certificate that it signs does not pass the check \
+                        of a TLS client certificate: ";
+            assert!(err.starts_with(text), "{err}");
+            assert!(err[text.len()..].contains(reason), "{err}");
+        };
+        let subject = |certificate: &str| {
+            let der = CertificateDer::from_pem_slice(certificate.as_bytes()).unwrap();
+            let (_, parsed) = x509_parser::parse_x509_certificate(&der).unwrap();
+            parsed.subject().to_string()
+        };
+
+        // A name with the type OU two times. rcgen has one attribute of a
+        // type in a name, so the second one has its type as a custom one.
+        let mut params = ca_params("agents");
+        params.distinguished_name = name(&[
+            (DnType::OrganizationName, "example"),
+            (DnType::OrganizationalUnitName, "one"),
+            (DnType::CustomDnType(vec![2, 5, 4, 11]), "two"),
+            (DnType::CommonName, "agents"),
+        ]);
+        let ca = signed(params);
+        assert_eq!(subject(&ca.0), "O=example, OU=one, OU=two, CN=agents");
+        refused(ca, "UnknownIssuer");
+
+        // A name with the type DC two times. The second one stands in with
+        // the next OID, which differs in its last byte.
+        let dc = |last: u64| DnType::CustomDnType(vec![0, 9, 2342, 19_200_300, 100, 1, last]);
+        let mut params = ca_params("agents");
+        params.distinguished_name = name(&[
+            (dc(25), "example"),
+            (dc(26), "com"),
+            (DnType::CommonName, "agents"),
+        ]);
+        let oid = [0x09, 0x92, 0x26, 0x89, 0x93, 0xf2, 0x2c, 0x64, 0x01, 0x19];
+        let stand_in = [&oid[..9], &[0x1a]].concat();
+        let ca = ca_with_type(params, &stand_in, &oid);
+        assert_eq!(subject(&ca.0), "DC=example, DC=com, CN=agents");
+        refused(ca, "UnknownIssuer");
+
+        // A name constraint on the directory name, which permits the name
+        // of each agent, and one on the DNS name.
+        let constrained = |subtree: GeneralSubtree| {
+            let mut params = ca_params("agents");
+            params.name_constraints = Some(NameConstraints {
+                permitted_subtrees: vec![subtree],
+                excluded_subtrees: Vec::new(),
+            });
+            signed(params)
+        };
+        let directory = name(&[(DnType::CommonName, "openshell-substrate-agent")]);
+        refused(
+            constrained(GeneralSubtree::DirectoryName(directory)),
+            "NameConstraintViolation",
+        );
+        let (certificate, key) = constrained(GeneralSubtree::DnsName("example.com".to_string()));
+        assert!(Issuer::new(&certificate, &key).is_ok());
+    }
+
+    #[test]
     fn a_leaf_ends_when_its_ca_ends() {
         let (certificate, key) = ca_until(end());
         let now = end() - 30 * DAY;
         let issuer = Issuer::new(&certificate, &key).unwrap();
-        let der = spki_der(&client_key().1).unwrap();
-        let leaf = issuer.sign_at(&der, now).unwrap();
+        let key = spki_der(&client_key().1).unwrap();
+        let leaf = issuer.sign_at(&key, now).unwrap();
 
         assert_eq!(validity(&certificate).1, seconds(end()));
         assert_eq!(validity(&leaf.pem), (seconds(now) - 300, seconds(end())));
@@ -476,19 +841,19 @@ pub(crate) mod tests {
     fn a_ca_that_ends_in_less_than_a_day_signs_nothing() {
         let (certificate, key) = ca_until(end());
         let issuer = Issuer::new(&certificate, &key).unwrap();
-        let der = spki_der(&client_key().1).unwrap();
+        let key = spki_der(&client_key().1).unwrap();
         // A day to the end, to the second.
         assert_eq!(issuer.check_at(end() - DAY), Ok(()));
-        assert!(issuer.sign_at(&der, end() - DAY).is_ok());
+        assert!(issuer.sign_at(&key, end() - DAY).is_ok());
         for now in [end() - DAY + SECOND, end(), end() + 30 * DAY] {
             assert_eq!(issuer.check_at(now), Err(refusal(END_TEXT)));
-            assert_eq!(issuer.sign_at(&der, now), Err(refusal(END_TEXT)));
+            assert_eq!(issuer.sign_at(&key, now), Err(refusal(END_TEXT)));
         }
     }
 
     #[test]
     fn a_ca_near_its_end_or_after_it_loads_and_signs_nothing() {
-        let der = spki_der(&client_key().1).unwrap();
+        let key = spki_der(&client_key().1).unwrap();
         // The clock of the driver.
         let now = SystemTime::now();
         let load = |end: SystemTime| {
@@ -497,10 +862,17 @@ pub(crate) mod tests {
         };
         let issuer = load(now + DAY + HOUR);
         assert_eq!(issuer.check(), Ok(()));
-        assert!(issuer.sign(&der).is_ok());
-        for end in [now + DAY - HOUR, now - HOUR] {
+        assert!(issuer.sign(&key).is_ok());
+        // In its last day, an hour and a year after its end, and with an
+        // end before the dates of the proof.
+        for end in [
+            now + DAY - HOUR,
+            now - HOUR,
+            now - 365 * DAY,
+            UNIX_EPOCH + DAY,
+        ] {
             let issuer = load(end);
-            for refused in [issuer.check().unwrap_err(), issuer.sign(&der).unwrap_err()] {
+            for refused in [issuer.check().unwrap_err(), issuer.sign(&key).unwrap_err()] {
                 assert!(
                     refused.starts_with("the certificate of the CA is valid until "),
                     "{refused}"
@@ -511,5 +883,14 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_ca_that_is_not_valid_yet_loads() {
+        let mut params = ca_params("agents");
+        params.not_before = date(SystemTime::now() + DAY).unwrap();
+        let (certificate, key) = signed(params);
+        let issuer = Issuer::new(&certificate, &key).unwrap();
+        assert_eq!(issuer.check(), Ok(()));
     }
 }
