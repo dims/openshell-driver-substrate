@@ -47,7 +47,7 @@ flowchart TB
 
   cli["openshell CLI"]
   kate["kubectl-ate"]
-  gw["openshell-gateway<br/>stock, v0.1.12"]
+  gw["OpenShell gateway<br/>v0.1.12, built here"]
   drv["openshell-driver-substrate<br/>this repository"]
   api["ate-api-server"]
   worker["worker pod<br/>ateworker-microvm"]
@@ -250,6 +250,15 @@ Its tests start the binary against a driver that the test plays. One of them
 reads the kernel's table of listeners and runs on Linux only. One test of the
 root workspace builds the agent and runs it against the driver's endpoint
 (`src/endpoint.rs`).
+
+The gateway that links the driver is a workspace of its own too, with
+OpenShell's lock file. These two need no Z3. The build of the binary needs
+cmake and `--features vendored-z3`, and `gateway-up.sh` runs it:
+
+```sh
+cargo fmt --manifest-path gateway/Cargo.toml --all -- --check
+cargo clippy --manifest-path gateway/Cargo.toml --all-targets -- -D warnings
+```
 
 Needs rustc ≥ 1.95 (OpenShell's floor). The cluster tests are
 `harness/scripts/gateway-test.sh`, `soak.sh`, `pool-test.sh`, `image-test.sh`

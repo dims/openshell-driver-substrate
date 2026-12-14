@@ -3,8 +3,8 @@
 
 //! Standalone binary serving `openshell.compute.v1.ComputeDriver` over a
 //! Unix socket. Point an unmodified OpenShell gateway at the socket (the
-//! same out-of-process pattern its in-tree Docker/Podman/Kubernetes
-//! drivers use) to hand it Substrate as a compute backend.
+//! same out-of-process pattern its in-tree Docker, Podman and VM drivers
+//! use) to hand it Substrate as a compute backend.
 
 use std::path::PathBuf;
 

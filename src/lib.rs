@@ -7,10 +7,9 @@
 //! `ateapi.Control`: an OpenShell sandbox is a Substrate `Actor`, created
 //! against a content-addressed, auto-synthesized `ActorTemplate` (see
 //! `shape.rs`). `create`/`start` -> `CreateActor`+`ResumeActor`, `stop` ->
-//! `SuspendActor`, `delete` -> `DeleteActor`. The driver runs as its own
-//! out-of-process binary (`main.rs`) speaking the same `ComputeDriverServer`
-//! protocol as OpenShell's in-tree Docker/Podman/Kubernetes drivers, so
-//! wiring it in is gateway configuration, not a source change.
+//! `SuspendActor`, `delete` -> `DeleteActor`. The driver runs linked into
+//! OpenShell's gateway (`gateway/`), or as its own binary (`main.rs`) that
+//! serves `ComputeDriverServer` over a socket to a stock gateway.
 
 pub use driver::SubstrateComputeDriver;
 pub use substrate::{ActorReader, ActorWriter, ApiControl};

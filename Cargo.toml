@@ -23,8 +23,9 @@ members = ["wire"]
 # Genuine upstream OpenShell, unmodified, pinned by rev: the compute-driver
 # proto types, driver_utils, resource_admission, extension_protocol and the
 # launch authentication (jwt). No default features: they add telemetry and an
-# HTTP client nothing here uses. The driver registers out of process
-# (ComputeDriverServer over a socket), so no gateway code or fork is needed.
+# HTTP client nothing here uses. No fork is needed: gateway/ links the driver
+# into OpenShell's gateway crates, and the binary of this crate registers out
+# of process (ComputeDriverServer over a socket).
 openshell-core = { git = "https://github.com/ai-openshell/openshell", rev = "2b9b535669d7348d109ca3193a8114eb30d53435", default-features = false, features = ["jwt"] }
 # The boundary and descriptor types that a launch is made of.
 openshell-sandbox-backend = { git = "https://github.com/ai-openshell/openshell", rev = "2b9b535669d7348d109ca3193a8114eb30d53435" }

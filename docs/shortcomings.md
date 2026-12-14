@@ -623,6 +623,9 @@ needs a change upstream and what to fix first here.
    builds the agent and runs it against the endpoint over TLS, with no
    egress between them), the agent's own tests,
    fmt, clippy, shellcheck and `py_compile` (`.github/workflows/ci.yml`).
+   The tests run with the lock file of the root workspace. The linked
+   gateway has OpenShell's lock file (`gateway/Cargo.lock`), and CI only
+   formats and lints that crate: the harness alone builds and runs it.
 2. **Untested in the repository:** the verifier's later fetches of the key
    set (for an unknown key after 10 s, for any key after 300 s), and the
    agent as process 1 of a real container: the drop

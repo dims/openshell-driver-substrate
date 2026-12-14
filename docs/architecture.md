@@ -164,6 +164,7 @@ The modules, each with one job. A module of rules does no I/O:
 | `substrate` | The `Control` client: `ActorReader` and `ActorWriter` | Effects |
 | `registry` | The gateway's name for each sandbox and its workspace, on disk | Effects |
 | `driver` | The `ComputeDriver` service | Effects |
+| `startup` | The start from the configuration file: the listener of the endpoint, the driver, the registry entries of actors that are gone | Effects |
 | `watch` | The poll loop, which holds `ActorReader` only, and the notices of the driver and the endpoint to it | Effects |
 
 `wire/` is a crate of its own: the messages between the driver and the agent,

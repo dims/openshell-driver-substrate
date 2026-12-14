@@ -1,7 +1,7 @@
 # Helpdesk example
 
 A Python helpdesk agent inside a real OpenShell sandbox, on a Substrate
-micro-VM actor, driven by a stock `openshell-gateway` through the driver.
+micro-VM actor, driven by OpenShell's gateway with the driver linked in.
 OpenShell's isolation holds (Landlock, seccomp-mediated egress, a policy DNS
 that answers for one host). The chat history is a Python list in process
 memory, and the `turns` count in every reply is its length: each start of

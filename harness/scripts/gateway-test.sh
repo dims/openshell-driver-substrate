@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Two sandboxes through the stock gateway, start to finish. alice: create to
+# Two sandboxes through the gateway, start to finish. alice: create to
 # Ready, the TLS of the endpoint of the agents, exec and logs, the agent's
 # egress allow-list, a chat, a suspend that
 # the gateway refuses, stop and start (the files of the sandbox stay, the
