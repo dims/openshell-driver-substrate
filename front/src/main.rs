@@ -62,6 +62,12 @@ struct Args {
     /// From the end of the TLS handshake to the reply at the client.
     #[arg(long, default_value_t = 1500)]
     open_deadline_ms: u64,
+    /// A port that says ready. An open port means that the front reached
+    /// the driver's API one time since its start, and nothing more. A
+    /// connection to it gets the close. With no address the front has no
+    /// such port.
+    #[arg(long, env = "FRONT_READY_LISTEN")]
+    ready_listen: Option<SocketAddr>,
     /// A control for a test on a cluster. The pairs of a route stay open
     /// when the driver names a greater epoch for it, and the log has a
     /// `would_close` line for each one. The environment value is `true` or
@@ -105,6 +111,7 @@ async fn serve(args: Args, log: Log) -> io::Result<ExitCode> {
     let config = Config {
         member_port: args.member_port,
         open_deadline: Duration::from_millis(args.open_deadline_ms),
+        ready_listen: args.ready_listen,
         #[cfg(feature = "test-control")]
         keep_older_pairs: args.keep_older_pairs,
         ..Config::default()

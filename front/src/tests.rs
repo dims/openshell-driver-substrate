@@ -27,7 +27,7 @@ use tokio_rustls::rustls::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::api::{Admit, Api, Term};
-use crate::front::{Config, Front, SweeperEnded};
+use crate::front::{Config, Fatal, Front};
 use crate::log::Log;
 use crate::preface::{self, V1, V2};
 use crate::tls;
@@ -429,7 +429,7 @@ struct World {
     /// The lines of the front's log.
     log: watch::Sender<Vec<String>>,
     stop: Option<oneshot::Sender<()>>,
-    done: JoinHandle<Result<(), SweeperEnded>>,
+    done: JoinHandle<Result<(), Fatal>>,
 }
 
 impl World {
@@ -1308,6 +1308,72 @@ async fn the_front_asks_the_driver_from_its_start_until_one_call_is_good() {
     world.driver.asked_for(&[ROUTE]).await;
     world.driver.terms_applied().await;
     assert_eq!(world.lines(&["event=driver_api"]).len(), 1);
+}
+
+/// A front with `address` for its port that says ready. Its driver answers
+/// 500 to each call for the terms, and the front has two such answers.
+async fn with_no_answer(address: SocketAddr) -> World {
+    let member = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let failing = move |config: &mut Config, driver: &Driver| {
+        config.ready_listen = Some(address);
+        driver.set_terms(500, "boot-1", 1, &[]);
+    };
+    let world = World::build(member, failing, None).await;
+    let mut asked = world.driver.asked.subscribe();
+    within(asked.wait_for(|asked| asked.len() >= 2))
+        .await
+        .unwrap();
+    world
+        .line(&["event=terms", "result=error", "misses=2 "])
+        .await;
+    world
+}
+
+#[tokio::test]
+async fn the_port_that_says_ready_opens_at_the_first_answer_of_the_driver() {
+    let world = with_no_answer("127.0.0.1:0".parse().unwrap()).await;
+    assert!(world.lines(&["event=ready"]).is_empty());
+    world.driver.set_terms(200, "boot-1", 1, &[]);
+    let opened = world.line(&["event=ready", "address="]).await;
+    let address = opened.rsplit_once("address=").unwrap().1;
+    let address: SocketAddr = address.parse().unwrap();
+    // After this line a front with no route in use says nothing.
+    world
+        .line(&["event=terms", "result=ok", "recovered_after="])
+        .await;
+    let lines = world.log.borrow().len();
+    // The front is done with the first connection when the second one has
+    // its close.
+    for _ in 0..2 {
+        let mut probe = within(TcpStream::connect(address)).await.unwrap();
+        assert!(rest(&mut probe).await.is_empty());
+    }
+    assert_eq!(world.log.borrow().len(), lines);
+    // The next answers of the driver open no port, and the port stays.
+    let _pair = world.pair(ROUTE).await;
+    world.driver.asked_for(&[ROUTE]).await;
+    world.driver.terms_applied().await;
+    assert_eq!(world.lines(&["event=ready"]).len(), 1);
+    let mut probe = within(TcpStream::connect(address)).await.unwrap();
+    assert!(rest(&mut probe).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_port_that_says_ready_and_does_not_open_is_the_end_of_the_front() {
+    // The address has a listener of the test, so the front can have none.
+    let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = taken.local_addr().unwrap();
+    let mut world = with_no_answer(address).await;
+    // Without an answer of the driver the front did not ask for the address.
+    assert!(world.lines(&["event=fatal"]).is_empty());
+    assert!(!world.done.is_finished());
+    world.driver.set_terms(200, "boot-1", 1, &[]);
+    assert!(within(&mut world.done).await.unwrap().is_err());
+    let fatal = world.lines(&["event=fatal"]);
+    let cause = format!("cause=\"the ready port {address}: ");
+    assert!(fatal.len() == 1 && fatal[0].contains(&cause), "{fatal:?}");
+    assert!(world.lines(&["event=ready"]).is_empty());
+    assert!(TcpStream::connect(world.front).await.is_err());
 }
 
 /// The side of a pair that ends first.

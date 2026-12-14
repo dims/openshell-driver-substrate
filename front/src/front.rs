@@ -16,7 +16,7 @@ use std::time::Duration;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, sleep_until, timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
@@ -60,6 +60,12 @@ pub struct Config {
     /// for one client certificate.
     pub max_opens: usize,
     pub max_opens_per_leaf: usize,
+    /// The address of the port that says ready. An open port means that the
+    /// front reached the driver's API one time since its start, and nothing
+    /// more: it opens at the first answer to a call for the terms and stays
+    /// open until the front ends. A connection to it gets the close and no
+    /// line of the log. With no address the front has no such port.
+    pub ready_listen: Option<SocketAddr>,
     /// A control for a test on a cluster. The pairs of a route stay open
     /// when the driver names a greater epoch for it, and the log has a
     /// `would_close` line for each one.
@@ -78,6 +84,7 @@ impl Default for Config {
             max_handshakes: 256,
             max_opens: 64,
             max_opens_per_leaf: 4,
+            ready_listen: None,
             #[cfg(feature = "test-control")]
             keep_older_pairs: false,
         }
@@ -92,12 +99,15 @@ pub struct Front {
     table: Mutex<Table>,
     handshakes: Arc<Semaphore>,
     opens: Arc<Semaphore>,
+    /// The driver answered a call for the terms.
+    reached: Notify,
 }
 
-/// The task that asks for the terms ended, so the front stopped. The log
-/// has the line.
+/// The front stopped and it was not the shutdown: the task that asks for
+/// the terms ended, or the port that says ready did not open. The log has
+/// the line.
 #[derive(Debug)]
-pub struct SweeperEnded;
+pub struct Fatal;
 
 /// Why a connection got no pair.
 enum Refused {
@@ -259,6 +269,7 @@ impl Front {
             acceptor: TlsAcceptor::from(tls),
             api,
             log,
+            reached: Notify::new(),
         })
     }
 
@@ -271,7 +282,7 @@ impl Front {
         self: Arc<Self>,
         listener: TcpListener,
         shutdown: impl Future<Output = ()>,
-    ) -> Result<(), SweeperEnded> {
+    ) -> Result<(), Fatal> {
         let sweeper = self.clone().sweep();
         self.serve(listener, shutdown, sweeper).await
     }
@@ -284,17 +295,45 @@ impl Front {
         listener: TcpListener,
         shutdown: impl Future<Output = ()>,
         sweeper: impl Future<Output = ()> + Send + 'static,
-    ) -> Result<(), SweeperEnded> {
+    ) -> Result<(), Fatal> {
         let mut sweeper = tokio::spawn(sweeper);
         let mut connections = JoinSet::new();
         let mut next = 0_u64;
+        // The port that says ready. It opens one time.
+        let mut ready = None;
         tokio::pin!(shutdown);
         let ended = loop {
             tokio::select! {
                 () = &mut shutdown => break Ok(()),
                 _ = &mut sweeper => {
                     self.log.line("fatal").kv("cause", "the sweeper ended").emit();
-                    break Err(SweeperEnded);
+                    break Err(Fatal);
+                }
+                () = self.reached.notified(), if ready.is_none() => {
+                    if let Some(address) = self.config.ready_listen {
+                        match open(address).await {
+                            Ok((listener, bound)) => {
+                                self.log.line("ready").kv("address", bound).emit();
+                                ready = Some(listener);
+                            }
+                            Err(error) => {
+                                let cause = format!("the ready port {address}: {error}");
+                                self.log.line("fatal").kv("cause", cause).emit();
+                                break Err(Fatal);
+                            }
+                        }
+                    }
+                }
+                // The close is the answer, with no line of the log. This arm
+                // is the only user of the port, so the port has no task that
+                // can end before the front. An error can pass, as the one of
+                // the listener below.
+                accepted = accept(ready.as_ref()) => {
+                    if let Err(error) = accepted {
+                        let line = self.log.line("accept_failed").kv("port", "ready");
+                        line.kv("cause", error).emit();
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                 }
                 accepted = listener.accept() => match accepted {
                     Ok((tcp, peer)) => {
@@ -321,6 +360,7 @@ impl Front {
             }
         };
         drop(listener);
+        drop(ready);
         sweeper.abort();
         let pairs = self.table().close_all();
         self.log.line("shutdown").kv("pairs", pairs).emit();
@@ -599,6 +639,7 @@ impl Front {
                 reached = true;
                 let line = self.log.line("driver_api").kv("result", "ok");
                 line.kv("ms", ms(called)).emit();
+                self.reached.notify_one();
             }
             let recovered = std::mem::take(&mut misses);
             good = Instant::now();
@@ -626,6 +667,22 @@ impl Front {
 
 fn ms(since: Instant) -> u128 {
     since.elapsed().as_millis()
+}
+
+/// The listener of the port that says ready, and the address that it has.
+async fn open(address: SocketAddr) -> io::Result<(TcpListener, SocketAddr)> {
+    let listener = TcpListener::bind(address).await?;
+    let bound = listener.local_addr()?;
+    Ok((listener, bound))
+}
+
+/// The next connection to the port that says ready. A port that is not open
+/// has none.
+async fn accept(ready: Option<&TcpListener>) -> io::Result<(TcpStream, SocketAddr)> {
+    match ready {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// No delay of small writes, and keepalive with the times that a member
