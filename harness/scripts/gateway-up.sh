@@ -52,6 +52,8 @@ OPENSHELL_VERSION=${OPENSHELL_VERSION:-$OPENSHELL_REV}
 OPENSHELL_REGISTRY=${OPENSHELL_REGISTRY:-quay.io/ai-openshell}
 export GATEWAY_PORT=17670 GATEWAY_HEALTH_PORT=17671 LAUNCH_PORT=17790 LAUNCH_AUDIENCE=openshell-driver-substrate
 export GATEWAY_HOST=openshell-gateway.${ATESPACE}.svc.cluster.local LAUNCH_HOST=openshell-driver.${ATESPACE}.svc.cluster.local
+# The port where the driver answers the front.
+export FRONT_API_PORT=8444
 export MODEL_HOST=${MODEL_HOST:-ollama.${ATESPACE}.svc.cluster.local} MODEL_PORT=${MODEL_PORT:-11434}
 export LARGEST_MEMORY=${LARGEST_MEMORY:-1Gi}
 export EGRESS_FROM_POLICY=${EGRESS_FROM_POLICY:-false}

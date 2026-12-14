@@ -1,9 +1,11 @@
 # One member of the gateway's supervisor pool: OpenShell's supervisor image,
 # unchanged, in shared mode, with the arguments and security context of
 # OpenShell's chart. It dials the gateway with the token that the gateway
-# writes to the Secret. It has no Kubernetes credential, and its NetworkPolicy
-# admits no ingress. gateway-up.sh makes the namespace and its copy of the
-# gateway's CA. The namespace is fixed: one gateway for each cluster.
+# writes to the Secret. It has no Kubernetes credential. Only the front
+# connects to it, on its runtime port: a policy of front.yaml.tmpl adds that
+# to no-ingress. The egress policies of the namespace are here, for the
+# members and for the front. gateway-up.sh makes the namespace and its copy
+# of the gateway's CA. The namespace is fixed: one gateway for each cluster.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -44,6 +46,130 @@ metadata:
 spec:
   podSelector: {}
   policyTypes: ["Ingress"]
+---
+# No pod of the namespace opens a connection, but for what the two policies
+# after this one allow.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: no-egress
+  namespace: openshell-supervisor
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+---
+# A member is the proxy of each workload, so it dials their destinations:
+# public addresses by TCP, and the model endpoint of the harness (the port
+# of its pod). It also dials the gateway and the cluster DNS. The excepted
+# blocks are IANA's special-purpose IPv4 ranges: no address of the cluster,
+# of a node or of a private network is left. A cluster with a pod, Service
+# or node range outside them needs its range here.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: supervisor-egress
+  namespace: openshell-supervisor
+spec:
+  podSelector:
+    matchLabels:
+      app: openshell-supervisor
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ${ATESPACE}
+          podSelector:
+            matchLabels:
+              app: openshell-gateway
+      ports:
+        - protocol: TCP
+          port: ${GATEWAY_PORT}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ${ATESPACE}
+          podSelector:
+            matchLabels:
+              app: ollama
+      ports:
+        - protocol: TCP
+          port: 11434
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.0.0.0/24
+              - 192.0.2.0/24
+              - 192.88.99.0/24
+              - 192.168.0.0/16
+              - 198.18.0.0/15
+              - 198.51.100.0/24
+              - 203.0.113.0/24
+              - 224.0.0.0/3
+      ports:
+        - protocol: TCP
+---
+# The front dials the cluster DNS, the driver's API for it, and the runtime
+# port of the members.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: front-egress
+  namespace: openshell-supervisor
+spec:
+  podSelector:
+    matchLabels:
+      app: openshell-front
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ${ATESPACE}
+          podSelector:
+            matchLabels:
+              app: openshell-gateway
+      ports:
+        - protocol: TCP
+          port: ${FRONT_API_PORT}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: openshell-supervisor
+      ports:
+        - protocol: TCP
+          port: 5500
 ---
 apiVersion: apps/v1
 kind: Deployment

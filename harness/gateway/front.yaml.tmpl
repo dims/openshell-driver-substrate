@@ -1,0 +1,160 @@
+# The front of the supervisor pool for actors. The relay of an actor reaches
+# it through Substrate's egress, by its Service name. It ends the outer mTLS,
+# asks the driver whether the client's certificate may have the route, and
+# splices the connection to the runtime port of the member that owns the
+# route. gateway-up.sh makes the namespace, the two Secrets and the ConfigMap
+# before front-up.sh applies this file. The policy no-ingress of the
+# namespace stays: the two policies here add to it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: openshell-front
+  namespace: openshell-supervisor
+spec:
+  selector:
+    app: openshell-front
+  ports:
+    - name: tls
+      port: 8443
+      targetPort: 8443
+---
+# Only Substrate's egress reaches the front.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: front-from-egress
+  namespace: openshell-supervisor
+spec:
+  podSelector:
+    matchLabels:
+      app: openshell-front
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+      ports:
+        - protocol: TCP
+          port: 8443
+---
+# Only the front reaches the runtime port of a member.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: supervisor-from-front
+  namespace: openshell-supervisor
+spec:
+  podSelector:
+    matchLabels:
+      app: openshell-supervisor
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: openshell-front
+      ports:
+        - protocol: TCP
+          port: 5500
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openshell-front
+  namespace: openshell-supervisor
+spec:
+  replicas: 1
+  # A front that cannot read a certificate exits at its start. A pod counts
+  # only after this time, so the rollout wait fails on such a front.
+  minReadySeconds: 5
+  selector:
+    matchLabels:
+      app: openshell-front
+  template:
+    metadata:
+      labels:
+        app: openshell-front
+      # A new value at each run of front-up.sh: one rollout for a run, and
+      # the pod of the run has a mark.
+      annotations:
+        openshell-front/run: "${FRONT_RUN}"
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # The driver's name is complete: no lookup through the search list first.
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "1"
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: front
+          image: ${FRONT_IMAGE}
+          args:
+            - --listen=0.0.0.0:8443
+            - --tls-cert=/etc/openshell-front/tls/tls.crt
+            - --tls-key=/etc/openshell-front/tls/tls.key
+            - --client-ca=/etc/openshell-front/trust/agent-client-ca.crt
+            - --driver-api=${DRIVER_FRONT_API}
+            - --driver-ca=/etc/openshell-front/trust/driver-ca.crt
+            - --driver-cert=/etc/openshell-front/client/tls.crt
+            - --driver-key=/etc/openshell-front/client/tls.key
+            - --member-port=5500
+            - --ready-listen=0.0.0.0:8081
+          ports:
+            - name: tls
+              containerPort: 8443
+            - name: ready
+              containerPort: 8081
+          # Ready means that the front reached the driver's API one time
+          # since its start, and nothing more: the front opens this port at
+          # the first answer and keeps it open. It is a port of the container
+          # only, so the Service does not have it. A probe adds no line to
+          # the front's log.
+          readinessProbe:
+            tcpSocket:
+              port: ready
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          # No CPU limit: a throttled front delays each open.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/openshell-front/tls
+              readOnly: true
+            - name: client
+              mountPath: /etc/openshell-front/client
+              readOnly: true
+            - name: trust
+              mountPath: /etc/openshell-front/trust
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: openshell-front-tls
+            defaultMode: 0440
+        - name: client
+          secret:
+            secretName: openshell-front-client
+            defaultMode: 0440
+        - name: trust
+          configMap:
+            name: openshell-front-trust
