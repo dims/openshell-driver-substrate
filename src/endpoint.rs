@@ -132,8 +132,10 @@ impl Listener {
         tokio::spawn(async move {
             loop {
                 let (stream, peer) = tokio::select! {
-                    connection = axum::serve::Listener::accept(&mut listener) => connection,
+                    // When both are ready, no handshake starts.
+                    biased;
                     () = sender.closed() => return,
+                    connection = axum::serve::Listener::accept(&mut listener) => connection,
                 };
                 let (acceptor, sender) = (acceptor.clone(), sender.clone());
                 // A task for each handshake: a peer that sends nothing holds
@@ -1612,9 +1614,10 @@ pub(crate) mod tests {
         assert!(bind().is_err());
 
         drop(listener);
-        // The task ends at its next turn, and each `yield_now` gives it one.
+        // The accept task has the socket until it ends: try again.
         let free = async {
-            while bind().is_err() {
+            while let Err(err) = bind() {
+                assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse, "{err}");
                 tokio::task::yield_now().await;
             }
         };
