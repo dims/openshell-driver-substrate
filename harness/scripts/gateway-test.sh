@@ -120,25 +120,67 @@ step "the endpoint of the agents is TLS only"
 kubectl-ate get egress-policy "${ID[alice]}" -a "$ATESPACE" -o json |
   jq -e --arg host "$LAUNCH_HOST" 'any(.rules[]?; .https.hostnames == [$host] and .https.ports.numbers == [17790])' >/dev/null ||
   fail "the egress policy of alice has no https rule for the endpoint"
-# To the driver's port, not through the egress. kubectl takes a free local port.
-kubectl -n "$ATESPACE" port-forward svc/openshell-driver :17790 > "$TMP/driver-pf.log" 2>&1 & DRIVER_PF=$!
-launch_port=''
-for ((i = 0; i < 30; i++)); do
-  launch_port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) .*/\1/p' "$TMP/driver-pf.log")
-  [ -z "$launch_port" ] || break
-  sleep 1
-done
-[ -n "$launch_port" ] || fail "no port-forward to the driver"
-openssl s_client -connect "127.0.0.1:$launch_port" -servername "$LAUNCH_HOST" -CAfile "$WORK/egress-roots/ca.crt" \
+# To the driver's ports, not through the egress. kubectl takes a free local
+# port. Each call has a port-forward of its own: kubectl ends a forward when
+# one of its connections is reset, and a server that refuses a client in the
+# handshake can reset it.
+driver_forward() {  # port: the local end is $driver_port
+  local i
+  : > "$TMP/driver-pf.log"  # not the line of the forward before this one
+  kubectl -n "$ATESPACE" port-forward svc/openshell-driver ":$1" > "$TMP/driver-pf.log" 2>&1 & DRIVER_PF=$!
+  for ((i = 0; i < 30; i++)); do
+    driver_port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) .*/\1/p' "$TMP/driver-pf.log")
+    [ -z "$driver_port" ] || return 0
+    sleep 1
+  done
+  fail "no port-forward to the port $1 of the driver"
+}
+driver_unforward() { kill "$DRIVER_PF" 2>/dev/null; wait "$DRIVER_PF" 2>/dev/null; DRIVER_PF=''; }
+driver_forward 17790
+openssl s_client -connect "127.0.0.1:$driver_port" -servername "$LAUNCH_HOST" -CAfile "$WORK/egress-roots/ca.crt" \
   -verify_return_error -verify_hostname "$LAUNCH_HOST" </dev/null > "$TMP/s_client.out" 2>&1 ||
   { tail -5 "$TMP/s_client.out"; fail "the driver's certificate is not one of the launch CA for $LAUNCH_HOST"; }
-code=$(curl -s -o /dev/null -m 10 -w '%{http_code}' -X POST "http://127.0.0.1:$launch_port/v1/agent"); curl_rc=$?
+driver_unforward
+driver_forward 17790
+code=$(curl -q -s --noproxy '*' -o /dev/null -m 10 -w '%{http_code}' -X POST "http://127.0.0.1:$driver_port/v1/agent"); curl_rc=$?
+driver_unforward
 [ "$curl_rc" -ne 7 ] || fail "no connection to the driver's port"
 # A timeout shows no refusal.
 [ "$curl_rc" -ne 28 ] || fail "the driver did not close a connection with no TLS in 10 s"
 [ "$code" = 000 ] || fail "the driver answered a request with no TLS: HTTP $code"
-kill "$DRIVER_PF" 2>/dev/null; DRIVER_PF=''
 echo "an https rule, a certificate of the launch CA for $LAUNCH_HOST, no answer with no TLS (curl exit $curl_rc)"
+
+step "each port of the driver has its own router"
+# The agents' port serves the agents only, and the other port serves the
+# front only: a client with no certificate of the front gets no HTTP answer
+# there.
+driver_post() {  # port path body [curl argument]...: one request over TLS; sets $answer
+  local port=$1 path=$2 body=$3 code
+  shift 3
+  driver_forward "$port"
+  code=$(curl -q -sS --noproxy '*' -o /dev/null -m 10 -w '%{http_code}' --resolve "$LAUNCH_HOST:$driver_port:127.0.0.1" \
+    --cacert "$WORK/egress-roots/ca.crt" --tlsv1.3 -H 'content-type: application/json' -d "$body" "$@" \
+    "https://$LAUNCH_HOST:$driver_port$path" 2> "$TMP/curl.err")
+  answer="HTTP $code, curl exit $?"
+  driver_unforward
+}
+front_cert=(--cert "$WORK/gateway/pki/front-client.crt" --key "$WORK/gateway/pki/front-client.key")
+for path in /v1/terms /v1/admit; do
+  driver_post 17790 "$path" '{"routes":[]}'
+  [ "$answer" = "HTTP 404, curl exit 0" ] || fail "the agents' port has the path $path of the front: $answer"
+done
+driver_post 17790 /v1/agent '{}'
+[ "$answer" = "HTTP 401, curl exit 0" ] || fail "the agents' port answered a request with no token: $answer"
+driver_post 8444 /v1/terms '{"routes":[]}' "${front_cert[@]}"
+[ "$answer" = "HTTP 200, curl exit 0" ] || fail "the driver did not answer the front: $answer"
+driver_post 8444 /v1/agent '{}' "${front_cert[@]}"
+[ "$answer" = "HTTP 404, curl exit 0" ] || fail "the port of the front has the path of the agents: $answer"
+driver_post 8444 /v1/terms '{"routes":[]}'
+[[ $answer == "HTTP 000, curl exit "* && $answer != *"exit 0" && $answer != *"exit 7" ]] ||
+  fail "the driver answered a client with no certificate on the port of the front: $answer"
+grep -q -i -F 'alert certificate required' "$TMP/curl.err" ||
+  fail "no TLS alert 'certificate required' for a client with no certificate: $(head -n 1 "$TMP/curl.err")"
+echo "404, 404 and 401 on the agents' port; 200 and 404 for the front and no answer with no certificate on its port"
 
 step "exec and logs"
 os sandbox exec alice -- cat /etc/resolv.conf || fail exec
