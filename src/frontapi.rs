@@ -240,7 +240,7 @@ pub fn tls(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::body::Body;
     use axum::http::{Request, header};
     use openshell_supervisor_control::PoolView;
@@ -526,7 +526,7 @@ mod tests {
 
     /// The identity of a TLS client with a certificate of the CA
     /// `(certificate, key)`.
-    fn client(ca: &(String, String)) -> reqwest::Identity {
+    pub(crate) fn client(ca: &(String, String)) -> reqwest::Identity {
         let (key, spki) = client_key();
         let issuer = Issuer::new(&ca.0, &ca.1).unwrap();
         let leaf = issuer.sign(&leaf::spki_der(&spki).unwrap()).unwrap();

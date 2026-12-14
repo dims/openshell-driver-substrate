@@ -258,7 +258,8 @@ pub fn parse(text: &str) -> Result<Config, String> {
         .filter(|ip| ip.octets()[0] == 0 || ip.is_loopback() || ip.is_link_local())
     {
         return Err(format!(
-            "network.host_gateway_ip {ip}: Substrate's egress does not dial this address"
+            "network.host_gateway_ip {ip}: a member of the supervisor pool dials this address, \
+             and it is in network 0, a loopback address or a link-local address"
         ));
     }
     // A relative path would depend on where the driver was started.
@@ -520,7 +521,7 @@ pub(crate) mod tests {
                 "a host address on loopback",
                 "\"172.18.0.1\"",
                 "\"127.0.0.1\"",
-                "network.host_gateway_ip 127.0.0.1",
+                "network.host_gateway_ip 127.0.0.1: a member of the supervisor pool dials",
             ),
             (
                 "a link-local host address",
@@ -599,6 +600,12 @@ pub(crate) mod tests {
                 "front_ca_file = \"/etc",
                 "front_ca_file = \"etc",
                 "relay.front_ca_file is not an absolute path",
+            ),
+            (
+                "a relative certificate of the CA of the agents",
+                "client_ca_cert_file = \"/etc",
+                "client_ca_cert_file = \"etc",
+                "relay.client_ca_cert_file is not an absolute path",
             ),
             (
                 "a relative key of the CA of the agents",

@@ -91,6 +91,23 @@ async fn create_refuses_an_id_that_is_no_file_name_and_makes_no_actor() {
 }
 
 #[tokio::test]
+async fn create_without_its_launch_authentication_calls_nothing() {
+    let f = fixture();
+    let mut sandbox = sandbox("s1");
+    sandbox.spec.as_mut().unwrap().launch_authentication = Vec::new();
+    let request = CreateSandboxRequest {
+        sandbox: Some(sandbox),
+    };
+    let err = f
+        .driver
+        .create_sandbox(Request::new(request))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(f.fake.take_calls().is_empty());
+}
+
+#[tokio::test]
 async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_actor_of_another_template()
  {
     let f = fixture();

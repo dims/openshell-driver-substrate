@@ -22,6 +22,55 @@ fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The two listeners of the driver, each one bound and with its TLS.
+struct Listeners {
+    /// The endpoint of the agents. A client shows no certificate.
+    endpoint: endpoint::Listener,
+    /// The answers to the front of the supervisor pool. A client shows a
+    /// certificate of the CA of `relay.front_ca_file`.
+    api: endpoint::Listener,
+}
+
+/// The listeners that `config` names. Both have the certificate of the
+/// endpoint of the agents: the front verifies the driver with it.
+async fn listeners(config: &config::Config) -> Result<Listeners, Error> {
+    let (network, relay) = (&config.network, &config.relay);
+    let (certificate, certificate_key) =
+        (&network.launch_tls_cert_file, &network.launch_tls_key_file);
+    let (chain, chain_key) = (read(certificate)?, read(certificate_key)?);
+    let of_files = |e: String| {
+        format!(
+            "{}, {}: {e}",
+            certificate.display(),
+            certificate_key.display()
+        )
+    };
+    let endpoint_tls = endpoint::tls(chain.as_bytes(), chain_key.as_bytes(), &network.launch_host)
+        .map_err(of_files)?;
+    let api_tls = frontapi::tls(
+        chain.as_bytes(),
+        chain_key.as_bytes(),
+        &network.launch_host,
+        read(&relay.front_ca_file)?.as_bytes(),
+    )
+    .map_err(|e| format!("{}: {}", relay.front_ca_file.display(), of_files(e)))?;
+    let endpoint = endpoint::Listener::new(
+        tokio::net::TcpListener::bind(&network.launch_listen)
+            .await
+            .map_err(|e| format!("{}: {e}", network.launch_listen))?,
+        endpoint_tls,
+    )?;
+    tracing::info!(listen = %network.launch_listen, "serving the endpoint of the agents");
+    let api = endpoint::Listener::new(
+        tokio::net::TcpListener::bind(&relay.api_listen)
+            .await
+            .map_err(|e| format!("{}: {e}", relay.api_listen))?,
+        api_tls,
+    )?;
+    tracing::info!(listen = %relay.api_listen, "serving the front of the supervisor pool");
+    Ok(Listeners { endpoint, api })
+}
+
 /// The driver and the server of its two listeners: the endpoint of the
 /// agents, and the answers to the front of the supervisor pool. The
 /// listeners are bound and the state directory is checked against
@@ -86,7 +135,7 @@ pub async fn start(
         Front {
             host: relay.front_host.clone(),
             port: relay.front_port,
-            ca_pem: front_ca.clone(),
+            ca_pem: front_ca,
         },
     );
     let endpoint = Arc::new(endpoint::Endpoint {
@@ -98,47 +147,14 @@ pub async fn start(
         notices: notices.clone(),
         key: key.clone(),
     });
-    let (certificate, certificate_key) =
-        (&network.launch_tls_cert_file, &network.launch_tls_key_file);
-    let (chain, chain_key) = (read(certificate)?, read(certificate_key)?);
-    let of_files = |e: String| {
-        format!(
-            "{}, {}: {e}",
-            certificate.display(),
-            certificate_key.display()
-        )
-    };
-    let endpoint_tls = endpoint::tls(chain.as_bytes(), chain_key.as_bytes(), &network.launch_host)
-        .map_err(of_files)?;
-    // The front verifies the driver with the certificate of the endpoint.
-    let api_tls = frontapi::tls(
-        chain.as_bytes(),
-        chain_key.as_bytes(),
-        &network.launch_host,
-        front_ca.as_bytes(),
-    )
-    .map_err(|e| format!("{}: {}", relay.front_ca_file.display(), of_files(e)))?;
-    let endpoint_listener = endpoint::Listener::new(
-        tokio::net::TcpListener::bind(&network.launch_listen)
-            .await
-            .map_err(|e| format!("{}: {e}", network.launch_listen))?,
-        endpoint_tls,
-    )?;
-    tracing::info!(listen = %network.launch_listen, "serving the endpoint of the agents");
-    let api_listener = endpoint::Listener::new(
-        tokio::net::TcpListener::bind(&relay.api_listen)
-            .await
-            .map_err(|e| format!("{}: {e}", relay.api_listen))?,
-        api_tls,
-    )?;
-    tracing::info!(listen = %relay.api_listen, "serving the front of the supervisor pool");
+    let listeners = listeners(&config).await?;
 
     let control = ApiControl::new(&config.control)?;
     let driver =
         SubstrateComputeDriver::new(config, gateway, key, Arc::new(control), launches.clone());
     driver.recover().await;
-    let endpoint_server = axum::serve(endpoint_listener, endpoint::router(endpoint)).into_future();
-    let api_server = axum::serve(api_listener, frontapi::router(launches)).into_future();
+    let endpoint_server = axum::serve(listeners.endpoint, endpoint::router(endpoint)).into_future();
+    let api_server = axum::serve(listeners.api, frontapi::router(launches)).into_future();
     let servers = async move {
         tokio::select! {
             result = endpoint_server => result,
@@ -150,11 +166,79 @@ pub async fn start(
 
 #[cfg(test)]
 mod tests {
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+
+    use super::*;
+    use crate::frontapi::tests::client;
+    use crate::leaf::tests::ca;
+
     // A linked gateway builds its driver in a future that must be Send.
     #[test]
     fn start_is_send() {
         fn send<T: Send>(_: T) {}
         let supervision = openshell_supervisor_control::SharedSupervision::new();
         send(super::start(std::path::Path::new(""), supervision));
+    }
+
+    #[tokio::test]
+    async fn the_front_reaches_the_api_and_an_agent_reaches_the_endpoint_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        // The files of a deployment: the certificate of the endpoint, and
+        // the CA of the front and the one of the agents.
+        let (front_ca, agents_ca) = (ca("front"), ca("agents"));
+        let (certificate, key) = endpoint::tests::certificate("driver.test");
+        let mut config = config::tests::example();
+        let (network, relay) = (&mut config.network, &mut config.relay);
+        network.launch_host = "driver.test".to_string();
+        network.launch_listen = "127.0.0.1:0".to_string();
+        network.launch_tls_cert_file = file("tls.crt", &certificate);
+        network.launch_tls_key_file = file("tls.key", &key);
+        relay.api_listen = "127.0.0.1:0".to_string();
+        relay.front_ca_file = file("front-ca.crt", &front_ca.0);
+        relay.client_ca_cert_file = file("agents-ca.crt", &agents_ca.0);
+        relay.client_ca_key_file = file("agents-ca.key", &agents_ca.1);
+
+        // Each listener serves one page. Its port.
+        let listeners = listeners(&config).await.unwrap();
+        let app = || Router::new().route("/", get(async || "an answer"));
+        let serve = |listener: endpoint::Listener| {
+            let port = axum::serve::Listener::local_addr(&listener).unwrap().port();
+            tokio::spawn(async move { axum::serve(listener, app()).await.unwrap() });
+            port
+        };
+        let (endpoint, api) = (serve(listeners.endpoint), serve(listeners.api));
+        let ask = async |port: u16, identity: Option<reqwest::Identity>| {
+            let root = reqwest::Certificate::from_pem(certificate.as_bytes()).unwrap();
+            let mut client = reqwest::Client::builder()
+                .use_rustls_tls()
+                .add_root_certificate(root)
+                .resolve("driver.test", ([127, 0, 0, 1], port).into());
+            if let Some(identity) = identity {
+                client = client.identity(identity);
+            }
+            let url = format!("https://driver.test:{port}/");
+            let answer = client.build().unwrap().get(url).send().await;
+            answer
+                .map(|answer| answer.status())
+                .map_err(|e| e.to_string())
+        };
+
+        // The front, with a certificate of its CA.
+        assert_eq!(ask(api, Some(client(&front_ca))).await, Ok(StatusCode::OK));
+        // An agent, with the certificate that the driver signed for it, and
+        // a client with no certificate: no TLS handshake ends.
+        for identity in [Some(client(&agents_ca)), None] {
+            let refused = ask(api, identity).await;
+            assert!(refused.is_err(), "{refused:?}");
+        }
+        // An agent shows no certificate to the endpoint.
+        assert_eq!(ask(endpoint, None).await, Ok(StatusCode::OK));
     }
 }
