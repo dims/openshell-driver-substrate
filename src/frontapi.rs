@@ -9,13 +9,16 @@
 //! or a pair), which of them are over (`/v1/terms`). No answer names more
 //! of the pool than one address, one term and a name of the owner.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use openshell_sandbox_backend::runtime_routed::validate_route_handle;
 use serde::{Deserialize, Serialize};
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::CertificateDer;
@@ -26,7 +29,8 @@ use tokio_rustls::rustls::{RootCertStore, ServerConfig};
 
 use crate::endpoint;
 use crate::launches::Launches;
-use crate::registry::Unreadable;
+use crate::registry::{LaunchState, Unreadable};
+use crate::supervision::owner_tag;
 
 pub const ADMIT_PATH: &str = "/v1/admit";
 pub const TERMS_PATH: &str = "/v1/terms";
@@ -54,6 +58,40 @@ struct Held {
     routes: Vec<String>,
 }
 
+/// Where the front sends the connections of a route.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Admitted {
+    /// The runtime listener of the member that has the instance.
+    pub address: String,
+    /// The term of that member for the instance.
+    pub epoch: u64,
+    pub owner: String,
+}
+
+/// What the driver says about a route that the front has in use: one with
+/// an open in progress or with a pair.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Term {
+    /// The route of the current boot of an actor. `epoch` and `owner` are
+    /// the ones of `Admitted`, when the pool names an owner now.
+    Live {
+        epoch: Option<u64>,
+        owner: Option<String>,
+    },
+    /// No boot has the route, and none gets it again.
+    Gone,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Terms {
+    /// This process of the driver.
+    pub boot: String,
+    /// Grows with each answer of this process.
+    pub revision: u64,
+    pub routes: BTreeMap<String, Term>,
+}
+
 pub fn router(launches: Arc<Launches>) -> Router {
     Router::new()
         .route(ADMIT_PATH, post(admit))
@@ -77,6 +115,94 @@ async fn terms(State(launches): State<Arc<Launches>>, Json(held): Json<Held>) ->
             let reason = "the driver cannot read its records".to_string();
             (StatusCode::INTERNAL_SERVER_ERROR, Json(Refused { reason })).into_response()
         }
+    }
+}
+
+impl Launches {
+    /// Where the front sends a connection that names `route` and shows the
+    /// client certificate with the hash `leaf_sha256`, or why it gets none.
+    pub fn admit(&self, route: &str, leaf_sha256: &str) -> Result<Admitted, String> {
+        // The sandbox names the route: it goes to the log as a route only.
+        let named = if validate_route_handle(route).is_ok() {
+            route
+        } else {
+            "(no route)"
+        };
+        let admitted = self.decide(route, leaf_sha256);
+        match &admitted {
+            Ok(admitted) => tracing::debug!(route = %named, owner = %admitted.owner, "admit"),
+            Err(reason) => tracing::info!(route = %named, reason = %reason, "admit refused"),
+        }
+        admitted
+    }
+
+    fn decide(&self, route: &str, leaf_sha256: &str) -> Result<Admitted, String> {
+        validate_route_handle(route).map_err(|_| "the route is no route handle")?;
+        let (_, launch) = self
+            .registry
+            .by_route(route)
+            .map_err(|Unreadable| "the driver cannot read its records")?
+            .ok_or("unknown route")?;
+        if launch.state != LaunchState::Launched {
+            return Err(format!("the launch is {}", launch.state.name()));
+        }
+        if launch.leaf_sha256 != leaf_sha256 {
+            return Err("another client certificate".to_string());
+        }
+        let view = self.supervision.controller().pool_view();
+        let view = view.ok_or("the pool view is not loaded")?;
+        if !view.desired.contains(route) {
+            return Err("the route is not desired".to_string());
+        }
+        if view.expired.contains(route) {
+            return Err("the route is expired".to_string());
+        }
+        let owner = view.owners.get(route).ok_or("the route has no owner")?;
+        let member = view
+            .members
+            .iter()
+            .find(|m| m.member_id == owner.member_id && m.process_id == owner.process_id)
+            .ok_or("the owner is not a member")?;
+        if member.leaving {
+            return Err("the owner is leaving".to_string());
+        }
+        Ok(Admitted {
+            address: member.runtime_address.clone(),
+            epoch: owner.auth_epoch,
+            owner: owner_tag(owner),
+        })
+    }
+
+    /// What the driver says about each of `routes`. The route of a boot
+    /// whose stop is under way is live with no owner: the front keeps its
+    /// connections until the actor stopped. An error when the registry does
+    /// not say what it holds: the driver then calls no route gone.
+    pub fn terms(&self, routes: &[String]) -> Result<Terms, Unreadable> {
+        let view = self.supervision.controller().pool_view();
+        let mut terms = BTreeMap::new();
+        for route in routes {
+            let launch = self.registry.by_route(route)?;
+            let term = match launch.map(|(_, launch)| launch.state) {
+                Some(LaunchState::Launched) => {
+                    let owner = view.as_ref().and_then(|view| view.owners.get(route));
+                    Term::Live {
+                        epoch: owner.map(|owner| owner.auth_epoch),
+                        owner: owner.map(owner_tag),
+                    }
+                }
+                Some(LaunchState::Stopping) => Term::Live {
+                    epoch: None,
+                    owner: None,
+                },
+                _ => Term::Gone,
+            };
+            terms.insert(route.clone(), term);
+        }
+        Ok(Terms {
+            boot: self.boot.clone(),
+            revision: self.revision.fetch_add(1, Ordering::Relaxed) + 1,
+            routes: terms,
+        })
     }
 }
 
@@ -117,8 +243,10 @@ pub fn tls(
 mod tests {
     use axum::body::Body;
     use axum::http::{Request, header};
+    use openshell_supervisor_control::PoolView;
     use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
     use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
     use tower::ServiceExt;
 
     use super::*;
@@ -126,7 +254,7 @@ mod tests {
     use crate::launches::tests::{actor, pooled};
     use crate::leaf::tests::{ca, client_key};
     use crate::leaf::{self, Issuer};
-    use crate::registry::LaunchState;
+    use crate::supervision::testing::ADDRESS;
 
     async fn post(app: &Router, path: &str, body: Value) -> (StatusCode, Value) {
         let request = Request::post(path)
@@ -272,6 +400,128 @@ mod tests {
                 json!({"reason": "the driver cannot read its records"})
             )
         );
+    }
+
+    #[tokio::test]
+    async fn the_front_gets_the_member_of_a_route_of_the_current_boot_only() {
+        let pooled = pooled();
+        let launch = pooled.launched("s1").await;
+        let admit = || pooled.launches.admit(&launch.route, &launch.leaf_sha256);
+        let mut tag = Sha256::new();
+        tag.update(b"member-1\0process-1");
+        assert_eq!(
+            admit(),
+            Ok(Admitted {
+                address: ADDRESS.to_string(),
+                epoch: 1,
+                owner: leaf::hex(&tag.finalize()[..8]),
+            })
+        );
+
+        let refused = |route: &str, leaf: &str| pooled.launches.admit(route, leaf).unwrap_err();
+        assert_eq!(
+            refused("s1", &launch.leaf_sha256),
+            "the route is no route handle"
+        );
+        assert_eq!(
+            refused("rt-00000000000000000000000000000000", &launch.leaf_sha256),
+            "unknown route"
+        );
+        assert_eq!(refused(&launch.route, "aa"), "another client certificate");
+        assert_eq!(refused(&launch.route, ""), "another client certificate");
+        // The certificate of another sandbox that runs.
+        let other = pooled.launched("s2").await;
+        for (route, leaf) in [
+            (&launch.route, &other.leaf_sha256),
+            (&other.route, &launch.leaf_sha256),
+        ] {
+            assert_eq!(refused(route, leaf), "another client certificate");
+        }
+        let admitted = pooled.launches.admit(&other.route, &other.leaf_sha256);
+        assert!(admitted.is_ok(), "{admitted:?}");
+
+        // What the pool says about the route.
+        let view = pooled.supervision.controller().pool_view().unwrap();
+        let route = launch.route.clone();
+        type Edit = Box<dyn FnOnce(&mut PoolView)>;
+        let edits: [(&str, Edit); 6] = [
+            ("the route is not desired", {
+                let route = route.clone();
+                Box::new(move |view| {
+                    view.desired.remove(&route);
+                })
+            }),
+            ("the route is expired", {
+                let route = route.clone();
+                Box::new(move |view| {
+                    view.expired.insert(route);
+                })
+            }),
+            ("the route has no owner", {
+                let route = route.clone();
+                Box::new(move |view| {
+                    view.owners.remove(&route);
+                })
+            }),
+            (
+                "the owner is not a member",
+                Box::new(|view| view.members.clear()),
+            ),
+            (
+                "the owner is not a member",
+                Box::new(|view| view.members[0].process_id = "process-2".to_string()),
+            ),
+            (
+                "the owner is leaving",
+                Box::new(|view| view.members[0].leaving = true),
+            ),
+        ];
+        for (reason, edit) in edits {
+            pooled.edit_view(edit);
+            assert_eq!(admit().unwrap_err(), reason);
+            pooled.edit_view(|edited| *edited = view.clone());
+            assert!(admit().is_ok(), "{reason}");
+        }
+
+        // The state of the launch.
+        let registry = &pooled.registry;
+        let to = |state| {
+            let all = [
+                LaunchState::Launching,
+                LaunchState::Launched,
+                LaunchState::Stopping,
+                LaunchState::Retired,
+            ];
+            let moved = registry.move_launch("s1", &launch.route, &all, state);
+            assert!(moved.unwrap().is_some());
+        };
+        for (state, reason) in [
+            (LaunchState::Launching, "the launch is launching"),
+            (LaunchState::Stopping, "the launch is stopping"),
+            (LaunchState::Retired, "the launch is retired"),
+        ] {
+            to(state);
+            assert_eq!(admit().unwrap_err(), reason);
+        }
+        to(LaunchState::Launched);
+        assert!(admit().is_ok());
+
+        // A gateway that did not list the records of its pool yet.
+        let not_loaded = self::pooled();
+        not_loaded.registry.put("s1", "alice").unwrap();
+        not_loaded
+            .registry
+            .put_launch("s1", launch.clone())
+            .unwrap();
+        assert_eq!(
+            not_loaded
+                .launches
+                .admit(&launch.route, &launch.leaf_sha256),
+            Err("the pool view is not loaded".to_string())
+        );
+
+        registry.poison();
+        assert_eq!(admit().unwrap_err(), "the driver cannot read its records");
     }
 
     /// The identity of a TLS client with a certificate of the CA

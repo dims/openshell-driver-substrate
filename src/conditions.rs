@@ -229,7 +229,8 @@ fn actor_state_conditions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::launches::{NOT_HOSTED, SUPERVISOR_FAILED};
+    use crate::supervision::SUPERVISOR_FAILED;
+    use crate::verdict::NOT_HOSTED;
 
     // The gateway derives SandboxPhase from these (openshell-server
     // compute/mod.rs: derive_phase, is_terminal_failure_reason).

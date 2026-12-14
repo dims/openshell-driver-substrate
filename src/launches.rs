@@ -12,22 +12,12 @@
 //! decision here reads it: a result that comes late changes nothing for a
 //! later boot.
 
-use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use openshell_core::driver_utils::{
-    WORKSPACE_VALIDATION_ERROR_CONTEXT, WORKSPACE_VALIDATION_FAILED_MESSAGE,
-};
-use openshell_sandbox_backend::runtime_routed::validate_route_handle;
-use openshell_supervisor_control::{
-    InstanceOwner, InstanceSupervision, LaunchError, ObservedInstance, SandboxInstancePhaseReport,
-    SandboxInstanceStatusReport, SharedSupervision,
-};
-use serde::Serialize;
-use sha2::{Digest, Sha256};
+use openshell_supervisor_control::{LaunchError, ObservedInstance, SharedSupervision};
 use tonic::{Code, Status};
 use wire::{Manifest, Relay};
 
@@ -35,7 +25,8 @@ use crate::ateapi::{self, ActorState};
 use crate::layout::CONTROL_ADDRESS;
 use crate::leaf::{self, Issuer};
 use crate::plan::Launch;
-use crate::registry::{LaunchState, Launched, Registry, Unreadable};
+use crate::registry::{LaunchState, Launched, Registry};
+use crate::supervision::reading;
 use crate::tickets::Tickets;
 use crate::watch::Notices;
 
@@ -44,16 +35,6 @@ use crate::watch::Notices;
 /// the member right after the reply.
 const FIRST_READING: Duration = Duration::from_secs(3);
 const READING_POLL: Duration = Duration::from_millis(50);
-
-/// The time between two readings of the instance of a boot.
-const VERDICT_POLL: Duration = Duration::from_secs(1);
-/// An instance that no member hosts for this long does not come back.
-const ABSENT_LIMIT: Duration = Duration::from_secs(30);
-
-/// The reason of the platform event for an instance that failed.
-const VERDICT_REASON: &str = "SupervisorFailed";
-pub(crate) const SUPERVISOR_FAILED: &str = "the supervisor of the sandbox failed";
-pub(crate) const NOT_HOSTED: &str = "the supervisor pool does not host the sandbox";
 
 /// The front of the supervisor pool, as the relay of an agent reaches it.
 #[derive(Clone, Debug)]
@@ -64,81 +45,15 @@ pub struct Front {
     pub ca_pem: String,
 }
 
-/// Where the front sends the connections of a route.
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct Admitted {
-    /// The runtime listener of the member that has the instance.
-    pub address: String,
-    /// The term of that member for the instance.
-    pub epoch: u64,
-    pub owner: String,
-}
-
-/// What the driver says about a route that the front has in use: one with
-/// an open in progress or with a pair.
-#[derive(Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum Term {
-    /// The route of the current boot of an actor. `epoch` and `owner` are
-    /// the ones of `Admitted`, when the pool names an owner now.
-    Live {
-        epoch: Option<u64>,
-        owner: Option<String>,
-    },
-    /// No boot has the route, and none gets it again.
-    Gone,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct Terms {
-    /// This process of the driver.
-    pub boot: String,
-    /// Grows with each answer of this process.
-    pub revision: u64,
-    pub routes: BTreeMap<String, Term>,
-}
-
 pub struct Launches {
-    supervision: SharedSupervision,
+    pub(crate) supervision: SharedSupervision,
     pub(crate) registry: Arc<Registry>,
     pub(crate) tickets: Arc<Tickets>,
     pub(crate) notices: Notices,
     issuer: Issuer,
     front: Front,
-    boot: String,
-    revision: AtomicU64,
-}
-
-/// A name of the process that has an instance, which says nothing about
-/// the process.
-fn owner_tag(owner: &InstanceOwner) -> String {
-    let mut hash = Sha256::new();
-    hash.update(owner.member_id.as_bytes());
-    hash.update([0]);
-    hash.update(owner.process_id.as_bytes());
-    leaf::hex(&hash.finalize()[..8])
-}
-
-/// What the pool says about the instance of `sandbox`, as a word.
-fn reading(observed: &ObservedInstance, sandbox: &str) -> &'static str {
-    match observed {
-        ObservedInstance::NoHost => "no_host",
-        ObservedInstance::Pending => "pending",
-        ObservedInstance::Absent => "absent",
-        ObservedInstance::Reported(status) if status.sandbox_id != sandbox => {
-            "reported:another_sandbox"
-        }
-        ObservedInstance::Reported(status) => {
-            match SandboxInstanceStatusReport::from_proto(status).phase {
-                SandboxInstancePhaseReport::Prepared => "reported:prepared",
-                SandboxInstancePhaseReport::Starting => "reported:starting",
-                SandboxInstancePhaseReport::Supervising => "reported:supervising",
-                SandboxInstancePhaseReport::Stopping => "reported:stopping",
-                SandboxInstancePhaseReport::Exited { .. } => "reported:exited",
-                SandboxInstancePhaseReport::Failed { .. } => "reported:failed",
-            }
-        }
-    }
+    pub(crate) boot: String,
+    pub(crate) revision: AtomicU64,
 }
 
 /// What Substrate says about the boot of a launch.
@@ -348,50 +263,6 @@ impl Drop for Stop {
         if let Some(launch) = self.launch.take() {
             self.left(&launch, "the stop ended before its calls did");
         }
-    }
-}
-
-/// What the watcher of a boot does at a poll.
-enum Poll {
-    Read,
-    /// A stop of the boot is under way.
-    Wait,
-    /// The boot is over, or its failure is known.
-    End,
-}
-
-/// What a reading of an instance that the pool does not supervise means.
-#[derive(Debug, PartialEq, Eq)]
-enum Gone {
-    /// The member reports the end of the instance: the text for the
-    /// sandbox, which is not the text of the member.
-    Ended(String),
-    /// No member hosts the instance.
-    Absent,
-    /// The pool knows nothing now.
-    Unknown,
-}
-
-fn gone(observed: &ObservedInstance, sandbox: &str) -> Gone {
-    match observed {
-        ObservedInstance::Reported(status) if status.sandbox_id == sandbox => {
-            match SandboxInstanceStatusReport::from_proto(status).phase {
-                SandboxInstancePhaseReport::Failed { error }
-                    if error.contains(WORKSPACE_VALIDATION_ERROR_CONTEXT) =>
-                {
-                    Gone::Ended(WORKSPACE_VALIDATION_FAILED_MESSAGE.to_string())
-                }
-                SandboxInstancePhaseReport::Failed { .. } => {
-                    Gone::Ended(SUPERVISOR_FAILED.to_string())
-                }
-                SandboxInstancePhaseReport::Exited { exit_code } => Gone::Ended(format!(
-                    "the sandbox instance ended with exit code {exit_code}"
-                )),
-                _ => Gone::Unknown,
-            }
-        }
-        ObservedInstance::Reported(_) | ObservedInstance::Absent => Gone::Absent,
-        ObservedInstance::Pending | ObservedInstance::NoHost => Gone::Unknown,
     }
 }
 
@@ -702,104 +573,6 @@ impl Launches {
         }
     }
 
-    /// What the watcher of the boot of `route` does now, by the launch of
-    /// the current boot of the actor.
-    fn watched(&self, actor: &str, route: &str, generation: &str) -> Poll {
-        let launch = self.registry.launch(actor);
-        let launch = launch.filter(|launch| {
-            launch.route == route && launch.generation == generation && launch.failure.is_none()
-        });
-        match launch.map(|launch| launch.state) {
-            Some(LaunchState::Launched) => Poll::Read,
-            // A stop that fails while the actor runs makes the launch live
-            // again.
-            Some(LaunchState::Stopping) => Poll::Wait,
-            _ => Poll::End,
-        }
-    }
-
-    /// Reads the instance of a boot until the boot is over. An instance
-    /// that ended, in two readings, or that no member hosts for
-    /// `ABSENT_LIMIT`, is the failure of the sandbox. No reading counts
-    /// while a stop of the boot is under way.
-    async fn watch(
-        self: Arc<Self>,
-        actor: String,
-        route: String,
-        sandbox: String,
-        generation: String,
-    ) {
-        let mut ended: Option<String> = None;
-        let mut absent: Option<tokio::time::Instant> = None;
-        loop {
-            tokio::time::sleep(VERDICT_POLL).await;
-            match self.watched(&actor, &route, &generation) {
-                Poll::Read => {}
-                Poll::Wait => {
-                    (ended, absent) = (None, None);
-                    continue;
-                }
-                Poll::End => return,
-            }
-            let supervision = self.supervision.supervision(&route, &sandbox);
-            let gone = match supervision {
-                InstanceSupervision::Unavailable => {
-                    gone(&self.supervision.controller().observed(&route), &sandbox)
-                }
-                _ => Gone::Unknown,
-            };
-            let verdict = match gone {
-                Gone::Ended(text) => {
-                    absent = None;
-                    let again = ended.as_deref() == Some(text.as_str());
-                    ended = Some(text.clone());
-                    again.then_some(text)
-                }
-                Gone::Absent => {
-                    ended = None;
-                    let since = *absent.get_or_insert_with(tokio::time::Instant::now);
-                    (since.elapsed() >= ABSENT_LIMIT).then(|| NOT_HOSTED.to_string())
-                }
-                Gone::Unknown => {
-                    (ended, absent) = (None, None);
-                    None
-                }
-            };
-            if verdict.is_some_and(|text| self.fail(&actor, &route, &generation, &text)) {
-                return;
-            }
-        }
-    }
-
-    /// The instance of the boot failed with `text`. False when the driver
-    /// did not keep it.
-    fn fail(&self, actor: &str, route: &str, generation: &str, text: &str) -> bool {
-        let failed = self.registry.change_launch(actor, |launch| {
-            let watched = launch.route == route
-                && launch.generation == generation
-                && launch.state == LaunchState::Launched
-                && launch.failure.is_none();
-            watched.then(|| Launched {
-                failure: Some(text.to_string()),
-                ..launch.clone()
-            })
-        });
-        match failed {
-            Ok(Some(_)) => {
-                tracing::warn!(sandbox = %actor, route = %route, text = %text, "supervisor verdict");
-                self.notices
-                    .event(actor, "Warning", VERDICT_REASON, text.to_string());
-                true
-            }
-            // A later boot or a stop: the verdict is of no sandbox.
-            Ok(None) => true,
-            Err(err) => {
-                tracing::warn!(actor, %err, "the driver did not keep the verdict of the supervisor");
-                false
-            }
-        }
-    }
-
     /// What the driver does with the launches of the registry when it
     /// starts. The pool did not answer for a launch that is `launching`,
     /// and no agent gets its manifest from this process: its boot is over.
@@ -849,92 +622,6 @@ impl Launches {
             }
         }
     }
-
-    /// Where the front sends a connection that names `route` and shows the
-    /// client certificate with the hash `leaf_sha256`, or why it gets none.
-    pub fn admit(&self, route: &str, leaf_sha256: &str) -> Result<Admitted, String> {
-        // The sandbox names the route: it goes to the log as a route only.
-        let named = if validate_route_handle(route).is_ok() {
-            route
-        } else {
-            "(no route)"
-        };
-        let admitted = self.decide(route, leaf_sha256);
-        match &admitted {
-            Ok(admitted) => tracing::debug!(route = %named, owner = %admitted.owner, "admit"),
-            Err(reason) => tracing::info!(route = %named, reason = %reason, "admit refused"),
-        }
-        admitted
-    }
-
-    fn decide(&self, route: &str, leaf_sha256: &str) -> Result<Admitted, String> {
-        validate_route_handle(route).map_err(|_| "the route is no route handle")?;
-        let (_, launch) = self
-            .registry
-            .by_route(route)
-            .map_err(|Unreadable| "the driver cannot read its records")?
-            .ok_or("unknown route")?;
-        if launch.state != LaunchState::Launched {
-            return Err(format!("the launch is {}", launch.state.name()));
-        }
-        if launch.leaf_sha256 != leaf_sha256 {
-            return Err("another client certificate".to_string());
-        }
-        let view = self.supervision.controller().pool_view();
-        let view = view.ok_or("the pool view is not loaded")?;
-        if !view.desired.contains(route) {
-            return Err("the route is not desired".to_string());
-        }
-        if view.expired.contains(route) {
-            return Err("the route is expired".to_string());
-        }
-        let owner = view.owners.get(route).ok_or("the route has no owner")?;
-        let member = view
-            .members
-            .iter()
-            .find(|m| m.member_id == owner.member_id && m.process_id == owner.process_id)
-            .ok_or("the owner is not a member")?;
-        if member.leaving {
-            return Err("the owner is leaving".to_string());
-        }
-        Ok(Admitted {
-            address: member.runtime_address.clone(),
-            epoch: owner.auth_epoch,
-            owner: owner_tag(owner),
-        })
-    }
-
-    /// What the driver says about each of `routes`. The route of a boot
-    /// whose stop is under way is live with no owner: the front keeps its
-    /// connections until the actor stopped. An error when the registry does
-    /// not say what it holds: the driver then calls no route gone.
-    pub fn terms(&self, routes: &[String]) -> Result<Terms, Unreadable> {
-        let view = self.supervision.controller().pool_view();
-        let mut terms = BTreeMap::new();
-        for route in routes {
-            let launch = self.registry.by_route(route)?;
-            let term = match launch.map(|(_, launch)| launch.state) {
-                Some(LaunchState::Launched) => {
-                    let owner = view.as_ref().and_then(|view| view.owners.get(route));
-                    Term::Live {
-                        epoch: owner.map(|owner| owner.auth_epoch),
-                        owner: owner.map(owner_tag),
-                    }
-                }
-                Some(LaunchState::Stopping) => Term::Live {
-                    epoch: None,
-                    owner: None,
-                },
-                _ => Term::Gone,
-            };
-            terms.insert(route.clone(), term);
-        }
-        Ok(Terms {
-            boot: self.boot.clone(),
-            revision: self.revision.fetch_add(1, Ordering::Relaxed) + 1,
-            routes: terms,
-        })
-    }
 }
 
 /// Why a launch has no manifest when its boot ended during the launch.
@@ -943,150 +630,21 @@ const OVER: &str = "the boot of the launch is over";
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use openshell_supervisor_control::proto::{SandboxInstanceAssignment, SandboxInstanceStatus};
-    use openshell_supervisor_control::{
-        ActivationRequest, InstancePlacement, MemberView, PlacementFuture, PlacementRequest,
-        PoolView, PreparationRelease, PreparationRequest, PreparationRetirement,
-        PreparationRevision, PreparedRuntime, SupervisorHostController,
-    };
+    use openshell_supervisor_control::{InstanceOwner, PoolView, SandboxInstancePhaseReport};
+    use sha2::{Digest, Sha256};
     use tokio_rustls::rustls::pki_types::CertificateDer;
     use tokio_rustls::rustls::pki_types::pem::PemObject;
 
     use super::*;
+    use crate::frontapi::Term;
     use crate::leaf::tests::{ca, client_key, verify_client};
     use crate::plan::tests::launch_of;
     use crate::registry::tests::launched;
-    use crate::watch::Notice;
-
-    const MEMBER: &str = "member-1";
-    const PROCESS: &str = "process-1";
-    const ADDRESS: &str = "10.0.0.7:5500";
-
-    type Hook = Box<dyn FnOnce() + Send>;
-
-    /// The durable records of a pool with one member, which takes each
-    /// launch.
-    pub(crate) struct Placement {
-        controller: SupervisorHostController,
-        /// The pool refuses the next launch with this text.
-        pub refuse: Mutex<Option<String>>,
-        /// The member reports each instance that it gets, at once.
-        pub reports: AtomicBool,
-        /// What a test does while the pool places the next launch.
-        pub hook: Mutex<Option<Hook>>,
-        /// How long the pool takes to place a launch, in milliseconds.
-        pub delay_ms: AtomicU64,
-    }
-
-    impl std::fmt::Debug for Placement {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("Placement")
-        }
-    }
-
-    fn unused<T: Send + 'static>() -> PlacementFuture<T> {
-        Box::pin(async { Err("no test calls this".to_string()) })
-    }
-
-    fn status(
-        route: &str,
-        sandbox: &str,
-        phase: SandboxInstancePhaseReport,
-    ) -> SandboxInstanceStatus {
-        SandboxInstanceStatusReport {
-            route: route.to_string(),
-            sandbox_id: sandbox.to_string(),
-            ready: phase == SandboxInstancePhaseReport::Supervising,
-            phase,
-        }
-        .to_proto()
-    }
-
-    impl InstancePlacement for Placement {
-        fn place_launch(&self, request: PlacementRequest) -> PlacementFuture {
-            if let Some(hook) = self.hook.lock().unwrap().take() {
-                hook();
-            }
-            if let Some(refused) = self.refuse.lock().unwrap().take() {
-                return Box::pin(async { Err(refused) });
-            }
-            let assignment = &request.assignment;
-            let route = assignment.route.clone();
-            let mut view = self.controller.pool_view().unwrap_or_default();
-            if view.members.is_empty() {
-                view.members.push(MemberView {
-                    member_id: MEMBER.to_string(),
-                    process_id: PROCESS.to_string(),
-                    runtime_address: ADDRESS.to_string(),
-                    leaving: false,
-                });
-            }
-            let owner = InstanceOwner {
-                member_id: MEMBER.to_string(),
-                process_id: PROCESS.to_string(),
-                auth_epoch: request.auth_epoch,
-                supervisor_instance_id: None,
-                takeover: None,
-            };
-            view.owners.insert(route.clone(), owner);
-            view.desired.insert(route.clone());
-            if self.reports.load(Ordering::Relaxed) {
-                let starting = SandboxInstancePhaseReport::Starting;
-                let status = status(&route, &assignment.sandbox_id, starting);
-                view.reports.insert(route, status);
-            }
-            self.controller
-                .update_pool(view, tokio::time::Instant::now());
-            let delay = Duration::from_millis(self.delay_ms.load(Ordering::Relaxed));
-            Box::pin(async move {
-                tokio::time::sleep(delay).await;
-                Ok(())
-            })
-        }
-
-        fn prepare_runtime(&self, _: PreparationRequest) -> PlacementFuture {
-            unused()
-        }
-
-        fn prepared_runtimes(
-            &self,
-            _: String,
-            _: Vec<String>,
-        ) -> PlacementFuture<Vec<PreparedRuntime>> {
-            unused()
-        }
-
-        fn release_preparation(
-            &self,
-            _: PreparationRevision,
-        ) -> PlacementFuture<PreparationRelease> {
-            unused()
-        }
-
-        fn retire_preparation(
-            &self,
-            _: PreparationRetirement,
-        ) -> PlacementFuture<PreparationRelease> {
-            unused()
-        }
-
-        fn activate_runtime(
-            &self,
-            _: ActivationRequest,
-        ) -> PlacementFuture<SandboxInstanceAssignment> {
-            unused()
-        }
-
-        fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
-            unused()
-        }
-
-        fn record_recovered(&self, _: SandboxInstanceAssignment) -> PlacementFuture {
-            unused()
-        }
-    }
+    use crate::supervision::SUPERVISOR_FAILED;
+    use crate::supervision::testing::{MEMBER, PROCESS, Placement, status};
+    use crate::verdict::VERDICT_POLL;
 
     /// A pool of the driver on the gateway's side of a supervisor pool
     /// with one member.
@@ -1210,11 +768,11 @@ pub(crate) mod tests {
             withdrawals.iter().any(|withdrawn| withdrawn == route)
         }
 
-        fn state(&self, id: &str) -> LaunchState {
+        pub(crate) fn state(&self, id: &str) -> LaunchState {
             self.registry.launch(id).unwrap().state
         }
 
-        fn failure(&self, id: &str) -> Option<String> {
+        pub(crate) fn failure(&self, id: &str) -> Option<String> {
             self.registry.launch(id).unwrap().failure
         }
     }
@@ -1449,236 +1007,6 @@ pub(crate) mod tests {
         let launch = pooled.launched("s2").await;
         assert_eq!(began.elapsed(), FIRST_READING);
         assert_eq!(launch.state, LaunchState::Launched);
-    }
-
-    #[tokio::test]
-    async fn the_front_gets_the_member_of_a_route_of_the_current_boot_only() {
-        let pooled = pooled();
-        let launch = pooled.launched("s1").await;
-        let admit = || pooled.launches.admit(&launch.route, &launch.leaf_sha256);
-        let mut tag = Sha256::new();
-        tag.update(b"member-1\0process-1");
-        assert_eq!(
-            admit(),
-            Ok(Admitted {
-                address: ADDRESS.to_string(),
-                epoch: 1,
-                owner: leaf::hex(&tag.finalize()[..8]),
-            })
-        );
-
-        let refused = |route: &str, leaf: &str| pooled.launches.admit(route, leaf).unwrap_err();
-        assert_eq!(
-            refused("s1", &launch.leaf_sha256),
-            "the route is no route handle"
-        );
-        assert_eq!(
-            refused("rt-00000000000000000000000000000000", &launch.leaf_sha256),
-            "unknown route"
-        );
-        assert_eq!(refused(&launch.route, "aa"), "another client certificate");
-        assert_eq!(refused(&launch.route, ""), "another client certificate");
-        // The certificate of another sandbox that runs.
-        let other = pooled.launched("s2").await;
-        for (route, leaf) in [
-            (&launch.route, &other.leaf_sha256),
-            (&other.route, &launch.leaf_sha256),
-        ] {
-            assert_eq!(refused(route, leaf), "another client certificate");
-        }
-        let admitted = pooled.launches.admit(&other.route, &other.leaf_sha256);
-        assert!(admitted.is_ok(), "{admitted:?}");
-
-        // What the pool says about the route.
-        let view = pooled.supervision.controller().pool_view().unwrap();
-        let route = launch.route.clone();
-        type Edit = Box<dyn FnOnce(&mut PoolView)>;
-        let edits: [(&str, Edit); 6] = [
-            ("the route is not desired", {
-                let route = route.clone();
-                Box::new(move |view| {
-                    view.desired.remove(&route);
-                })
-            }),
-            ("the route is expired", {
-                let route = route.clone();
-                Box::new(move |view| {
-                    view.expired.insert(route);
-                })
-            }),
-            ("the route has no owner", {
-                let route = route.clone();
-                Box::new(move |view| {
-                    view.owners.remove(&route);
-                })
-            }),
-            (
-                "the owner is not a member",
-                Box::new(|view| view.members.clear()),
-            ),
-            (
-                "the owner is not a member",
-                Box::new(|view| view.members[0].process_id = "process-2".to_string()),
-            ),
-            (
-                "the owner is leaving",
-                Box::new(|view| view.members[0].leaving = true),
-            ),
-        ];
-        for (reason, edit) in edits {
-            pooled.edit_view(edit);
-            assert_eq!(admit().unwrap_err(), reason);
-            pooled.edit_view(|edited| *edited = view.clone());
-            assert!(admit().is_ok(), "{reason}");
-        }
-
-        // The state of the launch.
-        let registry = &pooled.registry;
-        let to = |state| {
-            let all = [
-                LaunchState::Launching,
-                LaunchState::Launched,
-                LaunchState::Stopping,
-                LaunchState::Retired,
-            ];
-            let moved = registry.move_launch("s1", &launch.route, &all, state);
-            assert!(moved.unwrap().is_some());
-        };
-        for (state, reason) in [
-            (LaunchState::Launching, "the launch is launching"),
-            (LaunchState::Stopping, "the launch is stopping"),
-            (LaunchState::Retired, "the launch is retired"),
-        ] {
-            to(state);
-            assert_eq!(admit().unwrap_err(), reason);
-        }
-        to(LaunchState::Launched);
-        assert!(admit().is_ok());
-
-        // A gateway that did not list the records of its pool yet.
-        let not_loaded = self::pooled();
-        not_loaded.registry.put("s1", "alice").unwrap();
-        not_loaded
-            .registry
-            .put_launch("s1", launch.clone())
-            .unwrap();
-        assert_eq!(
-            not_loaded
-                .launches
-                .admit(&launch.route, &launch.leaf_sha256),
-            Err("the pool view is not loaded".to_string())
-        );
-
-        registry.poison();
-        assert_eq!(admit().unwrap_err(), "the driver cannot read its records");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_instance_that_ended_is_the_failure_of_the_sandbox_with_a_fixed_text() {
-        let failed = |error: &str| SandboxInstancePhaseReport::Failed {
-            error: error.to_string(),
-        };
-        for (phase, text) in [
-            (
-                failed("image workspace validation failed: /srv is the token abc"),
-                WORKSPACE_VALIDATION_FAILED_MESSAGE.to_string(),
-            ),
-            (failed("the token abc"), SUPERVISOR_FAILED.to_string()),
-            (
-                SandboxInstancePhaseReport::Exited { exit_code: 3 },
-                "the sandbox instance ended with exit code 3".to_string(),
-            ),
-        ] {
-            let pooled = pooled();
-            let mut notices = pooled.notices.subscribe();
-            let launch = pooled.launched("s1").await;
-            pooled.report(&launch, SandboxInstancePhaseReport::Supervising);
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            assert_eq!(pooled.failure("s1"), None);
-
-            pooled.report(&launch, phase);
-            tokio::time::sleep(VERDICT_POLL * 3).await;
-            assert_eq!(pooled.failure("s1"), Some(text.clone()));
-            assert_eq!(pooled.state("s1"), LaunchState::Launched);
-            let Ok(Notice::Platform(of)) = notices.try_recv() else {
-                panic!("a platform event");
-            };
-            let event = of.event.unwrap();
-            assert_eq!(
-                [&of.sandbox_id, &event.r#type, &event.reason, &event.message],
-                ["s1", "Warning", VERDICT_REASON, &text]
-            );
-            // One time: the watcher of the boot ended.
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            assert!(notices.try_recv().is_err());
-            // The failure stays with the record until the next launch.
-            pooled.launches.stop("s1", "u1").stopped("stop");
-            assert_eq!(pooled.failure("s1"), Some(text));
-            assert_eq!(pooled.state("s1"), LaunchState::Retired);
-            assert_eq!(pooled.launched("s1").await.failure, None);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn one_reading_of_an_end_and_a_short_absence_are_no_failure() {
-        let pooled = pooled();
-        let launch = pooled.launched("s1").await;
-        let failed = SandboxInstancePhaseReport::Failed {
-            error: "a reading".to_string(),
-        };
-        // One poll reads the end, and the next one does not.
-        pooled.report(&launch, failed);
-        tokio::time::sleep(VERDICT_POLL * 3 / 2).await;
-        pooled.report(&launch, SandboxInstancePhaseReport::Supervising);
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        assert_eq!(pooled.failure("s1"), None);
-
-        // The pool does not host the instance.
-        pooled.edit_view(|view| {
-            view.expired.insert(launch.route.clone());
-        });
-        tokio::time::sleep(ABSENT_LIMIT - VERDICT_POLL).await;
-        assert_eq!(pooled.failure("s1"), None);
-        // It hosts the instance again, and then no more.
-        pooled.edit_view(|view| {
-            view.expired.remove(&launch.route);
-        });
-        tokio::time::sleep(VERDICT_POLL * 2).await;
-        pooled.edit_view(|view| {
-            view.expired.insert(launch.route.clone());
-        });
-        tokio::time::sleep(ABSENT_LIMIT - VERDICT_POLL).await;
-        assert_eq!(pooled.failure("s1"), None);
-        tokio::time::sleep(VERDICT_POLL * 3).await;
-        assert_eq!(pooled.failure("s1"), Some(NOT_HOSTED.to_string()));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_end_of_an_instance_is_no_failure_of_a_boot_that_stops_or_of_a_later_boot() {
-        let failed = || SandboxInstancePhaseReport::Failed {
-            error: "ended".to_string(),
-        };
-        // The stop of the sandbox began, and the instance ends.
-        let pooled = pooled();
-        let launch = pooled.launched("s1").await;
-        let stop = pooled.launches.stop("s1", "u1");
-        assert_eq!(pooled.state("s1"), LaunchState::Stopping);
-        pooled.report(&launch, failed());
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        assert_eq!(pooled.failure("s1"), None);
-        // The actor stopped.
-        stop.stopped("stop");
-        assert_eq!(pooled.state("s1"), LaunchState::Retired);
-        assert!(pooled.withdrawn(&launch.route));
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        assert_eq!(pooled.failure("s1"), None);
-
-        // The instance of the boot before the current one ends.
-        let first = pooled.launched("s2").await;
-        let second = pooled.launched("s2").await;
-        pooled.report(&first, failed());
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        assert_eq!(pooled.registry.launch("s2"), Some(second));
     }
 
     #[tokio::test(start_paused = true)]

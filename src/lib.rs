@@ -47,5 +47,7 @@ pub mod registry;
 pub mod shape;
 pub mod startup;
 pub mod substrate;
+mod supervision;
 pub mod tickets;
+mod verdict;
 mod watch;
