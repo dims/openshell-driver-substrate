@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "openshell-gateway-substrate"
+description = "The OpenShell gateway with the Agent Substrate compute driver linked in"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/dims/openshell-driver-substrate"
+publish = false
+
+# Its own workspace: a build of the driver alone compiles no gateway, and the
+# lock file here starts from OpenShell's at the pin.
+[workspace]
+
+[dependencies]
+# The gateway, unmodified, at the commit the driver pins. No default features:
+# they add anonymous telemetry.
+openshell-server = { git = "https://github.com/ai-openshell/openshell", rev = "2b9b535669d7348d109ca3193a8114eb30d53435", default-features = false }
+openshell-core = { git = "https://github.com/ai-openshell/openshell", rev = "2b9b535669d7348d109ca3193a8114eb30d53435", default-features = false }
+openshell-driver-substrate = { path = ".." }
+async-trait = "0.1"
+miette = "7"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "sync"] }
+
+[features]
+# Z3 from source, as OpenShell's release binaries have it. Needs cmake.
+vendored-z3 = ["openshell-server/vendored-z3"]
