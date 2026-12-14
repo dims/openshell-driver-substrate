@@ -589,8 +589,11 @@ needs a change upstream and what to fix first here.
 
 ## Operations
 
-1. **No metrics, no health endpoint, no probe on the driver container.** A
-   hung driver is not restarted; a crashed one is. Logs are the only signal.
+1. **No metrics, no health endpoint and no probe of the driver.** The
+   harness runs the driver in the gateway's process, and the gateway's
+   readiness probe does not look at it. A hung driver is not restarted. The
+   process ends when the endpoint of the agents stops. Logs are the only
+   signal.
 2. **The agent is small on purpose.** It starts one child in its life,
    restarts nothing, and has no metrics and no log level. When its child
    ends, it ends each other process of its

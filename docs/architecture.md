@@ -6,8 +6,9 @@ and what each piece trusts.
 ## In one paragraph
 
 OpenShell's gateway creates and drives sandboxes through a `ComputeDriver`
-gRPC contract. This repository is one such driver, running as its own process
-on a Unix socket. It maps each gateway call onto Substrate's `Control` API
+gRPC contract. This repository is one such driver. The harness links it into
+the gateway's binary, and it can also run as its own process on a Unix
+socket. It maps each gateway call onto Substrate's `Control` API
 (`substrate.ateapi.v1`): a sandbox is an `Actor`, a workload is one
 `ActorTemplate`, and each start of a sandbox boots a micro-VM: the first one
 from the images, each later one with the root file system changes of the
@@ -38,11 +39,11 @@ flowchart TB
   kate["kubectl-ate"]
 
   subgraph openshell["NVIDIA OpenShell, stock"]
-    gw["openshell-gateway<br/>--compute-driver substrate"]
+    gw["openshell-gateway<br/>compute_driver = substrate"]
   end
 
   subgraph repo["this repository"]
-    driver["openshell-driver-substrate<br/>ComputeDriver on a Unix socket<br/>the endpoint of the agents"]
+    driver["openshell-driver-substrate<br/>ComputeDriver, in the gateway's process<br/>the endpoint of the agents"]
   end
 
   subgraph substrate["Substrate control plane"]
@@ -99,7 +100,7 @@ Three trust domains meet here:
 
 | Domain | Runs | Trusts |
 |---|---|---|
-| OpenShell gateway and this driver | one pod in the atespace (`harness/scripts/gateway-up.sh`), or the driver alone on a host | `ate-api-server` over TLS with a bearer token whose audience is `api.ate-system.svc`; the IdP's JWKS for the actor JWTs on the endpoint of the agents |
+| OpenShell gateway and this driver | one process in a pod of the atespace (`harness/scripts/gateway-up.sh`), or the driver alone beside a stock gateway | `ate-api-server` over TLS with a bearer token whose audience is `api.ate-system.svc`; the IdP's JWKS for the actor JWTs on the endpoint of the agents |
 | Substrate control plane and node agents | namespace `ate-system`, one atelet per node, one ateworker per worker pod | Kubernetes RBAC, image digests, the object store; for an `https` origin such as the endpoint of the agents, the roots of the install |
 | The guest | one micro-VM per actor | its own kernel and cloud-hypervisor; inside it, each agent trusts the driver's key in its arguments, and the actor uid and the CA of the egress that Substrate writes under `/run/ate`, seals each request with the key in its container's environment and opens a reply with the key of its question, the sandbox trusts only the gateway keys in its bootstrap and the same actor uid, and the supervisor the gateway's CA from its files |
 
@@ -107,7 +108,10 @@ Three trust domains meet here:
 
 ### openshell-gateway, stock
 
-With `--compute-driver-socket`, the gateway binds the name given to
+A gateway binary calls a driver that it registers under a name in process.
+`gateway/src/main.rs` registers this driver as `substrate` and runs
+OpenShell's gateway, with no change to its code.
+With `--compute-driver-socket`, a gateway binds the name given to
 `--compute-driver` to that socket, whether or not a built-in driver has the
 same name. The gateway keeps
 the sandbox catalog, mints the per-sandbox launch credentials, and derives a
@@ -120,12 +124,17 @@ reach the supervisor's first report and 300 s after it to reach Ready
 
 ### openshell-driver-substrate, this repository
 
-`src/main.rs` takes `--bind-socket`, `--config` and `--log-level`, reads the
-configuration file (one TOML file of typed values, `src/config.rs`) and exits
-on its first error, binds the socket, serves `ComputeDriverServer` with
-reflection, and the endpoint of the agents over TLS, with the certificate of
-the configuration file. It exits when that certificate does not name
-`network.launch_host`. On SIGTERM the driver takes no new
+`src/startup.rs` reads the configuration file (one TOML file of typed values,
+`src/config.rs`), binds the endpoint of the agents over TLS, with the
+certificate of the configuration file, and builds the driver. It fails on
+the first error of the file, and when that certificate does not name
+`network.launch_host`. The linked gateway calls it when it builds its
+driver, with the file that `[openshell.drivers.substrate] config_file`
+names, and ends with an error when the endpoint of the agents stops.
+
+`src/main.rs` is the driver as its own process. It takes `--bind-socket`,
+`--config` and `--log-level`, calls the same start, binds the socket and
+serves `ComputeDriverServer` with reflection. On SIGTERM the driver takes no new
 connection on the socket, ends its watch streams, lets the calls in flight
 finish and exits. The deadlines of their `Control` calls bound that wait, and
 the kubelet ends it at the pod's grace period. The endpoint of the agents

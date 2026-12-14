@@ -9,10 +9,11 @@ snapshotted and resumed. Stock OpenShell (release `v0.1.12`, commit
 `2b9b53566`) runs on Substrate's **micro-VM** sandbox class (`main` of
 2026-12-11, commit `58e8ad21e`), with no patch to either project. The sandbox
 container runs the image that the request names, and the supervisor container
-runs OpenShell's supervisor image, both unchanged. A stock
-`openshell-gateway` drives the driver over its socket: `openshell sandbox
-create` reaches `Ready` in a few seconds, and `exec`, `logs`, `stop`, `start`
-and `delete` work. The workload in [`examples/helpdesk`](examples/helpdesk)
+runs OpenShell's supervisor image, both unchanged. OpenShell's gateway,
+built here with the driver linked in, drives the driver in process:
+`openshell sandbox create` reaches `Ready` in a few seconds, and `exec`,
+`logs`, `stop`, `start` and `delete` work. The workload in
+[`examples/helpdesk`](examples/helpdesk)
 runs inside a real OpenShell sandbox, and its egress is mediated by the
 supervisor. On amd64 the lifecycle test passes, and 92 of OpenShell's 95
 conformance tests pass. The last arm64 run was at the OpenShell pin before
@@ -172,13 +173,18 @@ report and reverts the actor to its last snapshot.
 The [Credentials](docs/architecture.md#credentials) section has the checks on
 both sides.
 
-The driver registers out of process over a Unix socket, as OpenShell's in-tree
-`openshell-driver-podman` / `-docker` / `-kubernetes` / `-vm` binaries do. A
-stock gateway picks it up with
+The driver runs in two forms. `gateway/` builds `openshell-gateway-substrate`:
+OpenShell's gateway with the driver registered as `substrate`, as OpenShell's
+own gateway binary links its Kubernetes driver. The gateway's configuration
+selects it with `compute_driver = "substrate"` and names the driver's file in
+`[openshell.drivers.substrate] config_file`. The harness runs this form. The
+binary `openshell-driver-substrate` serves the same driver out of process
+over a Unix socket, as OpenShell's in-tree `openshell-driver-podman` /
+`-docker` / `-vm` binaries do. A stock gateway picks it up with
 `--compute-driver substrate --compute-driver-socket <path>`, or
 `compute_driver` and `[openshell.drivers.substrate] socket_path` in its
-configuration. No OpenShell fork is involved; `openshell-core` is a plain git
-dependency pinned by rev.
+configuration. No OpenShell fork is involved; the OpenShell crates are plain
+git dependencies pinned by rev.
 
 `src/`: `driver.rs` (the trait impl), `shape.rs` (the ActorTemplate, its name,
 the egress rules and what a spec may ask), `plan.rs` (what each container
@@ -186,7 +192,8 @@ runs for one launch), `tickets.rs` (the launch of each start under way, and
 what the agents reported), `endpoint.rs` (the endpoint of the agents),
 `config.rs` (the configuration file), `substrate.rs` (the `Control` client),
 `watch.rs` (the poll loop), `registry.rs` (the gateway's name for each
-sandbox and its workspace), `main.rs` (the servers). The
+sandbox and its workspace), `startup.rs` (the start from the configuration
+file), `main.rs` (the socket server). The
 [architecture](docs/architecture.md#openshell-driver-substrate-this-repository)
 lists every module.
 
@@ -194,17 +201,18 @@ lists every module.
 
 ```
 src/                  the driver
+gateway/              OpenShell's gateway with the driver linked in
 wire/                 the messages between the driver and the agent
 agent/                the agent: the first process of both containers of an actor
 docs/                 architecture, shortcomings
 examples/helpdesk/    the example workload: a Python agent on a stock Python image, and the optional model endpoint
 harness/
-  gateway/            the gateway and driver pod: Deployment, gateway.toml, driver.toml, access policy
+  gateway/            the gateway pod: Deployment, image, gateway.toml, driver.toml, access policy
   conformance/        the image and the list of unsupported tests for OpenShell's conformance tests
   manifests/          the WorkerPool
   scripts/prep-host.sh  packages, Docker, Go, kind, kubectl and Rust on Ubuntu 24.04
   scripts/kind-up.sh    Substrate on kind, the roots of its egress, the pool and the atespace
-  scripts/gateway-up.sh the stock gateway and this driver in the cluster, the images of an actor, the openshell CLI
+  scripts/gateway-up.sh the gateway with this driver in the cluster, the images of an actor, the openshell CLI
   scripts/client-config.sh a configuration home for a client that verifies the gateway's certificate
   scripts/gateway-test.sh two sandboxes through the gateway, start to finish
   scripts/soak.sh       gateway-test.sh N times in a row
@@ -382,15 +390,14 @@ tag, so the digest comes from the registry. Knob: `REGISTRY` (default
 ### 3. The gateway and the driver
 
 ```sh
-harness/scripts/gateway-up.sh     # a first run takes about six minutes; three of them build the openshell CLI
+harness/scripts/gateway-up.sh     # a first run takes about eleven minutes: three build the openshell CLI, five the gateway
 ```
 
-This puts OpenShell's `openshell-gateway` image and this driver in one pod
-in the atespace, as OpenShell's own e2e runs an external driver: the driver
-serves `ComputeDriver` on a socket in a shared `emptyDir` and the endpoint of
-the agents on a port, over TLS, with two Services, `openshell-gateway:17670` and
-`openshell-driver:17790`. It builds the driver image and the agent image from
-this checkout, mirrors OpenShell's `supervisor` and `sandbox` images from
+This runs `openshell-gateway-substrate` as one pod in the atespace: the
+gateway on one port and the endpoint of the agents on another, over TLS,
+with two Services, `openshell-gateway:17670` and `openshell-driver:17790`.
+It builds the gateway image and the agent image from this checkout, mirrors
+OpenShell's `supervisor` and `sandbox` images from
 `quay.io/ai-openshell` into the registry, makes the gateway's TLS pair and
 Ed25519 JWT keys and the driver's key for its replies to the agents, makes
 a certificate for the driver's endpoint from the launch CA of step 1 at each
