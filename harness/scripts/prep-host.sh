@@ -27,7 +27,7 @@ step() { printf '\n== %s %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
 
 step "packages"
 apt-get update -q
-apt-get install -y -q build-essential pkg-config libssl-dev git curl jq gettext-base openssl ca-certificates zstd rsync >/dev/null
+apt-get install -y -q build-essential cmake pkg-config libssl-dev git curl jq gettext-base openssl ca-certificates zstd rsync >/dev/null
 
 step "docker"
 if ! command -v docker >/dev/null; then

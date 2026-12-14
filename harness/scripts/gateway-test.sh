@@ -83,8 +83,7 @@ diagnose() {
   echo "#### diagnostics"
   for s in "${!ID[@]}"; do phase "$s"; done
   kubectl-ate get actors -a "$ATESPACE" 2>/dev/null
-  echo "#### driver log"; kubectl -n "$ATESPACE" logs deploy/openshell-gateway -c driver --tail=30 2>/dev/null
-  echo "#### gateway log"; kubectl -n "$ATESPACE" logs deploy/openshell-gateway -c gateway --tail=40 2>/dev/null | sed -e 's/\x1b\[[0-9;]*m//g' | grep -v 'request{' | cut -c1-240
+  echo "#### gateway log"; kubectl -n "$ATESPACE" logs deploy/openshell-gateway --tail=70 2>/dev/null | sed -e 's/\x1b\[[0-9;]*m//g' | grep -v 'request{' | cut -c1-240
   actor_messages
 }
 finish() {

@@ -101,7 +101,7 @@ python3 "$REPO/harness/scripts/listen-once.py" "$OUT/host-probe.port" &
 LISTENER=$!
 for _ in $(seq 50); do [ -s "$OUT/host-probe.port" ] && break; sleep 0.1; done
 [ -s "$OUT/host-probe.port" ] || fail "listen-once.py wrote no port"
-kubectl -n "$ATESPACE" exec deploy/openshell-gateway -c driver -- \
+kubectl -n "$ATESPACE" exec deploy/openshell-gateway -- \
   timeout 10 bash -c "exec 3<>/dev/tcp/host.openshell.internal/$(cat "$OUT/host-probe.port")" > "$OUT/host-probe.log" 2>&1 || {
   cat "$OUT/host-probe.log" >&2
   fail "a pod does not reach this host as host.openshell.internal: see the host firewall notes of the README"

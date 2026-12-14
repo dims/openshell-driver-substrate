@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A stock OpenShell gateway and this driver as one pod in the harness cluster,
+# The OpenShell gateway with this driver linked in, as a pod in the harness cluster,
 # the Services the actors dial, the access policy the driver needs, the images
 # the driver puts into each actor, the certificate of the driver's endpoint
 # from the launch CA of kind-up.sh, the name host.openshell.internal in
@@ -48,7 +48,6 @@ export ATESPACE=${ATESPACE:-ate-openshell-microvm}
 . "$REPO/harness/scripts/pins.sh"
 OPENSHELL_VERSION=${OPENSHELL_VERSION:-$OPENSHELL_REV}
 OPENSHELL_REGISTRY=${OPENSHELL_REGISTRY:-quay.io/ai-openshell}
-GATEWAY_IMAGE_REF=$OPENSHELL_REGISTRY/gateway:$OPENSHELL_VERSION
 export GATEWAY_PORT=17670 GATEWAY_HEALTH_PORT=17671 LAUNCH_PORT=17790 LAUNCH_AUDIENCE=openshell-driver-substrate
 export GATEWAY_HOST=openshell-gateway.${ATESPACE}.svc.cluster.local LAUNCH_HOST=openshell-driver.${ATESPACE}.svc.cluster.local
 export MODEL_HOST=${MODEL_HOST:-ollama.${ATESPACE}.svc.cluster.local} MODEL_PORT=${MODEL_PORT:-11434}
@@ -128,21 +127,23 @@ cli=$(openshell --version)
 echo "$cli"
 is_version "$cli" || fail "the openshell CLI on PATH is not $OPENSHELL_VERSION"
 
-step "driver image"
-# build.rs reads the proto from this clone, which kind-up.sh made.
+step "gateway image"
+# The driver's build.rs reads the proto from this clone, which kind-up.sh made.
 export SUBSTRATE_DIR=${SUBSTRATE_DIR:-$WORK/substrate}
 # A build for a target that the environment names writes to another place.
-rm -f "$REPO/target/release/openshell-driver-substrate"
-cargo build -q --release --locked --manifest-path "$REPO/Cargo.toml" --target-dir "$REPO/target" -p openshell-driver-substrate
+rm -f "$REPO/gateway/target/release/openshell-gateway-substrate"
+cargo build -q --release --locked --features vendored-z3 --manifest-path "$REPO/gateway/Cargo.toml" --target-dir "$REPO/gateway/target" \
+  > "$DIR/gateway-build.log" 2>&1 || { tail -20 "$DIR/gateway-build.log"; fail "the build of the gateway"; }
 mkdir -p "$DIR/image"
-cp "$REPO/target/release/openshell-driver-substrate" "$DIR/image/"
-cp "$REPO/harness/gateway/driver.Dockerfile" "$DIR/image/Dockerfile"
-docker build -q --provenance=false --sbom=false -t "$REGISTRY/openshell-driver-substrate:dev" "$DIR/image" >/dev/null
-docker push -q "$REGISTRY/openshell-driver-substrate:dev" >/dev/null
-DRIVER_IMAGE=$REGISTRY/openshell-driver-substrate:dev@$("$CRANE" digest "$REGISTRY/openshell-driver-substrate:dev")
-GATEWAY_IMAGE=$GATEWAY_IMAGE_REF@$("$CRANE" digest "$GATEWAY_IMAGE_REF")
-export DRIVER_IMAGE GATEWAY_IMAGE
-echo "$DRIVER_IMAGE"
+cp "$REPO/gateway/target/release/openshell-gateway-substrate" "$DIR/image/"
+cp "$REPO/harness/gateway/gateway.Dockerfile" "$DIR/image/Dockerfile"
+gateway=$("$DIR/image/openshell-gateway-substrate" --version)
+echo "$gateway"
+built_at "$gateway" "$OPENSHELL_REV" "$WORK/openshell" || fail "the gateway is not a build of OpenShell $OPENSHELL_REV"
+docker build -q --provenance=false --sbom=false -t "$REGISTRY/openshell-gateway-substrate:dev" "$DIR/image" >/dev/null
+docker push -q "$REGISTRY/openshell-gateway-substrate:dev" >/dev/null
+GATEWAY_IMAGE=$REGISTRY/openshell-gateway-substrate:dev@$("$CRANE" digest "$REGISTRY/openshell-gateway-substrate:dev")
+export GATEWAY_IMAGE
 echo "$GATEWAY_IMAGE"
 
 step "agent and OpenShell images"

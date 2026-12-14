@@ -40,13 +40,13 @@ wait_no_actor() {  # seconds: the gateway deletes an actor after its answer
   for ((i = 0; i < $1; i++)); do [ "$(actors)" = 0 ] && return 0; sleep 1; done
   return 1
 }
-driver_log() { kubectl -n "$ATESPACE" logs deploy/openshell-gateway -c driver --since-time="$1" 2>/dev/null; }
+driver_log() { kubectl -n "$ATESPACE" logs deploy/openshell-gateway --since-time="$1" 2>/dev/null; }
 diagnose() {
   echo "#### diagnostics"
   os sandbox list
   kubectl-ate get actors -a "$ATESPACE" 2>/dev/null
   kubectl-ate get workers 2>/dev/null
-  echo "#### driver log"; kubectl -n "$ATESPACE" logs deploy/openshell-gateway -c driver --tail=40 2>/dev/null
+  echo "#### gateway log"; kubectl -n "$ATESPACE" logs deploy/openshell-gateway --tail=40 2>/dev/null
 }
 finish() {
   [ "$rc" -eq 0 ] || diagnose

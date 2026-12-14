@@ -50,7 +50,7 @@ diagnose() {
   echo "#### diagnostics"
   os sandbox list
   kubectl-ate get actors -a "$ATESPACE" 2>/dev/null
-  echo "#### driver log"; kubectl -n "$ATESPACE" logs deploy/openshell-gateway -c driver --tail=30 2>/dev/null
+  echo "#### gateway log"; kubectl -n "$ATESPACE" logs deploy/openshell-gateway --tail=30 2>/dev/null
   echo "#### agent messages"
   kubectl logs -n "$ATESPACE" -l ate.dev/worker-pool --tail=-1 2>/dev/null |
     jq -r 'select(.message | test("agent")) | "\(.time[11:19]) \(.labels."ate.actor.container.name")\t\(.message)"' 2>/dev/null |
