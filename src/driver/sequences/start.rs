@@ -550,10 +550,10 @@ async fn a_failed_start_says_what_an_agent_reported() {
     f.stop("s1").await.unwrap();
     // The agent of the sandbox container has no child, and Substrate's
     // probe then ends the resume.
-    let tickets = f.tickets.clone();
+    let launches = f.pooled.launches.clone();
     f.fake.before("ResumeActor", move |_| {
-        let text = "the sandbox container: no child".to_string();
-        assert_eq!(tickets.report("s1", "uid-1", None, text), Reported::First);
+        let text = "the sandbox container: no child";
+        assert_eq!(reported(&launches, None, text), Reported::First);
     });
     f.fake.fail_next(
         "ResumeActor",
@@ -581,7 +581,7 @@ fn a_child_ends_at_the_next_boot(f: &Fixture, text: &'static str) -> Arc<Mutex<O
                 let generation = agent(&launches, &tickets, &name, &uid).await;
                 let mut ended = ended.lock().unwrap();
                 if let (Some(generation), None) = (generation, &*ended) {
-                    let reported = tickets.report(&name, &uid, Some(&generation), text.to_string());
+                    let reported = reported(&launches, Some(&generation), text);
                     assert_eq!(reported, Reported::First);
                     *ended = Some(generation);
                 }
@@ -623,12 +623,13 @@ async fn a_start_with_a_report_fails_and_frees_the_worker() {
     assert!(f.pooled.withdrawn(&failed.route));
 
     // A later start has other keys. An agent of the boot that ended says
-    // its report again while the resume of that start runs.
-    let tickets = f.tickets.clone();
+    // its report again while the resume of that start runs: the report is
+    // not the one of that start.
+    let launches = f.pooled.launches.clone();
     f.fake.before("ResumeActor", move |_| {
         let generation = ended.lock().unwrap().clone().unwrap();
-        let reported = tickets.report("s1", "uid-1", Some(&generation), text.to_string());
-        assert_eq!(reported, Reported::Known);
+        let reported = reported(&launches, Some(&generation), text);
+        assert_eq!(reported, Reported::NoBoot);
     });
     f.start("s1", "generation-3").await.unwrap();
     assert_eq!(
@@ -664,10 +665,10 @@ async fn a_start_with_a_report_leaves_a_launch_with_another_route() {
     // container of the boot of the second start can start no child: its
     // agent takes no launch.
     f.fake.set_actor_state("s1", ActorState::Resuming);
-    let tickets = f.tickets.clone();
+    let launches = f.pooled.launches.clone();
     f.fake.before("ResumeActor", move |_| {
-        let text = "the sandbox container: not root".to_string();
-        assert_eq!(tickets.report("s1", "uid-1", None, text), Reported::First);
+        let text = "the sandbox container: not root";
+        assert_eq!(reported(&launches, None, text), Reported::First);
     });
     let err = f.start("s1", "generation-2").await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
@@ -818,15 +819,16 @@ async fn a_running_sandbox_whose_agent_reports_no_child_is_not_ready_until_its_n
     let f = fixture();
     f.create("s1").await.unwrap();
     let generation = f.took_one("generation-1");
+    // No start is under way: the report is the one of the boot that runs.
     let report = {
-        let tickets = f.tickets.clone();
+        let launches = f.pooled.launches.clone();
         move || {
-            let text = "the sandbox container: the child ended".to_string();
-            let reported = tickets.report("s1", "uid-1", Some(&generation), text);
-            assert_ne!(reported, Reported::OtherActor);
+            let text = "the sandbox container: the child ended";
+            reported(&launches, Some(&generation), text)
         }
     };
-    report();
+    assert_eq!(report(), Reported::First);
+    assert_eq!(report(), Reported::Known);
     let get = || async {
         let request = GetSandboxRequest {
             sandbox_id: "s1".to_string(),
@@ -845,7 +847,9 @@ async fn a_running_sandbox_whose_agent_reports_no_child_is_not_ready_until_its_n
 
     f.stop("s1").await.unwrap();
     // The agent of the boot before the stop says it again, late.
-    f.fake.before("ResumeActor", move |_| report());
+    f.fake.before("ResumeActor", move |_| {
+        assert_eq!(report(), Reported::NoBoot)
+    });
     f.start("s1", "generation-2").await.unwrap();
     assert!(has(&get().await, "Ready", "True"));
 }

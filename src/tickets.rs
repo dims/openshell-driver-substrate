@@ -19,6 +19,7 @@ use tokio::sync::watch;
 use wire::Manifest;
 
 use crate::plan::Launch;
+use crate::registry::{LaunchState, Launched};
 
 #[derive(Default)]
 pub struct Tickets {
@@ -30,8 +31,27 @@ struct Actor {
     /// A token of an earlier actor of the name gets nothing.
     uid: String,
     ticket: Option<Ticket>,
-    /// The first report since the last start.
-    failed: Option<String>,
+    /// Why a container of the actor has no child. It goes at the next
+    /// start.
+    failed: Option<Failed>,
+}
+
+struct Failed {
+    /// Of the launch of the start, or of the boot, that has the report.
+    generation: String,
+    text: String,
+}
+
+impl Actor {
+    /// `text` is the report of the start whose launch has `generation`,
+    /// when that start has none.
+    fn fail(&mut self, generation: String, text: String) -> Reported {
+        if self.failed.is_some() {
+            return Reported::Known;
+        }
+        self.failed = Some(Failed { generation, text });
+        Reported::First
+    }
 }
 
 struct Ticket {
@@ -106,16 +126,19 @@ pub enum NoStart {
     Stale,
 }
 
-/// What the driver did with a report of an agent.
+/// What the driver did with a report that a container has no child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reported {
-    /// It is the first since the last start: the reason that the driver
-    /// shows for the sandbox.
+    /// It is the first of its start or of its boot: the reason that the
+    /// driver shows for the sandbox.
     First,
-    /// The driver has a report of this start, or the report is of the boot
-    /// before it.
+    /// The driver has a report of this start or of this boot.
     Known,
-    /// The report is of no start that is under way.
+    /// A stop of the boot is under way, and the driver keeps nothing. The
+    /// agent reports again: the boot runs still then, or it is over.
+    Stopping,
+    /// The report is of no start that is under way and of no boot that
+    /// runs. The driver keeps nothing.
     NoBoot,
     /// The token is of another actor of the name.
     OtherActor,
@@ -137,7 +160,15 @@ pub enum Answer {
     NoTicket,
     /// The token is of another actor of the name.
     OtherActor,
+    /// The start has a report.
     Refused(&'static str),
+    /// The first question of the boot named another directory or key. The
+    /// launch is the one of the start: `Tickets::launch_failed` keeps the
+    /// refusal for that start only.
+    OtherQuestion(Box<Launch>),
+    /// The driver did not keep the directory of the question, and why. The
+    /// launch is the one of the start, as for `OtherQuestion`.
+    NoWorkdir(Box<Launch>, String),
 }
 
 pub(crate) const NO_CHILD: &str = "a container of this start has no child";
@@ -194,7 +225,18 @@ impl Tickets {
     /// The answer to the agent of the actor, which asks for its manifest.
     /// Its workload starts in `workdir`, and `tls_spki` names the key of its
     /// TLS client.
-    pub fn ask(&self, name: &str, uid: &str, workdir: &str, tls_spki: &str) -> Answer {
+    ///
+    /// `keep` keeps the directory for the sandbox, or says why not. It runs
+    /// with the lock of the tickets, and only for a start whose boot
+    /// began: a question of no start keeps nothing.
+    pub fn ask(
+        &self,
+        name: &str,
+        uid: &str,
+        workdir: &str,
+        tls_spki: &str,
+        keep: impl FnOnce() -> Result<(), String>,
+    ) -> Answer {
         let mut actors = self.lock();
         let Some(actor) = actors.get_mut(name) else {
             return Answer::NoTicket;
@@ -209,11 +251,14 @@ impl Tickets {
         if actor.failed.is_some() {
             return Answer::Refused(NO_CHILD);
         }
+        if let Err(why) = keep() {
+            return Answer::NoWorkdir(Box::new(ticket.launch.clone()), why);
+        }
         match &ticket.boot {
             Some(boot) if boot.workdir == workdir && boot.tls_spki == tls_spki => {
                 Answer::Known(boot.outcome.clone())
             }
-            Some(_) => Answer::Refused(OTHER_QUESTION),
+            Some(_) => Answer::OtherQuestion(Box::new(ticket.launch.clone())),
             None => {
                 let (sender, outcome) = watch::channel(None);
                 ticket.boot = Some(Boot {
@@ -256,36 +301,99 @@ impl Tickets {
         held.then(change)
     }
 
-    /// A container of the actor has no child: the one of generation `about`
-    /// ended or did not start, or the container can start none.
-    pub fn report(&self, name: &str, uid: &str, about: Option<&str>, text: String) -> Reported {
+    /// An agent of the actor says that its container has no child: the one
+    /// of generation `about` ended or did not start, or the container can
+    /// start none and names no generation.
+    ///
+    /// While a start of the actor is under way, only that start has the
+    /// report: one that names the generation of its launch, or one with no
+    /// generation before the first question of its boot. With no start
+    /// under way, the boot that runs has it: `record` reads the launch of
+    /// the actor, with the lock of the tickets, and the report names its
+    /// generation. A driver that started again holds no start, and takes
+    /// the report of such a boot.
+    pub fn report(
+        &self,
+        name: &str,
+        uid: &str,
+        about: Option<&str>,
+        text: String,
+        record: impl FnOnce() -> Option<Launched>,
+    ) -> Reported {
         let mut actors = self.lock();
-        let actor = actors.entry(name.to_string()).or_insert_with(|| Actor {
-            uid: uid.to_string(),
-            ticket: None,
-            failed: None,
-        });
+        if let Some(actor) = actors.get_mut(name) {
+            if actor.uid != uid {
+                return Reported::OtherActor;
+            }
+            if let Some(ticket) = &actor.ticket {
+                let generation = &ticket.launch.generation;
+                let of_start = match about {
+                    Some(about) => about == generation,
+                    None => ticket.armed && ticket.boot.is_none(),
+                };
+                if !of_start {
+                    return Reported::NoBoot;
+                }
+                let generation = generation.clone();
+                return actor.fail(generation, text);
+            }
+            // The agent says again, each 30 s, what the driver has.
+            let known = actor
+                .failed
+                .as_ref()
+                .map(|failed| failed.generation.as_str());
+            if about.is_some() && about == known {
+                return Reported::Known;
+            }
+        }
+        let Some(about) = about else {
+            return Reported::NoBoot;
+        };
+        let launch =
+            record().filter(|launch| launch.actor_uid == uid && launch.generation == about);
+        match launch.map(|launch| launch.state) {
+            Some(LaunchState::Launched) => {
+                let failed = Some(Failed {
+                    generation: about.to_string(),
+                    text,
+                });
+                let actor = Actor {
+                    uid: uid.to_string(),
+                    ticket: None,
+                    failed,
+                };
+                actors.insert(name.to_string(), actor);
+                Reported::First
+            }
+            Some(LaunchState::Stopping) => Reported::Stopping,
+            _ => Reported::NoBoot,
+        }
+    }
+
+    /// The driver refused a question of the agent of the actor
+    /// `(name, uid)` before it asked for the ticket, and `text` says why:
+    /// the report of the start whose boot began. A question of no such
+    /// start is no report.
+    pub fn refused(&self, name: &str, uid: &str, text: String) -> Reported {
+        let mut actors = self.lock();
+        let Some(actor) = actors.get_mut(name) else {
+            return Reported::NoBoot;
+        };
         if actor.uid != uid {
             return Reported::OtherActor;
         }
-        // An agent of the boot before this start says again, each 30 s,
-        // what ended there.
-        let earlier = actor
-            .ticket
-            .as_ref()
-            .is_some_and(|ticket| about.is_some_and(|about| about != ticket.launch.generation));
-        if earlier || actor.failed.is_some() {
-            return Reported::Known;
-        }
-        actor.failed = Some(text);
-        Reported::First
+        let Some(ticket) = actor.ticket.as_ref().filter(|ticket| ticket.armed) else {
+            return Reported::NoBoot;
+        };
+        let generation = ticket.launch.generation.clone();
+        actor.fail(generation, text)
     }
 
     /// The launch `launch` of a boot of the actor `(name, uid)` gave no
-    /// manifest: the report of its start, while that start is under way.
-    /// A launch that comes back after its start is no report of a later
-    /// start of the actor, and makes no entry for a name that the driver
-    /// forgot.
+    /// manifest, or the driver refused a question for its ticket: the
+    /// report of its start, while that start is under way. A launch that
+    /// comes back after its start is no report of a later start of the
+    /// actor, and makes no entry for a name that the driver forgot.
     pub fn launch_failed(&self, name: &str, uid: &str, launch: &Launch, text: String) -> Reported {
         let mut actors = self.lock();
         let own = |ticket: &Ticket| {
@@ -297,20 +405,16 @@ impl Tickets {
         let Some(actor) = actor else {
             return Reported::NoBoot;
         };
-        if actor.failed.is_some() {
-            return Reported::Known;
-        }
-        actor.failed = Some(text);
-        Reported::First
+        actor.fail(launch.generation.clone(), text)
     }
 
-    /// Why a container of the actor has no child, when an agent said so
-    /// after the last start began.
+    /// Why a container of the actor has no child, when the driver has a
+    /// report of its last start or of the boot that runs.
     #[must_use]
     pub fn failed(&self, name: &str, uid: &str) -> Option<String> {
         let actors = self.lock();
         let actor = actors.get(name).filter(|actor| actor.uid == uid)?;
-        actor.failed.clone()
+        actor.failed.as_ref().map(|failed| failed.text.clone())
     }
 }
 
@@ -320,6 +424,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::plan::tests::launch_of;
+    use crate::registry::tests::launched;
 
     pub(crate) fn manifest(generation: &str, program: &str) -> Manifest {
         Manifest {
@@ -343,7 +448,7 @@ pub(crate) mod tests {
         /// The question of the agent of the actor `a` of uid `uid`. Its
         /// workload starts in `/app`.
         fn asks(&self, uid: &str) -> Answer {
-            self.ask("a", uid, "/app", SPKI)
+            self.ask("a", uid, "/app", SPKI, || Ok(()))
         }
 
         /// `while_held` runs a change for the start.
@@ -373,6 +478,17 @@ pub(crate) mod tests {
             Answer::Refused(why) => why,
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The registry has the launch of the actor `u1` of `a`, of generation
+    /// `generation`, in `state`.
+    fn record(generation: &str, state: LaunchState) -> impl Fn() -> Option<Launched> {
+        let launch = Launched {
+            generation: generation.to_string(),
+            state,
+            ..launched("a", "r1")
+        };
+        move || Some(launch.clone())
     }
 
     #[test]
@@ -417,10 +533,12 @@ pub(crate) mod tests {
         let tickets = Tickets::default();
         let start = tickets.put("a", "u1", launch("g1"), || true).unwrap();
         start.arm();
-        let (_, outcome) = first(tickets.asks("u1"));
+        let (took, outcome) = first(tickets.asks("u1"));
         for (workdir, tls_spki) in [("/other", SPKI), ("/app", "another key")] {
-            let answer = tickets.ask("a", "u1", workdir, tls_spki);
-            assert_eq!(refused(answer), OTHER_QUESTION);
+            let answer = tickets.ask("a", "u1", workdir, tls_spki, || Ok(()));
+            // The refusal names the launch of its start.
+            let of_start = matches!(&answer, Answer::OtherQuestion(of) if of.generation == took);
+            assert!(of_start, "{answer:?}");
         }
         // The launch of the first question goes on.
         assert_eq!(known(tickets.asks("u1")), None);
@@ -433,7 +551,47 @@ pub(crate) mod tests {
         drop(start);
         let later = tickets.put("a", "u1", launch("g2"), || true).unwrap();
         later.arm();
-        first(tickets.ask("a", "u1", "/app", "another key"));
+        first(tickets.ask("a", "u1", "/app", "another key", || Ok(())));
+    }
+
+    #[test]
+    fn a_question_keeps_its_directory_for_a_start_whose_boot_began_only() {
+        let tickets = Tickets::default();
+        let kept = std::cell::Cell::new(0);
+        let ask = |uid, keep: Result<(), String>| {
+            tickets.ask("a", uid, "/app", SPKI, || {
+                kept.set(kept.get() + 1);
+                keep
+            })
+        };
+        assert!(matches!(ask("u1", Ok(())), Answer::NoTicket));
+        let launch = launch("g1");
+        let generation = launch.generation.clone();
+        let start = tickets.put("a", "u1", launch, || true).unwrap();
+        assert!(matches!(ask("u1", Ok(())), Answer::NoTicket));
+        start.arm();
+        assert!(matches!(ask("u2", Ok(())), Answer::OtherActor));
+        assert_eq!(kept.get(), 0);
+
+        // A directory that the driver did not keep takes no launch. The
+        // refusal names the launch of its start.
+        let answer = ask("u1", Err("another directory".to_string()));
+        let Answer::NoWorkdir(of, why) = answer else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(
+            (of.generation, why.as_str()),
+            (generation, "another directory")
+        );
+        first(ask("u1", Ok(())));
+        assert_eq!(kept.get(), 2);
+        // A start with a report keeps no directory.
+        assert_eq!(
+            tickets.refused("a", "u1", "no key".to_string()),
+            Reported::First
+        );
+        assert_eq!(refused(ask("u1", Ok(()))), NO_CHILD);
+        assert_eq!(kept.get(), 2);
     }
 
     #[test]
@@ -457,8 +615,10 @@ pub(crate) mod tests {
         let start = tickets.put("a", "u1", launch("g1"), || true).unwrap();
         start.arm();
         assert_eq!(tickets.failed("a", "u1"), None);
-        let report = |about, text: &str| tickets.report("a", "u1", about, text.to_string());
-        assert_eq!(report(Some("g1"), "the child ended"), Reported::Known);
+        let report =
+            |about, text: &str| tickets.report("a", "u1", about, text.to_string(), || None);
+        // The generation of the gateway is not the one of the launch.
+        assert_eq!(report(Some("g1"), "the child ended"), Reported::NoBoot);
         let (generation, _outcome) = first(tickets.asks("u1"));
         assert_eq!(
             report(Some(&generation), "the child ended"),
@@ -476,7 +636,7 @@ pub(crate) mod tests {
         // The agent of the boot of g1 says again that its child ended.
         assert_eq!(
             report(Some(&generation), "the child ended"),
-            Reported::Known
+            Reported::NoBoot
         );
         assert_eq!(tickets.failed("a", "u1"), None);
         // A container that can start no child.
@@ -495,13 +655,14 @@ pub(crate) mod tests {
         assert!(matches!(tickets.asks("u1"), Answer::OtherActor));
         assert!(!tickets.holds("a", "u1", &generation));
         assert!(tickets.holds("a", "u2", &generation));
-        let report = |uid, text: &str| tickets.report("a", uid, None, text.to_string());
-        assert_eq!(report("u1", "the child ended"), Reported::OtherActor);
+        let report =
+            |uid, about, text: &str| tickets.report("a", uid, about, text.to_string(), || None);
+        assert_eq!(report("u1", None, "the child ended"), Reported::OtherActor);
         assert_eq!(tickets.failed("a", "u2"), None);
         assert_eq!(tickets.failed("a", "u1"), None);
         // The question of the other actor took nothing.
         first(tickets.asks("u2"));
-        assert_eq!(report("u2", "no child"), Reported::First);
+        assert_eq!(report("u2", Some(&generation), "no child"), Reported::First);
         assert_eq!(tickets.failed("a", "u1"), None);
     }
 
@@ -552,21 +713,156 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_report_stays_after_the_start_and_goes_with_the_actor() {
+    fn a_report_with_a_start_under_way_is_of_that_start_or_of_nothing() {
         let tickets = Tickets::default();
-        drop(tickets.put("a", "u1", launch("g1"), || true).unwrap());
+        // The boot of the start before runs: the registry has its launch.
+        let runs = record("g0", LaunchState::Launched);
         let report =
-            |name, uid, about, text: &str| tickets.report(name, uid, about, text.to_string());
+            |about: Option<&str>| tickets.report("a", "u1", about, "no child".to_string(), &runs);
+        let start = tickets.put("a", "u1", launch("g1"), || true).unwrap();
+        // The start did not end the boot before it yet.
+        assert_eq!(report(None), Reported::NoBoot);
+        assert_eq!(report(Some("g0")), Reported::NoBoot);
+        start.arm();
+        assert_eq!(report(Some("g0")), Reported::NoBoot);
+        // After the first question of the boot, a report names the
+        // generation of its launch.
+        let (generation, _outcome) = first(tickets.asks("u1"));
+        assert_eq!(report(None), Reported::NoBoot);
+        assert_eq!(tickets.failed("a", "u1"), None);
+        assert_eq!(report(Some(&generation)), Reported::First);
+        assert_eq!(report(Some(&generation)), Reported::Known);
+        assert_eq!(tickets.failed("a", "u1").unwrap(), "no child");
+    }
+
+    #[test]
+    fn a_report_with_no_start_under_way_is_of_the_boot_that_runs() {
+        use LaunchState::{Launched, Launching, Retired, Stopping};
+        let text = || "no child".to_string();
+        for (state, about, uid, reported) in [
+            (Launched, Some("g1"), "u1", Reported::First),
+            (Launched, Some("g2"), "u1", Reported::NoBoot),
+            (Launched, Some("g1"), "u2", Reported::NoBoot),
+            (Launched, None, "u1", Reported::NoBoot),
+            (Stopping, Some("g1"), "u1", Reported::Stopping),
+            (Launching, Some("g1"), "u1", Reported::NoBoot),
+            (Retired, Some("g1"), "u1", Reported::NoBoot),
+        ] {
+            // A driver that started again has no entry of the actor.
+            let tickets = Tickets::default();
+            let first = reported == Reported::First;
+            let got = tickets.report("a", uid, about, text(), record("g1", state));
+            assert_eq!(got, reported, "{state:?} {about:?} {uid}");
+            assert_eq!(tickets.failed("a", uid), first.then(text));
+            // Only a report that the driver keeps makes an entry.
+            let other = matches!(tickets.asks("u9"), Answer::OtherActor);
+            assert_eq!(other, first, "{state:?} {about:?} {uid}");
+        }
+        let tickets = Tickets::default();
+        let got = tickets.report("a", "u1", Some("g1"), text(), || None);
+        assert_eq!(got, Reported::NoBoot);
+
+        // The driver keeps the first report of a boot, and knows the next.
+        let report = |about, text: &str, record| {
+            tickets.report("a", "u1", Some(about), text.to_string(), record)
+        };
+        let failed = || tickets.failed("a", "u1").unwrap();
         assert_eq!(
-            report("a", "u1", Some("g1"), "the child ended"),
+            report("g1", "the child ended", record("g1", Launched)),
             Reported::First
         );
-        assert_eq!(tickets.failed("a", "u1").unwrap(), "the child ended");
-        // The driver started again and holds nothing for the actor.
-        assert_eq!(report("b", "u7", None, "no child"), Reported::First);
-        assert_eq!(tickets.failed("b", "u7").unwrap(), "no child");
+        for state in [Launched, Stopping, Retired] {
+            let again = report("g1", "a later text", record("g1", state));
+            assert_eq!(again, Reported::Known, "{state:?}");
+        }
+        assert_eq!(failed(), "the child ended");
+        // The report of another boot is not known.
+        assert_eq!(
+            report("g2", "a later text", record("g1", Retired)),
+            Reported::NoBoot
+        );
+        assert_eq!(
+            report("g2", "a later text", record("g2", Stopping)),
+            Reported::Stopping
+        );
+        assert_eq!(failed(), "the child ended");
+        assert_eq!(
+            report("g2", "a later text", record("g2", Launched)),
+            Reported::First
+        );
+        assert_eq!(failed(), "a later text");
+    }
+
+    #[test]
+    fn a_report_of_a_start_that_ended_is_known_and_goes_with_the_actor() {
+        let tickets = Tickets::default();
+        let start = tickets.put("a", "u1", launch("g1"), || true).unwrap();
+        start.arm();
+        let (generation, _outcome) = first(tickets.asks("u1"));
+        let retired = record(&generation, LaunchState::Retired);
+        let report =
+            |about| tickets.report("a", "u1", Some(about), "no child".to_string(), &retired);
+        assert_eq!(report(&generation), Reported::First);
+        // The start ended, and its actor runs still: the agent says it
+        // again.
+        drop(start);
+        assert_eq!(report(&generation), Reported::Known);
+        assert_eq!(report("another generation"), Reported::NoBoot);
+        assert_eq!(tickets.failed("a", "u1").unwrap(), "no child");
 
         tickets.forget("a");
         assert_eq!(tickets.failed("a", "u1"), None);
+        assert_eq!(report(&generation), Reported::NoBoot);
+    }
+
+    #[test]
+    fn a_report_for_a_name_that_the_driver_forgot_keeps_nothing() {
+        let tickets = Tickets::default();
+        let start = tickets.put("a", "u1", launch("g1"), || true).unwrap();
+        start.arm();
+        let (generation, _outcome) = first(tickets.asks("u1"));
+        // The delete of the sandbox retires the launch and forgets the name.
+        tickets.forget("a");
+        drop(start);
+        let retired = record(&generation, LaunchState::Retired);
+        for about in [Some(generation.as_str()), None] {
+            let text = || "late".to_string();
+            assert_eq!(
+                tickets.report("a", "u1", about, text(), &retired),
+                Reported::NoBoot
+            );
+            assert_eq!(
+                tickets.report("a", "u1", about, text(), || None),
+                Reported::NoBoot
+            );
+        }
+        assert_eq!(
+            tickets.refused("a", "u1", "late".to_string()),
+            Reported::NoBoot
+        );
+        assert_eq!(tickets.failed("a", "u1"), None);
+        // The tickets have no entry of the name: a later actor of it is no
+        // other actor.
+        assert!(matches!(tickets.asks("u2"), Answer::NoTicket));
+    }
+
+    #[test]
+    fn a_refused_question_is_the_report_of_a_start_whose_boot_began_only() {
+        let tickets = Tickets::default();
+        let refused = |uid| tickets.refused("a", uid, "no key".to_string());
+        assert_eq!(refused("u1"), Reported::NoBoot);
+        assert!(matches!(tickets.asks("u2"), Answer::NoTicket));
+        let start = tickets.put("a", "u1", launch("g1"), || true).unwrap();
+        assert_eq!(refused("u1"), Reported::NoBoot);
+        start.arm();
+        assert_eq!(refused("u2"), Reported::OtherActor);
+        assert_eq!(tickets.failed("a", "u1"), None);
+        // Also after the first question of the boot.
+        first(tickets.asks("u1"));
+        assert_eq!(refused("u1"), Reported::First);
+        assert_eq!(refused("u1"), Reported::Known);
+        assert_eq!(tickets.failed("a", "u1").unwrap(), "no key");
+        drop(start);
+        assert_eq!(refused("u1"), Reported::NoBoot);
     }
 }

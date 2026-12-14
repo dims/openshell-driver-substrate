@@ -103,7 +103,7 @@ async fn agent(
     uid: &str,
 ) -> Option<String> {
     let key = crate::leaf::spki_der(&client_key().1).unwrap();
-    let asked = tickets.ask(name, uid, "/sandbox", &key.tls_spki());
+    let asked = tickets.ask(name, uid, "/sandbox", &key.tls_spki(), || Ok(()));
     let Answer::First { launch, outcome } = asked else {
         return None;
     };
@@ -244,11 +244,19 @@ impl Fixture {
 /// The generation of the launch that the agent of the first actor of `id`
 /// gets now.
 fn generation_of(tickets: &Tickets, id: &str) -> Option<String> {
-    match tickets.ask(id, "uid-1", "/sandbox", &client_key().1) {
+    match tickets.ask(id, "uid-1", "/sandbox", &client_key().1, || Ok(())) {
         Answer::First { launch, .. } => Some(launch.generation),
         Answer::NoTicket => None,
         other => panic!("{other:?}"),
     }
+}
+
+/// What the driver does with a report of the agent of the first actor of
+/// `s1`, as the endpoint gives it to the tickets.
+fn reported(launches: &Launches, about: Option<&str>, text: &str) -> Reported {
+    let record = || launches.registry.launch("s1");
+    let tickets = &launches.tickets;
+    tickets.report("s1", "uid-1", about, text.to_string(), record)
 }
 
 /// What a hook of the fake reads of the launch of `s1` and of the pool: the

@@ -12,8 +12,8 @@ const CHILD_ENDED: &str = "the child ended";
 
 /// An agent of the boot of `live` says that its child ended.
 fn child_ended(f: &Fixture, live: Launched) -> Launched {
-    let (uid, about) = (&live.actor_uid, Some(live.generation.as_str()));
-    let reported = f.tickets.report("s1", uid, about, CHILD_ENDED.to_string());
+    let about = Some(live.generation.as_str());
+    let reported = reported(&f.pooled.launches, about, CHILD_ENDED);
     assert_eq!(reported, Reported::First);
     live
 }

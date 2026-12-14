@@ -9,11 +9,10 @@ use super::*;
 async fn delete_removes_the_actor_and_the_report() {
     let f = fixture();
     f.create("s1").await.unwrap();
-    f.stop("s1").await.unwrap();
-    let reported = f
-        .tickets
-        .report("s1", "uid-1", None, "no child".to_string());
+    let generation = f.took_one("generation-1");
+    let reported = reported(&f.pooled.launches, Some(&generation), "no child");
     assert_eq!(reported, Reported::First);
+    f.stop("s1").await.unwrap();
     f.fake.take_calls();
     let mut notices = f.driver.notices.subscribe();
 
