@@ -15,9 +15,10 @@
 # Substrate clone the driver build reads its proto from, default
 # $WORK/substrate), REGISTRY (default localhost:5001), ATESPACE (default
 # ate-openshell-microvm), OPENSHELL_VERSION
-# (an image tag: a release version, or the commit of a main build; default the
-# commit Cargo.toml pins), OPENSHELL_REGISTRY (default quay.io/ai-openshell;
-# its supervisor and sandbox images are mirrored into REGISTRY for this
+# (the image tag of the commit Cargo.toml pins, which the gateway is a build
+# of: that commit, the default, or its release version), OPENSHELL_REGISTRY
+# (default quay.io/ai-openshell; its supervisor and sandbox images are
+# mirrored into REGISTRY for this
 # platform only, so run this on the architecture the cluster runs),
 # OPENSHELL_CLI_DIR (a directory with the CLI tarball and
 # openshell-checksums-sha256.txt, in place of the download of a release or
@@ -90,6 +91,13 @@ export DEFAULT_IMAGE
 step "openshell CLI"
 main_build=''
 [[ ! $OPENSHELL_VERSION =~ ^[0-9a-f]{40}$ ]] || main_build=1
+# The gateway is a build of the pin, so the CLI and the images are of it too.
+pinned=$OPENSHELL_VERSION
+if [ -z "$main_build" ]; then
+  pinned=$(git ls-remote https://github.com/ai-openshell/openshell "refs/tags/v$OPENSHELL_VERSION" "refs/tags/v$OPENSHELL_VERSION^{}" |
+    sort -k2 | tail -n 1 | cut -f1) || fail "no read of the tag v$OPENSHELL_VERSION of OpenShell"
+fi
+[ "$pinned" = "$OPENSHELL_REV" ] || fail "OPENSHELL_VERSION=$OPENSHELL_VERSION is not the commit $OPENSHELL_REV that Cargo.toml pins"
 is_version() {  # version text: of OPENSHELL_VERSION
   if [ -n "$main_build" ]; then built_at "$1" "$OPENSHELL_VERSION" "$WORK/openshell"; else [[ $1 == *" $OPENSHELL_VERSION" ]]; fi
 }
@@ -247,7 +255,7 @@ render "$REPO/harness/gateway/supervisor.yaml.tmpl" | kubectl apply -f - >/dev/n
 render "$REPO/harness/gateway/deployment.yaml.tmpl" | kubectl apply -f - >/dev/null
 kubectl -n "$ATESPACE" rollout restart deploy/openshell-gateway >/dev/null
 kubectl -n "$ATESPACE" rollout status deploy/openshell-gateway --timeout=300s >/dev/null ||
-  { kubectl -n "$ATESPACE" logs deploy/openshell-gateway --all-containers --tail=40; fail "the gateway pod did not come up"; }
+  { kubectl -n "$ATESPACE" logs deploy/openshell-gateway --tail=40; fail "the gateway pod did not come up"; }
 kubectl -n openshell-supervisor rollout status deploy/openshell-supervisor --timeout=300s >/dev/null ||
   { kubectl -n openshell-supervisor logs deploy/openshell-supervisor --tail=40; fail "the supervisor pod did not come up"; }
 echo "gateway https://$GATEWAY_HOST:$GATEWAY_PORT, endpoint of the agents https://$LAUNCH_HOST:$LAUNCH_PORT"

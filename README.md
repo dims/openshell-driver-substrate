@@ -435,8 +435,10 @@ default `1Gi`; `2Gi` runs on workers with `WORKER_MEMORY=4Gi`),
 sandbox, default 1000 and the uid; the test scripts and the helpdesk policy
 need the default).
 
-`OPENSHELL_VERSION` is an image tag: a release version, or the full commit
-hash of a main build, which is the default. A release has its CLI as a
+`OPENSHELL_VERSION` is the image tag of the commit that `Cargo.toml` pins:
+the full commit hash, which is the default, or the release version of that
+commit. The gateway is always a build of that commit, and `gateway-up.sh`
+refuses the version of another commit. A release has its CLI as a
 download. A main build has images for both architectures and no download of
 its CLI that stays: the rolling `dev` release has the CLI of the newest
 commit only. For a commit, `gateway-up.sh` builds the CLI from OpenShell's
