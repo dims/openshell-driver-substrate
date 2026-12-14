@@ -186,6 +186,12 @@ const UNDER_WAY: Refusal = (
 
 const NO_KEY: &str = "the question names no working directory or no key of a TLS client";
 
+/// The agent asks again.
+const NO_CHECK: Refusal = (
+    StatusCode::SERVICE_UNAVAILABLE,
+    "the driver could not check the key of the TLS client",
+);
+
 async fn agent(State(endpoint): State<Arc<Endpoint>>, headers: HeaderMap, body: Body) -> Response {
     match endpoint.answer(&headers, body).await {
         Ok(body) => body.into_response(),
@@ -263,15 +269,26 @@ impl Endpoint {
                 let (Some(workdir), Some(tls_spki)) = (workdir, tls_spki) else {
                     return Err(refuse(NO_KEY, NO_KEY));
                 };
-                leaf::spki_der(&tls_spki).map_err(|why| refuse(why, why))?;
+                let tls_key = leaf::spki_der(&tls_spki).map_err(|err| match err {
+                    leaf::KeyError::Refused(why) => refuse(why, why),
+                    // No report: the start goes on.
+                    leaf::KeyError::Unchecked => {
+                        tracing::warn!(
+                            actor = name,
+                            "agent question whose key the driver could not check"
+                        );
+                        NO_CHECK
+                    }
+                })?;
                 let workdir = self.workspace(name, &workdir).map_err(|why| {
                     let answer = "the working directory of the container is no workspace";
                     refuse(&why, answer)
                 })?;
-                let mut outcome = match self.tickets.ask(name, &uid, &workdir, &tls_spki) {
+                let asked = self.tickets.ask(name, &uid, &workdir, &tls_key.tls_spki());
+                let mut outcome = match asked {
                     Answer::First { launch, outcome } => {
                         let result = outcome.subscribe();
-                        self.boot(name, &uid, launch, workdir, tls_spki, outcome);
+                        self.boot(name, &uid, launch, workdir, tls_key, outcome);
                         result
                     }
                     Answer::Known(outcome) => outcome,
@@ -334,15 +351,13 @@ impl Endpoint {
         uid: &str,
         launch: Box<Launch>,
         workdir: String,
-        tls_spki: String,
+        key: leaf::ClientKey,
         outcome: watch::Sender<Outcome>,
     ) {
         let (endpoint, name, uid) = (self.clone(), name.to_string(), uid.to_string());
         tokio::spawn(async move {
             let launches = &endpoint.launches;
-            let result = launches
-                .launch(&name, &uid, &launch, &workdir, &tls_spki)
-                .await;
+            let result = launches.launch(&name, &uid, &launch, &workdir, &key).await;
             if let Err(text) = &result {
                 endpoint.report(&name, &uid, Some(&launch.generation), text);
             }

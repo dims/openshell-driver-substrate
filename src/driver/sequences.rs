@@ -102,8 +102,9 @@ async fn agent(
     name: &str,
     uid: &str,
 ) -> Option<String> {
-    let key = client_key().1;
-    let Answer::First { launch, outcome } = tickets.ask(name, uid, "/sandbox", &key) else {
+    let key = crate::leaf::spki_der(&client_key().1).unwrap();
+    let asked = tickets.ask(name, uid, "/sandbox", &key.tls_spki());
+    let Answer::First { launch, outcome } = asked else {
         return None;
     };
     let launched = launches.launch(name, uid, &launch, "/sandbox", &key).await;

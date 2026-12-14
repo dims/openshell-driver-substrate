@@ -447,8 +447,8 @@ impl Launches {
 
     /// The instance of the boot of the actor `(actor, uid)` that asked with
     /// `launch`: the pool has it when this returns the manifest of the
-    /// agent. The workload starts in `workdir`, and `tls_spki` names the key
-    /// that the relay of the agent dials the front with. The record of the
+    /// agent. The workload starts in `workdir`, and `key` is the key that
+    /// the relay of the agent dials the front with. The record of the
     /// launch is on the disk before the pool gets the registration. A
     /// launch whose start ended changes no record and gives `OVER`.
     pub async fn launch(
@@ -457,12 +457,11 @@ impl Launches {
         uid: &str,
         launch: &Launch,
         workdir: &str,
-        tls_spki: &str,
+        key: &leaf::ClientKey,
     ) -> Result<Manifest, String> {
-        let key = leaf::spki_der(tls_spki)?;
         let leaf = self
             .issuer
-            .sign(&key)
+            .sign(key)
             .map_err(|e| format!("the driver signed no client certificate: {e}"))?;
         let (route, sandbox) = (launch.route.as_str(), launch.sandbox_id.as_str());
         let record = Launched {
@@ -471,7 +470,7 @@ impl Launches {
             generation: launch.generation.clone(),
             route: route.to_string(),
             leaf_sha256: leaf.sha256,
-            tls_spki: tls_spki.to_string(),
+            tls_spki: key.tls_spki(),
             workdir: workdir.to_string(),
             state: LaunchState::Launching,
             failure: None,
@@ -729,9 +728,8 @@ pub(crate) mod tests {
             let launch = launch_of(id, "generation-1");
             let start = self.tickets.put(id, "u1", launch.clone(), || true).unwrap();
             start.arm();
-            self.launches
-                .launch(id, "u1", &launch, "/app", tls_spki)
-                .await
+            let key = leaf::spki_der(tls_spki).unwrap();
+            self.launches.launch(id, "u1", &launch, "/app", &key).await
         }
 
         /// The record of a launch of the sandbox `id` that the pool took.
@@ -889,11 +887,6 @@ pub(crate) mod tests {
             "the supervisor pool did not take the sandbox: the supervisor pool is not ready to place sandbox instances"
         );
         assert_eq!(no_pool.state("s2"), LaunchState::Retired);
-
-        // A key that is no P-256 key gets no certificate and no record.
-        let refused = pooled.launch("s3", "3059").await.unwrap_err();
-        assert!(refused.contains("P-256"), "{refused}");
-        assert_eq!(pooled.registry.launch("s3"), None);
     }
 
     #[tokio::test]
@@ -954,7 +947,7 @@ pub(crate) mod tests {
     async fn a_launch_of_a_start_that_ended_changes_nothing_of_the_start_after_it() {
         let pooled = pooled();
         pooled.registry.put("s1", "name-of-s1").unwrap();
-        let key = client_key().1;
+        let key = leaf::spki_der(&client_key().1).unwrap();
         // The first start ended before the launch of its boot came.
         let first = launch_of("s1", "generation-1");
         drop(

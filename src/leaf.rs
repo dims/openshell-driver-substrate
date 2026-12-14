@@ -82,16 +82,33 @@ fn date(time: SystemTime) -> Result<OffsetDateTime, String> {
 /// [`spki_der`] took.
 pub struct ClientKey(Vec<u8>);
 
+impl ClientKey {
+    /// The `tls_spki` of the key: the 182 lower-case hexadecimal digits of
+    /// its DER.
+    pub fn tls_spki(&self) -> String {
+        hex(&self.0)
+    }
+}
+
+/// Why [`spki_der`] gives no key.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyError {
+    /// The key is refused, with the reason.
+    Refused(&'static str),
+    /// The driver could not check the key.
+    Unchecked,
+}
+
 /// The key that `tls_spki` of a question names: 182 lower-case hexadecimal
 /// digits of the SubjectPublicKeyInfo of an uncompressed ECDSA P-256 key,
 /// and nothing else. The key is a point of the curve.
-pub fn spki_der(tls_spki: &str) -> Result<ClientKey, &'static str> {
+pub fn spki_der(tls_spki: &str) -> Result<ClientKey, KeyError> {
     const REFUSED: &str =
         "the key of the TLS client is not the SubjectPublicKeyInfo of a P-256 key";
     let digits = tls_spki.as_bytes();
     let digit = |byte: &u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte);
     if digits.len() != 2 * P256_SPKI_LEN || !digits.iter().all(digit) {
-        return Err(REFUSED);
+        return Err(KeyError::Refused(REFUSED));
     }
     let der: Vec<u8> = digits
         .chunks(2)
@@ -101,17 +118,24 @@ pub fn spki_der(tls_spki: &str) -> Result<ClientKey, &'static str> {
         })
         .collect();
     if der[..P256_SPKI_HEAD.len()] != P256_SPKI_HEAD || der[P256_SPKI_HEAD.len()] != 0x04 {
-        return Err(REFUSED);
+        return Err(KeyError::Refused(REFUSED));
     }
-    // A key agreement with the point fails when it is not on the curve.
     let point = &der[P256_SPKI_HEAD.len()..];
-    if aws_lc_rs::kx_group::SECP256R1
-        .start_and_complete(point)
-        .is_err()
-    {
-        return Err("the key is not a point of P-256");
-    }
+    let own = aws_lc_rs::kx_group::SECP256R1.start();
+    on_curve(own.map(|own| own.complete(point)))?;
     Ok(ClientKey(der))
+}
+
+/// What a key agreement with the point of a key says of the key. The outer
+/// result is the start of the agreement, for which the driver makes a key
+/// of its own from random bytes. The inner one is the end of the agreement,
+/// which fails when the point is not on the curve.
+fn on_curve<T, E>(agreement: Result<Result<T, E>, E>) -> Result<(), KeyError> {
+    match agreement {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(_)) => Err(KeyError::Refused("the key is not a point of P-256")),
+        Err(_) => Err(KeyError::Unchecked),
+    }
 }
 
 /// A client certificate of an agent.
@@ -459,8 +483,9 @@ pub(crate) mod tests {
 
     #[test]
     fn the_key_of_a_question_is_the_spki_of_a_p256_key_and_nothing_else() {
-        let refused =
-            Some("the key of the TLS client is not the SubjectPublicKeyInfo of a P-256 key");
+        let refused = Some(KeyError::Refused(
+            "the key of the TLS client is not the SubjectPublicKeyInfo of a P-256 key",
+        ));
         let (_, spki) = client_key();
         let ClientKey(der) = spki_der(&spki).unwrap();
         assert_eq!(der.len(), 91);
@@ -511,9 +536,11 @@ pub(crate) mod tests {
         for refused in [point([0x00; 64]), point([0xff; 64]), near] {
             assert_eq!(
                 spki_der(&hex(&refused)).err(),
-                Some("the key is not a point of P-256")
+                Some(KeyError::Refused("the key is not a point of P-256"))
             );
         }
+        // An agreement that did not start says nothing of the point.
+        assert_eq!(on_curve::<(), ()>(Err(())), Err(KeyError::Unchecked));
     }
 
     #[test]
