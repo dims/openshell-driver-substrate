@@ -55,8 +55,11 @@ fn fixture() -> Fixture {
     fake.at_wakeup({
         let (tickets, took) = (tickets.clone(), took.clone());
         move |name, uid| {
-            if let Some(generation) = agents(&tickets, name, uid) {
-                took.lock().unwrap().push(format!("{name} {generation}"));
+            let (tickets, took) = (tickets.clone(), took.clone());
+            async move {
+                if let Some(generation) = agents(&tickets, &name, &uid) {
+                    took.lock().unwrap().push(format!("{name} {generation}"));
+                }
             }
         }
     });

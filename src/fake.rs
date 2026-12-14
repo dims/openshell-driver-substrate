@@ -7,8 +7,11 @@
 //! `cmd/ateapi/internal/controlapi`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::{Mutex, MutexGuard};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use tokio::sync::oneshot;
 use tonic::Status;
 
 use crate::ateapi::{self, ActorState};
@@ -27,14 +30,17 @@ struct State {
     /// RPC to what a test does right before its next call.
     hooks: HashMap<&'static str, Hook>,
     pages: VecDeque<ateapi::ListActorsResponse>,
+    /// RPC to what its next call waits for.
+    holds: HashMap<&'static str, oneshot::Receiver<()>>,
     resume_hangs: bool,
+    resume_answer_lost: Option<Status>,
     /// What the agents of an actor do at a wakeup, by its name and uid.
     agents: Option<Agents>,
     calls: Vec<String>,
 }
 
 type Hook = Box<dyn FnOnce(&FakeControl) + Send>;
-type Agents = Box<dyn Fn(&str, &str) + Send>;
+type Agents = Arc<dyn Fn(String, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 #[derive(Default)]
 pub struct FakeControl(Mutex<State>);
@@ -129,6 +135,24 @@ impl FakeControl {
         self.state().hooks.insert(rpc, Box::new(change));
     }
 
+    /// The next `GetActor` or `SuspendActor`, as `rpc` says, waits until
+    /// the test sends or drops what this returns. `GetActor` waits with its
+    /// answer: the driver gets a read from before what the test does then.
+    /// `SuspendActor` waits before it writes.
+    pub fn hold_next(&self, rpc: &'static str) -> oneshot::Sender<()> {
+        assert!(matches!(rpc, "GetActor" | "SuspendActor"), "{rpc}");
+        let (release, held) = oneshot::channel();
+        self.state().holds.insert(rpc, held);
+        release
+    }
+
+    async fn held(&self, rpc: &'static str) {
+        let held = self.state().holds.remove(rpc);
+        if let Some(held) = held {
+            held.await.ok();
+        }
+    }
+
     /// An actor that something other than the driver made. It replaces an
     /// actor of the same name, as a delete and a create do.
     pub fn add_actor(&self, name: &str, template: &str, state: ActorState) {
@@ -150,15 +174,25 @@ impl FakeControl {
         fake.actors.insert(name.to_string(), actor);
     }
 
-    /// `agents` runs at each wakeup of an actor, before `ResumeActor`
-    /// returns. It makes no call to the fake.
-    pub fn at_wakeup(&self, agents: impl Fn(&str, &str) + Send + 'static) {
-        self.state().agents = Some(Box::new(agents));
+    /// `agents` runs at each wakeup of an actor, by its name and uid,
+    /// before `ResumeActor` returns.
+    pub fn at_wakeup<F, Fut>(&self, agents: F)
+    where
+        F: Fn(String, String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.state().agents = Some(Arc::new(move |name, uid| Box::pin(agents(name, uid))));
     }
 
     /// The next `ResumeActor` does not return: no wakeup probe gets its 200.
     pub fn hang_next_resume(&self) {
         self.state().resume_hangs = true;
+    }
+
+    /// The next `ResumeActor` does what it does, and its caller gets
+    /// `status`: the answer did not come.
+    pub fn lose_next_resume_answer(&self, status: Status) {
+        self.state().resume_answer_lost = Some(status);
     }
 
     /// The rules of the actor's egress policy.
@@ -216,13 +250,10 @@ impl ActorReader for FakeControl {
 
     async fn get_actor(&self, req: ateapi::GetActorRequest) -> Result<ateapi::Actor, Status> {
         let name = name_of(req.actor.as_ref());
-        let state = self.call("GetActor", &name)?;
+        let actor = self.call("GetActor", &name)?.actors.get(&name).cloned();
+        self.held("GetActor").await;
         // actor.go:211
-        state
-            .actors
-            .get(&name)
-            .cloned()
-            .ok_or_else(|| no_actor(&name))
+        actor.ok_or_else(|| no_actor(&name))
     }
 
     async fn list_actors(
@@ -360,33 +391,44 @@ impl ActorWriter for FakeControl {
         if hangs {
             std::future::pending::<()>().await;
         }
-        let mut state = self.state();
-        let State { actors, agents, .. } = &mut *state;
-        let actor = actors.get_mut(&name).ok_or_else(|| no_actor(&name))?;
-        // workflow_resume.go:87
-        check_guards(actor, &options.uid, options.version)?;
-        match state_of(actor) {
-            // workflow_resume.go:91-93
-            ActorState::Running => Ok(()),
-            ActorState::Suspended | ActorState::Resuming => {
-                set_state(actor, ActorState::Running);
-                // The wakeup probes get their 200 before the call returns.
-                if let (Some(agents), Some(metadata)) = (agents, &actor.metadata) {
-                    agents(&name, &metadata.uid);
+        let wakeup = {
+            let mut state = self.state();
+            let State { actors, agents, .. } = &mut *state;
+            let actor = actors.get_mut(&name).ok_or_else(|| no_actor(&name))?;
+            // workflow_resume.go:87
+            check_guards(actor, &options.uid, options.version)?;
+            match state_of(actor) {
+                // workflow_resume.go:91-93
+                ActorState::Running => None,
+                ActorState::Suspended | ActorState::Resuming => {
+                    set_state(actor, ActorState::Running);
+                    let uid = actor.metadata.as_ref().map(|m| m.uid.clone());
+                    agents.clone().zip(uid)
                 }
-                Ok(())
+                // workflow_resume.go:277-287
+                other => {
+                    return Err(Status::failed_precondition(format!(
+                        "AssignWorker prerequisite not met for Actor: {name} (got: {other:?})"
+                    )));
+                }
             }
-            // workflow_resume.go:277-287
-            other => Err(Status::failed_precondition(format!(
-                "AssignWorker prerequisite not met for Actor: {name} (got: {other:?})"
-            ))),
+        };
+        // The wakeup probes get their 200 before the call returns.
+        if let Some((agents, uid)) = wakeup {
+            agents(name, uid).await;
+        }
+        match self.state().resume_answer_lost.take() {
+            Some(status) => Err(status),
+            None => Ok(()),
         }
     }
 
     async fn suspend_actor(&self, req: ateapi::SuspendActorRequest) -> Result<(), Status> {
         let name = name_of(req.actor.as_ref());
         let options = req.options.unwrap_or_default();
-        let mut state = self.call("SuspendActor", &name)?;
+        drop(self.call("SuspendActor", &name)?);
+        self.held("SuspendActor").await;
+        let mut state = self.state();
         let actor = state.actors.get_mut(&name).ok_or_else(|| no_actor(&name))?;
         // workflow_suspend.go:152
         check_guards(actor, &options.uid, options.version)?;
@@ -440,5 +482,106 @@ impl ActorWriter for FakeControl {
             .remove(&name)
             .map(|_| ())
             .ok_or_else(|| no_actor(&name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tonic::Code;
+
+    use super::*;
+
+    fn a1() -> Option<ateapi::ObjectRef> {
+        Some(ateapi::ObjectRef {
+            name: "a1".to_string(),
+            ..Default::default()
+        })
+    }
+
+    /// The fake with the actor `a1` in `state`: `uid-1` at version 1.
+    fn with_a1(state: ActorState) -> FakeControl {
+        let fake = FakeControl::default();
+        fake.add_actor("a1", "t1", state);
+        fake
+    }
+
+    /// One poll of `call` gives no answer: it waits.
+    async fn waits<T>(call: &mut (impl Future<Output = T> + Unpin)) {
+        tokio::select! {
+            biased;
+            _ = call => panic!("the call did not wait"),
+            () = std::future::ready(()) => {}
+        }
+    }
+
+    #[test]
+    fn a_guard_checks_the_uid_and_then_the_version() {
+        let actor = with_a1(ActorState::Running).state().actors["a1"].clone();
+        let other_uid = "Actor a1 does not have uid uid-2";
+        let other_version = "Actor a1 is not at version 2, please retry";
+        for (uid, version, refusal) in [
+            ("", 0, None),
+            ("uid-1", 1, None),
+            ("uid-2", 0, Some(other_uid)),
+            ("", 2, Some(other_version)),
+            // `../store/store.go:481-489`: the uid is the first check.
+            ("uid-2", 2, Some(other_uid)),
+        ] {
+            let checked = check_guards(&actor, uid, version);
+            let refused = checked.as_ref().err().map(|s| (s.code(), s.message()));
+            let expected = refusal.map(|text| (Code::Aborted, text));
+            assert_eq!(refused, expected, "{uid:?} {version}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_get_actor_answers_with_the_actor_from_before_its_wait() {
+        let fake = with_a1(ActorState::Running);
+        let get = || fake.get_actor(ateapi::GetActorRequest { actor: a1() });
+        let held = fake.hold_next("GetActor");
+        let mut read = get();
+        waits(&mut read).await;
+        fake.set_actor_state("a1", ActorState::Suspended);
+        drop(held);
+        assert_eq!(state_of(&read.await.unwrap()), ActorState::Running);
+        // The next call does not wait.
+        assert_eq!(state_of(&get().await.unwrap()), ActorState::Suspended);
+    }
+
+    #[tokio::test]
+    async fn a_held_suspend_actor_checks_its_guards_after_its_wait() {
+        let fake = with_a1(ActorState::Running);
+        let held = fake.hold_next("SuspendActor");
+        let mut suspended = fake.suspend_actor(ateapi::SuspendActorRequest {
+            actor: a1(),
+            options: Some(ateapi::SuspendOptions {
+                version: 1,
+                ..Default::default()
+            }),
+        });
+        waits(&mut suspended).await;
+        // The call is in the list before it waits.
+        assert_eq!(fake.take_calls(), ["SuspendActor a1"]);
+        // Another writer: the actor is at version 2.
+        fake.set_actor_state("a1", ActorState::Running);
+        drop(held);
+        assert_eq!(suspended.await.unwrap_err().code(), Code::Aborted);
+        assert_eq!(fake.actor_state("a1"), Some(ActorState::Running));
+    }
+
+    #[tokio::test]
+    async fn a_resume_whose_answer_is_lost_resumes_the_actor() {
+        let fake = with_a1(ActorState::Suspended);
+        let resume = || {
+            fake.resume_actor(ateapi::ResumeActorRequest {
+                actor: a1(),
+                ..Default::default()
+            })
+        };
+        fake.lose_next_resume_answer(Status::unavailable("no connection"));
+        assert_eq!(resume().await.unwrap_err().code(), Code::Unavailable);
+        assert_eq!(fake.actor_state("a1"), Some(ActorState::Running));
+        // The answer of the next call comes.
+        resume().await.unwrap();
     }
 }

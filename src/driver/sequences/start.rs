@@ -263,11 +263,14 @@ fn a_child_ends_at_the_next_boot(f: &Fixture, text: &'static str) -> Arc<Mutex<O
     f.fake.at_wakeup({
         let ended = ended.clone();
         move |name, uid| {
-            let mut ended = ended.lock().unwrap();
-            if let (Some(generation), None) = (agents(&tickets, name, uid), &*ended) {
-                let reported = tickets.report(name, uid, Some(&generation), text.to_string());
-                assert_eq!(reported, Reported::First);
-                *ended = Some(generation);
+            let (tickets, ended) = (tickets.clone(), ended.clone());
+            async move {
+                let mut ended = ended.lock().unwrap();
+                if let (Some(generation), None) = (agents(&tickets, &name, &uid), &*ended) {
+                    let reported = tickets.report(&name, &uid, Some(&generation), text.to_string());
+                    assert_eq!(reported, Reported::First);
+                    *ended = Some(generation);
+                }
             }
         }
     });
