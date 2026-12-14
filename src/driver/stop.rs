@@ -74,7 +74,7 @@ impl SubstrateComputeDriver {
             return Err(StopError::LaterActor);
         }
         let sent = self.send(actor, read, calls, Duration::ZERO).await;
-        sent.map_err(StopError::Call)
+        sent.map(|_| ()).map_err(StopError::Call)
     }
 
     /// The calls of `stop` ended with `ended`. The pool stops the instance

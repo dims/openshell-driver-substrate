@@ -57,15 +57,42 @@ pub const CRASH_MESSAGE: &str = "the worker pod is gone";
 
 /// Each write of an actor adds 1 to its version (`../store/atepg/atepg.go:448`).
 /// `crash` is set with CRASHED and cleared with any other state
-/// (`api/ateapi/v1/ateapi.proto:1056-1057`).
+/// (`api/ateapi/v1/ateapi.proto:1056-1057`). An actor that begins to run
+/// has a new activation (`workflow_resume.go:801`, `948`). It has none
+/// before it runs (`api/ateapi/v1/ateapi.proto:1350-1353`), and its worker
+/// goes with a suspend, a revert and a crash (`workflow_suspend.go:415`,
+/// `workflow_revert.go:268`, `crash.go:151`).
 fn set_state(actor: &mut ateapi::Actor, state: ActorState) {
+    let before = state_of(actor);
     let status = actor.status.get_or_insert_default();
     status.state = state as i32;
     status.crash = (state == ActorState::Crashed).then(|| ateapi::ActorCrash {
         message: CRASH_MESSAGE.to_string(),
         ..Default::default()
     });
-    actor.metadata.get_or_insert_default().version += 1;
+    let metadata = actor.metadata.get_or_insert_default();
+    metadata.version += 1;
+    match state {
+        ActorState::Running if before != ActorState::Running => {
+            status.worker_assignment = Some(ateapi::WorkerAssignment {
+                actor_activation_uid: format!("{}-activation-{}", metadata.uid, metadata.version),
+                ..Default::default()
+            });
+        }
+        ActorState::Resuming | ActorState::Suspended | ActorState::Crashed => {
+            status.worker_assignment = None;
+        }
+        _ => {}
+    }
+}
+
+/// The activation of the boot of `actor`: empty for an actor with no boot.
+pub fn activation_of(actor: &ateapi::Actor) -> &str {
+    let worker = actor
+        .status
+        .as_ref()
+        .and_then(|s| s.worker_assignment.as_ref());
+    worker.map_or("", |worker| worker.actor_activation_uid.as_str())
 }
 
 /// `ABORTED` for a guard the actor does not match. An empty uid and a zero
@@ -207,6 +234,11 @@ impl FakeControl {
 
     pub fn actor_state(&self, name: &str) -> Option<ActorState> {
         self.state().actors.get(name).map(state_of)
+    }
+
+    /// `activation_of` the actor.
+    pub fn activation(&self, name: &str) -> String {
+        activation_of(&self.state().actors[name]).to_string()
     }
 
     /// What Substrate does with an actor on its own: a crash, an operator's
@@ -384,26 +416,29 @@ impl ActorWriter for FakeControl {
         Ok(())
     }
 
-    async fn resume_actor(&self, req: ateapi::ResumeActorRequest) -> Result<(), Status> {
+    async fn resume_actor(
+        &self,
+        req: ateapi::ResumeActorRequest,
+    ) -> Result<ateapi::ResumeActorResponse, Status> {
         let name = name_of(req.actor.as_ref());
         let options = req.options.unwrap_or_default();
         let hangs = std::mem::take(&mut self.call("ResumeActor", &name)?.resume_hangs);
         if hangs {
             std::future::pending::<()>().await;
         }
-        let wakeup = {
+        let (answer, wakeup) = {
             let mut state = self.state();
             let State { actors, agents, .. } = &mut *state;
             let actor = actors.get_mut(&name).ok_or_else(|| no_actor(&name))?;
             // workflow_resume.go:87
             check_guards(actor, &options.uid, options.version)?;
-            match state_of(actor) {
-                // workflow_resume.go:91-93
-                ActorState::Running => None,
+            let resumed = match state_of(actor) {
+                // workflow_resume.go:91-93, 104-106: the actor as it is.
+                ActorState::Running => false,
+                // workflow_resume.go:135-143
                 ActorState::Suspended | ActorState::Resuming => {
                     set_state(actor, ActorState::Running);
-                    let uid = actor.metadata.as_ref().map(|m| m.uid.clone());
-                    agents.clone().zip(uid)
+                    true
                 }
                 // workflow_resume.go:277-287
                 other => {
@@ -411,7 +446,13 @@ impl ActorWriter for FakeControl {
                         "AssignWorker prerequisite not met for Actor: {name} (got: {other:?})"
                     )));
                 }
-            }
+            };
+            let uid = actor.metadata.as_ref().map(|m| m.uid.clone());
+            let answer = ateapi::ResumeActorResponse {
+                actor: Some(actor.clone()),
+                resumed,
+            };
+            (answer, agents.clone().filter(|_| resumed).zip(uid))
         };
         // The wakeup probe gets its 200 before the call returns.
         if let Some((agents, uid)) = wakeup {
@@ -419,7 +460,7 @@ impl ActorWriter for FakeControl {
         }
         match self.state().resume_answer_lost.take() {
             Some(status) => Err(status),
-            None => Ok(()),
+            None => Ok(answer),
         }
     }
 
@@ -583,5 +624,60 @@ mod tests {
         assert_eq!(fake.actor_state("a1"), Some(ActorState::Running));
         // The answer of the next call comes.
         resume().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_resume_that_runs_makes_a_new_activation_and_the_end_of_the_boot_ends_it() {
+        let fake = with_a1(ActorState::Suspended);
+        let resume = || {
+            fake.resume_actor(ateapi::ResumeActorRequest {
+                actor: a1(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(fake.activation("a1"), "");
+        let first = resume().await.unwrap();
+        let made = fake.activation("a1");
+        assert!(first.resumed && !made.is_empty());
+        assert_eq!(activation_of(first.actor.as_ref().unwrap()), made);
+        // An actor that runs: the answer has it as it is.
+        let again = resume().await.unwrap();
+        assert!(!again.resumed);
+        assert_eq!(again.actor, first.actor);
+
+        // The next boot is another activation, after each end of a boot
+        // and for a resume that goes on with a RESUMING actor.
+        let mut all = vec![made];
+        for ended in [
+            ActorState::Suspended,
+            ActorState::Crashed,
+            ActorState::Resuming,
+        ] {
+            match ended {
+                ActorState::Suspended => fake
+                    .suspend_actor(ateapi::SuspendActorRequest {
+                        actor: a1(),
+                        options: None,
+                    })
+                    .await
+                    .unwrap(),
+                ActorState::Crashed => {
+                    fake.set_actor_state("a1", ended);
+                    assert_eq!(fake.activation("a1"), "");
+                    fake.revert_actor(ateapi::RevertActorRequest {
+                        actor: a1(),
+                        options: None,
+                    })
+                    .await
+                    .unwrap();
+                }
+                _ => fake.set_actor_state("a1", ended),
+            }
+            assert_eq!(fake.activation("a1"), "", "{ended:?}");
+            assert!(resume().await.unwrap().resumed, "{ended:?}");
+            let next = fake.activation("a1");
+            assert!(!next.is_empty() && !all.contains(&next), "{ended:?}");
+            all.push(next);
+        }
     }
 }

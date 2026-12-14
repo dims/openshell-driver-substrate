@@ -136,7 +136,9 @@ impl SubstrateComputeDriver {
     /// fails and reverts the actor, which then holds no worker. A start
     /// whose launch the agent did not take fails too. A failure carries
     /// what the agent reported. The resume waits `room` for a worker with
-    /// room.
+    /// room. The record of a launch that the agent took names the
+    /// activation of the boot that the resume made (`activation`), also
+    /// when the start fails with a report.
     ///
     /// A start that failed ends the launch of its own boot only, which has
     /// the route of `launch`. After a resume that failed, one read of the
@@ -161,7 +163,7 @@ impl SubstrateComputeDriver {
     ) -> Result<(), Status> {
         let name = &actor.name;
         let uid = uid_of(read);
-        let route = launch.route.clone();
+        let (route, generation) = (launch.route.clone(), launch.generation.clone());
         let still = || self.launches.since(name, seen, read) != Since::Changed;
         let start = self
             .tickets
@@ -184,17 +186,35 @@ impl SubstrateComputeDriver {
         }
         start.arm();
         let resumed = self.send(actor, read, resume, room).await;
-        if let Err(status) = resumed {
-            let after = self.read(actor).await;
-            self.launches
-                .start_failed(name, uid, &route, after.as_ref());
-            return Err(match self.tickets.failed(name, uid) {
-                Some(report) => Status::new(
-                    status.code(),
-                    format!("{}; an agent reported: {report}", status.message()),
-                ),
-                None => status,
-            });
+        let answer = match resumed {
+            Ok(answer) => answer.unwrap_or_default(),
+            Err(status) => {
+                let after = self.read(actor).await;
+                self.launches
+                    .start_failed(name, uid, &route, after.as_ref());
+                return Err(match self.tickets.failed(name, uid) {
+                    Some(report) => Status::new(
+                        status.code(),
+                        format!("{}; an agent reported: {report}", status.message()),
+                    ),
+                    None => status,
+                });
+            }
+        };
+        // The record of a launch that the agent took names its boot, also
+        // when that agent reported after it.
+        let taken = start.taken();
+        if taken {
+            match activation(&answer, uid) {
+                Ok(activation) => self.bind(name, uid, &route, &generation, activation),
+                Err(why) => {
+                    tracing::warn!(
+                        actor = name,
+                        why,
+                        "the launch of a start names no activation"
+                    );
+                }
+            }
         }
         if let Some(report) = self.tickets.failed(name, uid) {
             let reverted = self.revert(actor, uid).await;
@@ -212,12 +232,35 @@ impl SubstrateComputeDriver {
         }
         // The resume was no boot, or the agent of the boot has the launch
         // of an earlier start.
-        if !start.taken() {
+        if !taken {
+            tracing::warn!(actor = name, "no agent took the launch of a start");
             return Err(Status::unavailable(format!(
                 "actor {name} runs, and its agent did not take the launch of this start"
             )));
         }
         Ok(())
+    }
+
+    /// The record of the launch `(uid, route, generation)` of a start
+    /// names `activation`, the boot that the resume of the start made. A
+    /// record that names an activation keeps it. After a write that
+    /// failed, the start goes on, and this driver has no activation for
+    /// the launch. The file of the record can name it: the write renames
+    /// the file before it syncs the directory.
+    fn bind(&self, actor: &str, uid: &str, route: &str, generation: &str, activation: &str) {
+        let bound = self
+            .registry
+            .bind_activation(actor, uid, route, generation, activation);
+        match bound {
+            Ok(Some(_)) => {}
+            Ok(None) => tracing::warn!(
+                actor,
+                "the registry has another launch than the one of the start, or that launch names an activation"
+            ),
+            Err(err) => {
+                tracing::warn!(actor, %err, "the driver has no activation for a launch: its write failed");
+            }
+        }
     }
 
     /// `RevertActor` for the actor of `uid` as it is now.
@@ -234,8 +277,8 @@ impl SubstrateComputeDriver {
                 actor.name
             )));
         }
-        self.send(actor, &read, &[lifecycle::Call::Revert], Duration::ZERO)
-            .await
+        let sent = self.send(actor, &read, &[lifecycle::Call::Revert], Duration::ZERO);
+        sent.await.map(|_| ())
     }
 
     async fn read(&self, actor: &ateapi::ObjectRef) -> Result<ateapi::Actor, Status> {
@@ -260,18 +303,21 @@ impl SubstrateComputeDriver {
     /// actor that changed after the read: SuspendActor would end a later
     /// boot, and RevertActor on an actor that runs again discards its
     /// state. A suspend ends with the snapshot in durable storage. A resume
-    /// waits `room` for a worker with room.
+    /// waits `room` for a worker with room, and this returns its answer.
     async fn send(
         &self,
         actor: &ateapi::ObjectRef,
         read: &ateapi::Actor,
         calls: &[lifecycle::Call],
         room: Duration,
-    ) -> Result<(), Status> {
+    ) -> Result<Option<ateapi::ResumeActorResponse>, Status> {
         let metadata = read.metadata.clone().unwrap_or_default();
+        let mut resumed = None;
         for call in calls {
             match call {
-                lifecycle::Call::Resume => self.resume(actor, &metadata.uid, room).await?,
+                lifecycle::Call::Resume => {
+                    resumed = Some(self.resume(actor, &metadata.uid, room).await?);
+                }
                 lifecycle::Call::Suspend => {
                     self.control
                         .suspend_actor(ateapi::SuspendActorRequest {
@@ -297,7 +343,7 @@ impl SubstrateComputeDriver {
                 }
             }
         }
-        Ok(())
+        Ok(resumed)
     }
 
     /// `ResumeActor` for the actor of `uid`. A resume that lost each claim
@@ -309,7 +355,7 @@ impl SubstrateComputeDriver {
         actor: &ateapi::ObjectRef,
         uid: &str,
         room: Duration,
-    ) -> Result<(), Status> {
+    ) -> Result<ateapi::ResumeActorResponse, Status> {
         let began = tokio::time::Instant::now();
         let (mut lost, mut full) = (0, 0);
         loop {
@@ -469,6 +515,33 @@ fn state_of(actor: &ateapi::Actor) -> ateapi::ActorState {
 
 fn uid_of(actor: &ateapi::Actor) -> &str {
     actor.metadata.as_ref().map_or("", |m| m.uid.as_str())
+}
+
+/// The activation of the boot that the resume with `answer` made for the
+/// actor of `uid`, or why the answer names none. `resumed = false` proves
+/// only that the call found the actor RUNNING. The answer does not say
+/// which call made that boot, so the driver binds none.
+fn activation<'a>(
+    answer: &'a ateapi::ResumeActorResponse,
+    uid: &str,
+) -> Result<&'a str, &'static str> {
+    if !answer.resumed {
+        return Err("the resume made no boot");
+    }
+    let Some(actor) = answer.actor.as_ref().filter(|actor| uid_of(actor) == uid) else {
+        return Err("the answer of the resume is of another actor");
+    };
+    if state_of(actor) != ateapi::ActorState::Running {
+        return Err("the actor of the answer of the resume does not run");
+    }
+    let worker = actor
+        .status
+        .as_ref()
+        .and_then(|s| s.worker_assignment.as_ref());
+    match worker.map(|worker| worker.actor_activation_uid.as_str()) {
+        Some(activation) if !activation.is_empty() => Ok(activation),
+        _ => Err("the answer of the resume names no activation"),
+    }
 }
 
 /// The boot of `actor` is not the one that the call saw before its read
@@ -1005,6 +1078,51 @@ mod tests {
             require_launch_authentication(b"").unwrap_err().code(),
             tonic::Code::FailedPrecondition
         );
+    }
+
+    #[test]
+    fn only_a_resume_that_made_the_boot_of_the_actor_names_its_activation() {
+        use ateapi::ActorState::{Resuming, Running};
+        let answer = |resumed, uid: &str, state, named: Option<&str>| {
+            let worker_assignment = named.map(|named| ateapi::WorkerAssignment {
+                actor_activation_uid: named.to_string(),
+                ..Default::default()
+            });
+            ateapi::ResumeActorResponse {
+                resumed,
+                actor: Some(ateapi::Actor {
+                    metadata: Some(ateapi::ResourceMetadata {
+                        uid: uid.to_string(),
+                        ..Default::default()
+                    }),
+                    status: Some(ateapi::ActorStatus {
+                        state: state as i32,
+                        worker_assignment,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            }
+        };
+        for (resumed, uid, state, named, bound) in [
+            (true, "u1", Running, Some("x1"), Some("x1")),
+            // The actor ran at a read of the call.
+            (false, "u1", Running, Some("x1"), None),
+            (true, "u2", Running, Some("x1"), None),
+            (true, "u1", Resuming, Some("x1"), None),
+            // The boot of an older API server.
+            (true, "u1", Running, Some(""), None),
+            (true, "u1", Running, None, None),
+        ] {
+            let answer = answer(resumed, uid, state, named);
+            let case = format!("{resumed} {uid} {state:?} {named:?}");
+            assert_eq!(activation(&answer, "u1").ok(), bound, "{case}");
+        }
+        let no_actor = ateapi::ResumeActorResponse {
+            resumed: true,
+            actor: None,
+        };
+        assert!(activation(&no_actor, "").is_err());
     }
 
     #[tokio::test]

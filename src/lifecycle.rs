@@ -28,7 +28,10 @@ pub(crate) fn start(state: ActorState) -> &'static [Call] {
     match state {
         ActorState::Running | ActorState::Suspending => &[Call::Suspend, Call::Resume],
         ActorState::Crashed | ActorState::Reverting => &[Call::Revert, Call::Resume],
-        _ => &[Call::Resume],
+        ActorState::Unspecified
+        | ActorState::Resuming
+        | ActorState::Suspended
+        | ActorState::Deleting => &[Call::Resume],
     }
 }
 
@@ -41,7 +44,12 @@ pub(crate) fn start(state: ActorState) -> &'static [Call] {
 pub(crate) fn stop(state: ActorState) -> &'static [Call] {
     match state {
         ActorState::Crashed | ActorState::Reverting => &[Call::Revert],
-        _ => &[Call::Suspend],
+        ActorState::Unspecified
+        | ActorState::Resuming
+        | ActorState::Running
+        | ActorState::Suspending
+        | ActorState::Suspended
+        | ActorState::Deleting => &[Call::Suspend],
     }
 }
 
@@ -51,14 +59,14 @@ pub(crate) fn stop(state: ActorState) -> &'static [Call] {
 /// state but RUNNING and SUSPENDING (`workflow_suspend.go:114-116` and
 /// `172-175`). A CRASHED or a REVERTING actor gets RevertActor.
 pub(crate) fn stop_is_refused(state: ActorState) -> bool {
-    !matches!(
-        state,
+    match state {
         ActorState::Running
-            | ActorState::Suspending
-            | ActorState::Suspended
-            | ActorState::Crashed
-            | ActorState::Reverting
-    )
+        | ActorState::Suspending
+        | ActorState::Suspended
+        | ActorState::Crashed
+        | ActorState::Reverting => false,
+        ActorState::Unspecified | ActorState::Resuming | ActorState::Deleting => true,
+    }
 }
 
 #[cfg(test)]
@@ -67,8 +75,16 @@ mod tests {
 
     #[test]
     fn a_start_ends_with_a_resume_and_a_stop_is_one_call_that_is_no_resume() {
-        let states: Vec<ActorState> = (0..).map_while(|i| ActorState::try_from(i).ok()).collect();
-        assert!(states.contains(&ActorState::Deleting), "{states:?}");
+        let states = [
+            ActorState::Unspecified,
+            ActorState::Resuming,
+            ActorState::Running,
+            ActorState::Suspending,
+            ActorState::Suspended,
+            ActorState::Crashed,
+            ActorState::Deleting,
+            ActorState::Reverting,
+        ];
         let refused: Vec<_> = states.iter().filter(|s| stop_is_refused(**s)).collect();
         assert_eq!(
             refused,

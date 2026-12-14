@@ -74,7 +74,10 @@ pub trait ActorWriter: ActorReader {
         &self,
         req: ateapi::UpdateActorEgressPolicyRequest,
     ) -> Result<(), Status>;
-    async fn resume_actor(&self, req: ateapi::ResumeActorRequest) -> Result<(), Status>;
+    async fn resume_actor(
+        &self,
+        req: ateapi::ResumeActorRequest,
+    ) -> Result<ateapi::ResumeActorResponse, Status>;
     async fn suspend_actor(&self, req: ateapi::SuspendActorRequest) -> Result<(), Status>;
     async fn revert_actor(&self, req: ateapi::RevertActorRequest) -> Result<(), Status>;
     async fn delete_actor(&self, req: ateapi::DeleteActorRequest) -> Result<(), Status>;
@@ -403,15 +406,17 @@ impl ActorWriter for ApiControl {
         Ok(())
     }
 
-    async fn resume_actor(&self, req: ateapi::ResumeActorRequest) -> Result<(), Status> {
+    async fn resume_actor(
+        &self,
+        req: ateapi::ResumeActorRequest,
+    ) -> Result<ateapi::ResumeActorResponse, Status> {
         let mut client = self.client().await?;
         within(
             self.worker_deadline,
             "ResumeActor",
             client.resume_actor(req),
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn suspend_actor(&self, req: ateapi::SuspendActorRequest) -> Result<(), Status> {

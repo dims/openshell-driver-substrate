@@ -427,6 +427,78 @@ async fn a_start_whose_resume_fails_leaves_a_launch_with_another_route() {
 }
 
 #[tokio::test]
+async fn a_start_binds_the_activation_of_its_resume_to_its_launch() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let first = f.launch("s1");
+    let made = f.fake.activation("s1");
+    assert!(!made.is_empty());
+    assert_eq!(first.activation_uid, Some(made));
+
+    // The next start has another launch, and its resume makes another boot.
+    f.start("s1", "generation-2").await.unwrap();
+    let second = f.launch("s1");
+    assert_eq!(second.activation_uid, Some(f.fake.activation("s1")));
+    assert_ne!(second.activation_uid, first.activation_uid);
+    assert_ne!(second.route, first.route);
+    assert_eq!(second.state, LaunchState::Launched);
+}
+
+#[tokio::test]
+async fn a_start_that_goes_on_with_the_resume_of_the_start_before_it_binds_no_activation() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    // The first start: its agent took the launch, the call of its resume
+    // ended at its deadline, and Substrate has the actor RESUMING still.
+    f.fake
+        .lose_next_resume_answer(Status::deadline_exceeded("deadline"));
+    f.fake.before("ResumeActor", |fake| {
+        fake.before("GetActor", |fake| {
+            fake.set_actor_state("s1", ActorState::Resuming);
+        });
+    });
+    f.start("s1", "generation-2").await.unwrap_err();
+    let first = f.launch("s1");
+    assert_eq!(
+        (first.state, &first.activation_uid),
+        (LaunchState::Launched, &None)
+    );
+
+    // The second start reads RESUMING. The resume of the first start ends
+    // before the one of the second: its answer says `resumed = false`, and
+    // it has the actor with the activation of the boot of the first start.
+    f.fake.before("ResumeActor", |fake| {
+        fake.set_actor_state("s1", ActorState::Running);
+    });
+    let err = f.start("s1", "generation-3").await.unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+    assert!(!f.fake.activation("s1").is_empty());
+    assert_eq!(f.launch("s1"), first);
+}
+
+#[tokio::test]
+async fn a_start_whose_last_resume_made_no_boot_binds_no_activation() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    f.take_took();
+    // The first resume of the start made the boot, and the agent took the
+    // launch. The driver got a lost claim in the place of its answer, and
+    // sent the resume again: that one found the actor RUNNING.
+    f.fake.lose_next_resume_answer(lost_claim());
+    f.start("s1", "generation-2").await.unwrap();
+    let generation = f.took_one("generation-2");
+    let launch = f.launch("s1");
+    assert_eq!(
+        (launch.state, &launch.generation),
+        (LaunchState::Launched, &generation)
+    );
+    assert!(!f.fake.activation("s1").is_empty());
+    assert_eq!(launch.activation_uid, None);
+}
+
+#[tokio::test]
 async fn a_resume_goes_again_while_substrate_loses_the_claim_of_a_worker() {
     let f = fixture();
     for _ in 0..2 {
@@ -646,6 +718,12 @@ async fn a_start_with_a_report_says_so_when_the_revert_fails() {
     a_child_ends_at_the_next_boot(&f, "the sandbox container: the child ended");
     f.fake
         .fail_next("RevertActor", Status::unavailable("no connection"));
+    // The launch of the start, as the registry has it when the revert begins.
+    let at_revert = Arc::new(Mutex::new(None));
+    f.fake.before("RevertActor", {
+        let (registry, at_revert) = (f.driver.registry.clone(), at_revert.clone());
+        move |_| *at_revert.lock().unwrap() = registry.launch("s1")
+    });
     let err = f.start("s1", "generation-2").await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
     assert_eq!(
@@ -653,7 +731,45 @@ async fn a_start_with_a_report_says_so_when_the_revert_fails() {
         "actor s1 runs with no child in a container; an agent reported: the sandbox container: the child ended; RevertActor failed: no connection"
     );
     assert_eq!(f.state("s1"), Some(ActorState::Running));
-    assert_eq!(f.launch("s1").state, LaunchState::Retired);
+    // The agent took the launch before its report: the record names the
+    // boot of the start, from before the revert.
+    let failed = f.launch("s1");
+    assert_eq!(failed.state, LaunchState::Retired);
+    assert_eq!(failed.activation_uid, Some(f.fake.activation("s1")));
+    let at_revert = at_revert.lock().unwrap().take().unwrap();
+    assert_eq!(at_revert.state, LaunchState::Launched);
+    assert_eq!(at_revert.activation_uid, failed.activation_uid);
+}
+
+#[tokio::test]
+async fn a_start_is_ok_when_the_registry_does_not_write_the_activation_of_its_boot() {
+    let f = fixture();
+    // The agent took the launch. From then on the registry writes no record
+    // of s1: a directory has the name of the file that a write makes first.
+    let no_file = f._dir.path().join("sandboxes/s1.json.tmp");
+    f.fake.at_wakeup({
+        let (launches, tickets) = (f.pooled.launches.clone(), f.tickets.clone());
+        move |name, uid| {
+            let (launches, tickets) = (launches.clone(), tickets.clone());
+            let no_file = no_file.clone();
+            async move {
+                agent(&launches, &tickets, &name, &uid).await.unwrap();
+                std::fs::create_dir(no_file).unwrap();
+            }
+        }
+    });
+    f.create("s1").await.unwrap();
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
+    assert!(!f.fake.activation("s1").is_empty());
+    let launch = f.launch("s1");
+    assert_eq!(
+        (launch.state, &launch.activation_uid),
+        (LaunchState::Launched, &None)
+    );
+    assert!(f.admits(&launch));
+    // A driver that starts again reads the same record.
+    let opened = Registry::open(f._dir.path().join("sandboxes")).unwrap();
+    assert_eq!(opened.launch("s1"), Some(launch));
 }
 
 #[tokio::test]
@@ -694,6 +810,8 @@ async fn a_start_whose_launch_the_pool_does_not_take_fails_with_the_cause() {
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
     let launch = f.launch("s1");
     assert_eq!(launch.state, LaunchState::Retired);
+    // No agent took the launch: its record names no boot.
+    assert_eq!(launch.activation_uid, None);
     assert!(f.pooled.withdrawn(&launch.route));
     let controller = f.pooled.supervision.controller();
     assert!(controller.assignment(&launch.route).is_none());

@@ -47,6 +47,12 @@ pub struct Launched {
     /// Why the instance of the boot supervises no sandbox: a fixed text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// Substrate's name for the boot (`actor_activation_uid`), from the
+    /// answer of the resume that made it. None in a record of an older
+    /// driver, for a boot whose start got no such answer, and in a driver
+    /// whose write of it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_uid: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +259,28 @@ impl Registry {
         })
     }
 
+    /// The launch of `actor` with `uid`, `route` and `generation` names
+    /// the activation `activation` of its boot, when it names none. The
+    /// launch after that, and nothing for another launch and for one that
+    /// names an activation.
+    pub fn bind_activation(
+        &self,
+        actor: &str,
+        uid: &str,
+        route: &str,
+        generation: &str,
+        activation: &str,
+    ) -> std::io::Result<Option<Launched>> {
+        self.change_launch(actor, |launch| {
+            let own =
+                launch.actor_uid == uid && launch.route == route && launch.generation == generation;
+            (own && launch.activation_uid.is_none()).then(|| Launched {
+                activation_uid: Some(activation.to_string()),
+                ..launch.clone()
+            })
+        })
+    }
+
     /// True for an actor that runs a sandbox of this driver.
     #[must_use]
     pub fn holds(&self, actor: &str) -> bool {
@@ -360,6 +388,7 @@ pub(crate) mod tests {
             workdir: "/app".to_string(),
             state: LaunchState::Launching,
             failure: None,
+            activation_uid: None,
         }
     }
 
@@ -509,6 +538,87 @@ pub(crate) mod tests {
 
         registry.remove("a1").unwrap();
         assert_eq!(open().by_route(&second.route), Ok(None));
+    }
+
+    #[test]
+    fn an_entry_writes_no_launch_before_a_boot_and_keeps_its_launch_with_a_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Registry::open(dir.path().to_path_buf()).unwrap();
+        let registry = open();
+        registry.put("a1", "alice").unwrap();
+        let file = std::fs::read_to_string(dir.path().join("a1.json")).unwrap();
+        assert_eq!(file, r#"{"name":"alice"}"#);
+
+        let launch = launched("a1", "rt-0000000000000001");
+        registry.put_launch("a1", launch.clone()).unwrap();
+        assert!(registry.keep_workdir("a1", "/app").unwrap());
+        assert_eq!(registry.launch("a1"), Some(launch.clone()));
+        let registry = open();
+        assert_eq!(registry.launch("a1"), Some(launch));
+        assert!(!registry.keep_workdir("a1", "/data").unwrap());
+    }
+
+    #[test]
+    fn a_launch_names_the_activation_of_its_boot_one_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Registry::open(dir.path().to_path_buf()).unwrap();
+        let registry = open();
+        let route = "rt-0000000000000001";
+        let bind = |uid, route, generation, activation| {
+            let bound = registry.bind_activation("a1", uid, route, generation, activation);
+            bound.unwrap()
+        };
+        // No entry, and an entry with no launch.
+        assert_eq!(bind("u1", route, "g1", "x1"), None);
+        registry.put("a1", "alice").unwrap();
+        assert_eq!(bind("u1", route, "g1", "x1"), None);
+
+        let launch = Launched {
+            state: LaunchState::Stopping,
+            failure: Some("a fixed text".to_string()),
+            ..launched("a1", route)
+        };
+        registry.put_launch("a1", launch.clone()).unwrap();
+        // The record is of another actor, route or generation.
+        for (uid, route, generation) in [
+            ("u2", route, "g1"),
+            ("u1", "rt-0000000000000002", "g1"),
+            ("u1", route, "g"),
+            ("u1", route, "g11"),
+        ] {
+            let bound = bind(uid, route, generation, "x1");
+            assert_eq!(bound, None, "{uid} {route} {generation}");
+        }
+        assert_eq!(registry.launch("a1"), Some(launch.clone()));
+
+        // The cause and the state stay.
+        let bound = Launched {
+            activation_uid: Some("x1".to_string()),
+            ..launch
+        };
+        assert_eq!(bind("u1", route, "g1", "x1"), Some(bound.clone()));
+        // The same activation again, and another one.
+        assert_eq!(bind("u1", route, "g1", "x1"), None);
+        assert_eq!(bind("u1", route, "g1", "x2"), None);
+        assert_eq!(registry.launch("a1"), Some(bound.clone()));
+        assert_eq!(open().launch("a1"), Some(bound));
+        let file = std::fs::read_to_string(dir.path().join("a1.json")).unwrap();
+        let end = r#""state":"stopping","failure":"a fixed text","activation_uid":"x1"}}"#;
+        assert!(file.ends_with(end), "{file}");
+    }
+
+    #[test]
+    fn a_launch_of_a_driver_that_named_no_activation_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = concat!(
+            r#"{"name":"alice","workdir":"/app","launch":{"sandbox_id":"a1","actor_uid":"u1","#,
+            r#""generation":"g1","route":"rt-0000000000000001","leaf_sha256":"aa","#,
+            r#""tls_spki":"3059","workdir":"/app","state":"launching"}}"#
+        );
+        std::fs::write(dir.path().join("a1.json"), file).unwrap();
+        let registry = Registry::open(dir.path().to_path_buf()).unwrap();
+        let launch = launched("a1", "rt-0000000000000001");
+        assert_eq!(registry.launch("a1"), Some(launch));
     }
 
     #[test]

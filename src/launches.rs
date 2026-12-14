@@ -478,6 +478,7 @@ impl Launches {
             workdir: workdir.to_string(),
             state: LaunchState::Launching,
             failure: None,
+            activation_uid: None,
         };
         let log = |result: &str| {
             tracing::info!(sandbox = %sandbox, route = %route, result = %result, "launch result");
