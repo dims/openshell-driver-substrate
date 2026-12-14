@@ -218,13 +218,12 @@ impl SubstrateComputeDriver {
                 actor: Some(actor.clone()),
             })
             .await?;
-        self.send(
-            actor,
-            &read,
-            lifecycle::stop(state_of(&read)),
-            Duration::ZERO,
-        )
-        .await
+        let state = state_of(&read);
+        if lifecycle::stop_is_refused(state) {
+            return Err(stop_refused(&actor.name, state));
+        }
+        self.send(actor, &read, lifecycle::stop(state), Duration::ZERO)
+            .await
     }
 
     /// Send `calls` for the actor as `read` has it. Each call names the uid
@@ -409,6 +408,14 @@ fn registry_error(actor: &str, e: &std::io::Error) -> Status {
 
 fn state_of(actor: &ateapi::Actor) -> ateapi::ActorState {
     actor.status.as_ref().map(|s| s.state()).unwrap_or_default()
+}
+
+/// Substrate stops no actor in `state`: `lifecycle::stop_is_refused`.
+fn stop_refused(actor: &str, state: ateapi::ActorState) -> Status {
+    Status::failed_precondition(format!(
+        "actor {actor} is {}, and Substrate stops no actor in that state",
+        state.as_str_name()
+    ))
 }
 
 /// Reject empty identifiers up front so every RPC method shares one "must

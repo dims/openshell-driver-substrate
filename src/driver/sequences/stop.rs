@@ -23,6 +23,24 @@ async fn stop_suspends_and_reverts_a_crashed_actor() {
 }
 
 #[tokio::test]
+async fn a_stop_of_an_actor_that_resumes_sends_no_call() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    // A resume of the actor is under way: Substrate refuses a suspend.
+    f.fake.set_actor_state("s1", ActorState::Resuming);
+    f.fake.take_calls();
+    let err = f.stop("s1").await.unwrap_err();
+    assert_eq!(
+        (err.code(), err.message()),
+        (
+            Code::FailedPrecondition,
+            "actor s1 is ACTOR_STATE_RESUMING, and Substrate stops no actor in that state"
+        )
+    );
+    assert_eq!(f.fake.take_calls(), ["GetActor s1"]);
+}
+
+#[tokio::test]
 async fn a_stop_before_the_first_snapshot_leaves_a_sandbox_that_waits_for_its_start() {
     let f = fixture();
     f.create("s1").await.unwrap();

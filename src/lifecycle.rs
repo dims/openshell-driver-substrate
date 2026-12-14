@@ -45,6 +45,22 @@ pub(crate) fn stop(state: ActorState) -> &'static [Call] {
     }
 }
 
+/// Substrate refuses the call of a stop of an actor in `state`, and does
+/// not change the actor before it does. SuspendActor returns a SUSPENDED
+/// actor as it is, and its `ensureMarkedSuspending` then refuses every
+/// state but RUNNING and SUSPENDING (`workflow_suspend.go:114-116` and
+/// `172-175`). A CRASHED or a REVERTING actor gets RevertActor.
+pub(crate) fn stop_is_refused(state: ActorState) -> bool {
+    !matches!(
+        state,
+        ActorState::Running
+            | ActorState::Suspending
+            | ActorState::Suspended
+            | ActorState::Crashed
+            | ActorState::Reverting
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -53,6 +69,15 @@ mod tests {
     fn a_start_ends_with_a_resume_and_a_stop_is_one_call_that_is_no_resume() {
         let states: Vec<ActorState> = (0..).map_while(|i| ActorState::try_from(i).ok()).collect();
         assert!(states.contains(&ActorState::Deleting), "{states:?}");
+        let refused: Vec<_> = states.iter().filter(|s| stop_is_refused(**s)).collect();
+        assert_eq!(
+            refused,
+            [
+                &ActorState::Unspecified,
+                &ActorState::Resuming,
+                &ActorState::Deleting
+            ]
+        );
         for state in states {
             assert_eq!(start(state).last(), Some(&Call::Resume), "{state:?}");
             assert!(!stop(state).contains(&Call::Resume), "{state:?}");
