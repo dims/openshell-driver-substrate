@@ -134,7 +134,7 @@ pub struct Manifest {
     pub env: BTreeMap<String, String>,
     pub argv: Vec<String>,
     /// The agent runs this relay before it starts the child.
-    pub relay: Option<Relay>,
+    pub relay: Relay,
 }
 
 /// A relay in the agent: each connection to `listen` becomes one TLS
@@ -368,7 +368,7 @@ mod tests {
             }],
             env: BTreeMap::from([("OPENSHELL_LOG_LEVEL".to_string(), "info".to_string())]),
             argv: vec!["/openshell-supervisor".to_string()],
-            relay: None,
+            relay: relay(),
         }
     }
 
@@ -503,43 +503,56 @@ mod tests {
         assert_eq!(boxed(&failed), json);
         assert_eq!(request(json).unwrap(), failed);
 
+        assert_eq!(
+            reply(),
+            concat!(
+                r#"{"version":13,"actor":"u1","body":{"generation":"7","#,
+                r#""files":[{"path":"/tmp/openshell-supervisor/auth.json","mode":384,"data":"a token"}],"#,
+                r#""env":{"OPENSHELL_LOG_LEVEL":"info"},"argv":["/openshell-supervisor"],"#,
+                r#""relay":{"listen":"169.254.17.2:17777","#,
+                r#""host":"front.openshell.svc.cluster.local","port":8443,"#,
+                r#""ca_pem":"a root","cert_pem":"a leaf"}}}"#
+            )
+        );
+        let read: ReplyIn = decode(reply().as_bytes()).unwrap();
+        assert_eq!(read.body, manifest());
+    }
+
+    /// The text in the box of the reply with `manifest()` for the actor
+    /// `u1`.
+    fn reply() -> String {
         let out = ReplyOut {
             version: VERSION,
             actor: "u1",
             body: &manifest(),
         };
-        assert_eq!(
-            String::from_utf8(encode(&out)).unwrap(),
-            concat!(
-                r#"{"version":13,"actor":"u1","body":{"generation":"7","#,
-                r#""files":[{"path":"/tmp/openshell-supervisor/auth.json","mode":384,"data":"a token"}],"#,
-                r#""env":{"OPENSHELL_LOG_LEVEL":"info"},"argv":["/openshell-supervisor"],"#,
-                r#""relay":null}}"#
-            )
-        );
+        String::from_utf8(encode(&out)).unwrap()
+    }
 
-        // The manifest of a sandbox that reaches its supervisor through
-        // the relay.
-        let with_relay = Manifest {
-            relay: Some(relay()),
-            ..manifest()
+    #[test]
+    fn a_reply_with_no_relay_does_not_open() {
+        let (driver, question, _) = keys();
+        let open = |json: &str| {
+            let sealed = boxed(json.as_bytes(), &question.public(), &driver);
+            Manifest::open(&sealed, &driver.public(), &question, "u1")
         };
-        let out = ReplyOut {
-            version: VERSION,
-            actor: "u1",
-            body: &with_relay,
-        };
-        let json = String::from_utf8(encode(&out)).unwrap();
-        assert!(
-            json.ends_with(concat!(
-                r#""argv":["/openshell-supervisor"],"relay":{"listen":"169.254.17.2:17777","#,
-                r#""host":"front.openshell.svc.cluster.local","port":8443,"#,
-                r#""ca_pem":"a root","cert_pem":"a leaf"}}}"#
-            )),
-            "{json}"
+        assert_eq!(open(&reply()).unwrap(), manifest());
+        // That reply with no relay, and with nothing in its place.
+        let relay = format!(r#","relay":{}"#, serde_json::to_string(&relay()).unwrap());
+        let missing = reply().replace(&relay, "");
+        let null = reply().replace(&relay, r#","relay":null"#);
+        assert_eq!(missing.len() + relay.len(), reply().len());
+        let refused = [missing, null].map(|json| {
+            let refused = open(&json).err()?;
+            Some(refused.split(" at line").next()?.to_string())
+        });
+        assert_eq!(
+            refused,
+            [
+                Some("missing field `relay`".to_string()),
+                Some("invalid type: null, expected struct Relay".to_string())
+            ]
         );
-        let read: ReplyIn = decode(json.as_bytes()).unwrap();
-        assert_eq!(read.body, with_relay);
     }
 
     #[test]

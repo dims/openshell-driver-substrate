@@ -299,14 +299,11 @@ impl Agent {
         &self,
         manifest: &Manifest,
         files: &mut Files,
-    ) -> Result<(Pid, Option<relay::Listening>), String> {
+    ) -> Result<(Pid, relay::Listening), String> {
         // Before the first file: a manifest with a wrong one writes nothing.
         let names = names(&self.args.root.private, &manifest.files)?;
         // The listener is there before the child.
-        let relay = match &manifest.relay {
-            Some(relay) => Some(self.relay(relay)?),
-            None => None,
-        };
+        let relay = self.relay(&manifest.relay)?;
         for (file, name) in manifest.files.iter().zip(names) {
             files
                 .write(name, file)

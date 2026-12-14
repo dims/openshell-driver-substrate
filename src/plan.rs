@@ -55,11 +55,21 @@ pub struct Launch {
     /// launch has a new one.
     pub route: String,
     pub sandbox_id: String,
-    /// Without the relay, which the driver adds for the key of the agent.
-    sandbox: Manifest,
+    sandbox: Part,
     /// A secret of the supervisor. Without the working directory of the
     /// workload, which the agent names.
     registration: SandboxInstanceRegistration,
+}
+
+/// The manifest of the sandbox container but for its relay. The driver
+/// signs the certificate of the relay for the key that the question of the
+/// agent names.
+#[derive(Clone)]
+struct Part {
+    generation: String,
+    files: Vec<File>,
+    env: BTreeMap<String, String>,
+    argv: Vec<String>,
 }
 
 /// The registration holds the tokens of the supervisor.
@@ -77,9 +87,18 @@ impl Launch {
     /// The manifest of the actor's agent, which runs `relay` for the
     /// sandbox.
     pub fn manifest(&self, relay: Relay) -> Manifest {
+        let Part {
+            generation,
+            files,
+            env,
+            argv,
+        } = self.sandbox.clone();
         Manifest {
-            relay: Some(relay),
-            ..self.sandbox.clone()
+            generation,
+            files,
+            env,
+            argv,
+            relay,
         }
     }
 
@@ -306,7 +325,7 @@ fn launch_with(
     };
     let generation = format!("{generation}-{mark}");
     Ok(Launch {
-        sandbox: Manifest {
+        sandbox: Part {
             generation: generation.clone(),
             files: vec![
                 private("bootstrap.json", json(&boundary)?),
@@ -323,7 +342,6 @@ fn launch_with(
             ]
             .map(str::to_string)
             .to_vec(),
-            relay: None,
         },
         registration,
         route,
@@ -488,7 +506,7 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn relay() -> Relay {
+    pub(crate) fn relay() -> Relay {
         Relay {
             listen: CONTROL_ADDRESS,
             host: "front.test".to_string(),
@@ -572,7 +590,7 @@ pub(crate) mod tests {
         assert_eq!(launch.route, "rt-000000000000000a");
         assert_eq!(launch.sandbox_id, "s1");
         let manifest = launch.manifest(relay());
-        assert_eq!(manifest.relay, Some(relay()));
+        assert_eq!(manifest.relay, relay());
         let bootstrap: Value = serde_json::from_str(&manifest.files[0].data).unwrap();
         let listener = &bootstrap["listener"];
         assert_eq!(listener["kind"], "runtime-initiated-tls-tcp");

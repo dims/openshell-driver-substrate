@@ -849,9 +849,8 @@ pub(crate) mod tests {
         );
         let registration = fixture.registration(&record.route);
         // The certificate of the relay is for the key of the question.
-        let relay = manifest.relay.clone().unwrap();
         let chain = &fixture.pooled.agents_ca.0;
-        crate::leaf::tests::verify_client(chain, &relay.cert_pem).unwrap();
+        crate::leaf::tests::verify_client(chain, &manifest.relay.cert_pem).unwrap();
 
         // The reply did not come to the agent: it asks again, with another
         // key for the reply, and gets the same manifest. The pool has the
@@ -886,10 +885,7 @@ pub(crate) mod tests {
         );
         // The launch of the boot is the one of the first question.
         assert_eq!(fixture.registry.launch("alice"), Some(record));
-        assert_eq!(
-            manifest.relay.unwrap().listen,
-            crate::layout::CONTROL_ADDRESS
-        );
+        assert_eq!(manifest.relay.listen, crate::layout::CONTROL_ADDRESS);
         // No question gets a manifest of a start with a report.
         assert_eq!(
             fixture.ask().await,

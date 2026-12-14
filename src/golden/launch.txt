@@ -1,7 +1,7 @@
 == sandbox
 generation: generation-1-cad5c8625b20ded2
 argv: ["/.openshell/runtime/openshell-sandbox", "--bootstrap", "/dev/shm/openshell-substrate/bootstrap.json", "--log-level", "info"]
-relay: Some(Relay { listen: 169.254.17.2:17777, host: "front.test", port: 8443, ca_pem_bytes: 19, cert_pem_bytes: 20 })
+relay: Relay { listen: 169.254.17.2:17777, host: "front.test", port: 8443, ca_pem_bytes: 19, cert_pem_bytes: 20 }
 file: /dev/shm/openshell-substrate/bootstrap.json 600
 {
   "auth_epoch": 1,

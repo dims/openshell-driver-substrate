@@ -59,7 +59,9 @@ const IGNORES_ENV: &str = "AGENT_PROCESS_IGNORES_SIGCHLD";
 /// What the driver of the test holds for the agent.
 #[derive(Clone)]
 enum Holds {
-    /// The part of the agent's container in the launch of a start.
+    /// The part of the agent's container in the launch of a start. The
+    /// driver signs the certificate of its relay for the key of each
+    /// question.
     Part(Manifest),
     /// No start is under way: 404.
     NoStart,
@@ -87,6 +89,8 @@ struct Driver {
     repeats: Arc<Mutex<bool>>,
     /// The status that the driver gives a report in the place of 200.
     fails: Arc<Mutex<Option<&'static str>>>,
+    /// The front of the relay of each part, and the CA of its clients.
+    world: Arc<World>,
     requests: Receiver<Request>,
 }
 
@@ -122,6 +126,8 @@ impl Driver {
         let failed = fails.clone();
         let given = Arc::new(Mutex::new(0));
         let gave = given.clone();
+        let world = Arc::new(World::new());
+        let signs = world.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 // An agent that sends no whole request does not hold the
@@ -138,13 +144,15 @@ impl Driver {
                 let request = request.unwrap();
                 assert_eq!(actor, ACTOR, "a request names the actor of the agent");
                 let (status, body) = match (&request, now.lock().unwrap().clone()) {
-                    (Request::Ask { key, .. }, Holds::Part(part)) => {
+                    (Request::Ask { key, tls_spki, .. }, Holds::Part(mut part)) => {
                         let from = if *forged.lock().unwrap() {
                             &container
                         } else {
                             &own
                         };
                         if !*repeated.lock().unwrap() {
+                            let spki = tls_spki.as_deref().expect("a question names a TLS key");
+                            part.relay.cert_pem = leaf(spki, &signs.ca);
                             last = part.seal(*actor_of.lock().unwrap(), key, from);
                         }
                         *gave.lock().unwrap() += 1;
@@ -179,6 +187,7 @@ impl Driver {
             forges,
             repeats,
             fails,
+            world,
             requests,
         }
     }
@@ -410,6 +419,8 @@ struct Process {
     process: Child,
     probe_port: u16,
     dir: tempfile::TempDir,
+    /// The relay of a part of `manifest`. No test connects to its listener.
+    relay: wire::Relay,
 }
 
 impl Process {
@@ -431,6 +442,7 @@ impl Process {
             process,
             probe_port: 0,
             dir,
+            relay: driver.world.manifest(443),
         };
         let begin = Instant::now();
         // Between the lines of the test executable about its one test.
@@ -487,7 +499,7 @@ impl Process {
                 r#"echo $$ $GENERATION > "$0"; exec sleep 600"#.to_string(),
                 path("child"),
             ],
-            relay: None,
+            relay: self.relay.clone(),
         }
     }
 
@@ -725,7 +737,10 @@ fn a_manifest_with_a_file_that_is_not_its_own_in_the_directory_of_the_agent_writ
                 .into_iter()
                 .chain([started.to_str().unwrap().to_string()])
                 .collect(),
-            relay: None,
+            relay: wire::Relay {
+                cert_pem: leaf(agent.tls.spki(), &driver.world.ca),
+                ..driver.world.manifest(443)
+            },
         };
         let mut files = Files {
             dir: open.as_fd(),
@@ -918,7 +933,7 @@ fn each_question_of_a_boot_names_the_same_tls_key_and_has_its_own_key() {
 }
 
 #[test]
-fn a_part_with_a_relay_starts_its_child_behind_the_listener_of_the_relay() {
+fn a_part_starts_its_child_behind_the_listener_of_its_relay() {
     let driver = Driver::start(Holds::NoStart);
     let (ca_pem, ca) = ca();
     let dir = tempfile::tempdir().unwrap();
@@ -944,13 +959,13 @@ fn a_part_with_a_relay_starts_its_child_behind_the_listener_of_the_relay() {
         argv: ["/bin/sh", "-c", r#"echo started > "$0""#, &started]
             .map(str::to_string)
             .to_vec(),
-        relay: Some(wire::Relay {
+        relay: wire::Relay {
             listen: listen.parse().unwrap(),
             host: "front.test".to_string(),
             port: 443,
             ca_pem: ca_pem.clone(),
             cert_pem: leaf(key.spki(), &ca),
-        }),
+        },
     };
     let no_child = |why: &str| {
         assert!(!Path::new(&token).exists(), "{why}");
@@ -975,7 +990,6 @@ fn a_part_with_a_relay_starts_its_child_behind_the_listener_of_the_relay() {
 
     let (child, relay) = start(&part("127.0.0.1:0", &agent.tls)).unwrap();
     let _child = Ends(child);
-    let relay = relay.expect("the part has a relay");
     // The listener is there when the child starts.
     TcpStream::connect(relay.address()).unwrap();
     let begin = Instant::now();
@@ -1135,9 +1149,8 @@ fn the_report_of_a_child_that_ended_names_its_exit_code() {
 #[test]
 fn the_relay_of_a_part_takes_connections_while_the_child_runs() {
     let driver = Driver::start(Holds::NoStart);
-    let world = World::new();
     // The front gives back each byte that comes.
-    let (port, _) = front(&world.front, |mut stream| {
+    let (port, _) = front(&driver.world.front, |mut stream| {
         let mut chunk = [0; 512];
         while let Ok(count @ 1..) = stream.read(&mut chunk) {
             stream.write_all(&chunk[..count]).unwrap();
@@ -1146,17 +1159,12 @@ fn the_relay_of_a_part_takes_connections_while_the_child_runs() {
     let (resolver, _) = resolver();
     let agent = Process::spawn(&driver, resolver, |_| {});
 
-    // As the driver does it: a certificate for the key that the question
-    // names.
-    let (_, tls_spki) = driver.question();
-    let tls_spki = tls_spki.expect("a question names the key of a TLS client");
     let listen = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_port());
     let mut manifest = agent.manifest("1");
-    manifest.relay = Some(wire::Relay {
+    manifest.relay = wire::Relay {
         listen,
-        cert_pem: leaf(&tls_spki, &world.ca),
-        ..world.manifest(port)
-    });
+        ..driver.world.manifest(port)
+    };
     driver.hold(Holds::Part(manifest));
     agent.wake();
     let child = agent.running("1");

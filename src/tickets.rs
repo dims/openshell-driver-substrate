@@ -433,7 +433,7 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::plan::tests::launch_of;
+    use crate::plan::tests::{launch_of, relay};
     use crate::registry::tests::launched;
 
     pub(crate) fn manifest(generation: &str, program: &str) -> Manifest {
@@ -442,7 +442,7 @@ pub(crate) mod tests {
             files: Vec::new(),
             env: BTreeMap::new(),
             argv: vec![program.to_string()],
-            relay: None,
+            relay: relay(),
         }
     }
 
