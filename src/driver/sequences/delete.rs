@@ -27,6 +27,32 @@ async fn delete_removes_the_actor_and_the_report() {
 }
 
 #[tokio::test]
+async fn a_delete_that_does_not_remove_the_registry_entry_keeps_the_report() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let generation = f.took_one("generation-1");
+    let reported = reported(&f.pooled.launches, Some(&generation), "no child");
+    assert_eq!(reported, Reported::First);
+    // The registry can write and remove no file of the actor.
+    let file = f._dir.path().join("sandboxes/s1.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    f.fake.take_calls();
+
+    let err = f.delete("s1").await.unwrap_err();
+    assert_eq!(err.code(), Code::Internal);
+    assert_eq!(f.fake.take_calls(), ["DeleteActor s1"]);
+    assert!(f.driver.registry.holds("s1"));
+    assert_eq!(f.tickets.failed("s1", "uid-1").unwrap(), "no child");
+
+    // The gateway sends the delete again, and the actor is gone.
+    std::fs::remove_dir(&file).unwrap();
+    assert!(!f.delete("s1").await.unwrap());
+    assert!(!f.driver.registry.holds("s1"));
+    assert_eq!(f.tickets.failed("s1", "uid-1"), None);
+}
+
+#[tokio::test]
 async fn delete_ends_the_instance_of_a_sandbox_that_runs_and_of_an_actor_that_is_gone() {
     let f = fixture();
     f.create("s1").await.unwrap();

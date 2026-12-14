@@ -885,10 +885,12 @@ impl ComputeDriver for SubstrateComputeDriver {
         // The record says which instance the pool stops, also with no
         // start under way and for an actor that was gone already.
         self.launches.retire(&actor_name, "delete");
-        self.tickets.forget(&actor_name);
         self.registry
             .remove(&actor_name)
             .map_err(|e| registry_error(&actor_name, &e))?;
+        // After the record is gone: a report of the agent finds no launch
+        // that runs. A delete that failed keeps the report for its retry.
+        self.tickets.forget(&actor_name);
         Ok(Response::new(DeleteSandboxResponse { deleted }))
     }
 

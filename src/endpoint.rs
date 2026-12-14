@@ -200,7 +200,7 @@ const NO_BOOT: Refusal = (
 /// The agent says its report again in 1 s.
 const STOPPING: Refusal = (
     StatusCode::SERVICE_UNAVAILABLE,
-    "a stop of the boot of the report is under way",
+    "the driver cannot take this report yet: send it again",
 );
 
 const NO_KEY: &str = "the question names no working directory or no key of a TLS client";
@@ -1349,7 +1349,10 @@ pub(crate) mod tests {
         // which report it has, and the launch that runs does not.
         let launch = launch_of("alice", "g3");
         let later = fixture.tickets.put("alice", "u1", launch, || true).unwrap();
-        assert_eq!(fixture.report_of(runs, "the child ended").await, no_boot);
+        assert_eq!(
+            fixture.report_of(runs, "the child ended").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         drop(later);
         // No start is under way: the boot that runs has the report.
         assert_eq!(fixture.report_of(about, "the child ended").await, no_boot);
@@ -1408,6 +1411,49 @@ pub(crate) mod tests {
                 assert_eq!(failed(), None);
                 assert!(notices.try_recv().is_err());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_report_of_the_boot_that_a_start_did_not_end_yet_comes_again() {
+        for suspend_fails in [true, false] {
+            let fixture = fixture().await;
+            let mut notices = fixture.notices.subscribe();
+            let failed = || fixture.tickets.failed("alice", "u1");
+            let start = fixture.start("g1");
+            let generation = fixture.ask().await.unwrap().generation;
+            drop(start);
+            let report = || fixture.report_of(Some(&generation), "the child ended");
+
+            // The next start has its ticket, and then stops the boot that
+            // runs. The driver keeps nothing, and the agent says it again
+            // soon.
+            let launch = launch_of("alice", "g2");
+            let later = fixture.tickets.put("alice", "u1", launch, || true).unwrap();
+            assert_eq!(report().await, StatusCode::SERVICE_UNAVAILABLE);
+            let stop = fixture.pooled.launches.stop("alice", "u1");
+            assert_eq!(report().await, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(failed(), None);
+            assert!(notices.try_recv().is_err());
+
+            if suspend_fails {
+                // The start failed, and the actor runs as before it.
+                let runs = actor("alice", "u1", ActorState::Running);
+                stop.failed(Ok(&runs), "the suspend failed");
+                drop(later);
+                assert_eq!(report().await, StatusCode::OK);
+                assert_eq!(failed().unwrap(), "the sandbox container: the child ended");
+                assert!(matches!(notices.try_recv(), Ok(Notice::Platform(_))));
+            } else {
+                // The boot is over, and the start goes on to its own.
+                stop.stopped("a new start");
+                later.arm();
+                assert_eq!(report().await, StatusCode::NOT_FOUND);
+                assert_eq!(failed(), None);
+                fixture.ask().await.unwrap();
+                assert!(later.taken());
+            }
+            assert!(notices.try_recv().is_err());
         }
     }
 

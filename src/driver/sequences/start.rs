@@ -855,6 +855,45 @@ async fn a_running_sandbox_whose_agent_reports_no_child_is_not_ready_until_its_n
 }
 
 #[tokio::test]
+async fn a_report_of_the_boot_that_a_start_ends_comes_again_until_that_boot_is_over() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let generation = f.took_one("generation-1");
+    // The agent of the boot that runs says that its child ended, right
+    // before a call of the next start.
+    let child_ended = {
+        let launches = f.pooled.launches.clone();
+        move || reported(&launches, Some(&generation), "the child ended")
+    };
+    let at = Arc::new(Mutex::new(Vec::new()));
+    let report_before = |rpc: &'static str| {
+        let (child_ended, at) = (child_ended.clone(), at.clone());
+        f.fake
+            .before(rpc, move |_| at.lock().unwrap().push(child_ended()));
+    };
+    let took = || std::mem::take(&mut *at.lock().unwrap());
+
+    // The suspend of the start fails, and the boot runs on: its agent says
+    // the report again, and the driver keeps it then.
+    report_before("SuspendActor");
+    f.fake
+        .fail_next("SuspendActor", Status::unavailable("no connection"));
+    f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(took(), [Reported::Stopping]);
+    assert_eq!(f.tickets.failed("s1", "uid-1"), None);
+    assert_eq!(f.launch("s1").state, LaunchState::Launched);
+    assert_eq!(child_ended(), Reported::First);
+
+    // The next start ends the boot. The report is of no boot then, and it
+    // is not the one of the start.
+    report_before("SuspendActor");
+    report_before("ResumeActor");
+    f.start("s1", "generation-3").await.unwrap();
+    assert_eq!(took(), [Reported::Stopping, Reported::NoBoot]);
+    assert_eq!(f.tickets.failed("s1", "uid-1"), None);
+}
+
+#[tokio::test]
 async fn start_without_the_sandbox_or_its_launch_authentication_calls_nothing() {
     let f = fixture();
     f.create("s1").await.unwrap();

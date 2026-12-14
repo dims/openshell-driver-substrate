@@ -134,8 +134,10 @@ pub enum Reported {
     First,
     /// The driver has a report of this start or of this boot.
     Known,
-    /// A stop of the boot is under way, and the driver keeps nothing. The
-    /// agent reports again: the boot runs still then, or it is over.
+    /// The launch of the record is `stopping`, or the report names another
+    /// generation than the ticket of a start that is not armed. The driver
+    /// keeps nothing. The agent reports again: the boot runs still then,
+    /// or it is over.
     Stopping,
     /// The report is of no start that is under way and of no boot that
     /// runs. The driver keeps nothing.
@@ -312,6 +314,10 @@ impl Tickets {
     /// the actor, with the lock of the tickets, and the report names its
     /// generation. A driver that started again holds no start, and takes
     /// the report of such a boot.
+    ///
+    /// Until a start ended the boot before its own, a report of another
+    /// generation can be of that boot: the driver keeps nothing, and the
+    /// agent says it again.
     pub fn report(
         &self,
         name: &str,
@@ -332,7 +338,11 @@ impl Tickets {
                     None => ticket.armed && ticket.boot.is_none(),
                 };
                 if !of_start {
-                    return Reported::NoBoot;
+                    return match about {
+                        // The start did not end the boot before its own.
+                        Some(_) if !ticket.armed => Reported::Stopping,
+                        _ => Reported::NoBoot,
+                    };
                 }
                 let generation = generation.clone();
                 return actor.fail(generation, text);
@@ -719,9 +729,11 @@ pub(crate) mod tests {
         let report =
             |about: Option<&str>| tickets.report("a", "u1", about, "no child".to_string(), &runs);
         let start = tickets.put("a", "u1", launch("g1"), || true).unwrap();
-        // The start did not end the boot before it yet.
+        // The start did not end the boot before it yet: the agent of that
+        // boot says its report again.
         assert_eq!(report(None), Reported::NoBoot);
-        assert_eq!(report(Some("g0")), Reported::NoBoot);
+        assert_eq!(report(Some("g0")), Reported::Stopping);
+        assert_eq!(tickets.failed("a", "u1"), None);
         start.arm();
         assert_eq!(report(Some("g0")), Reported::NoBoot);
         // After the first question of the boot, a report names the
