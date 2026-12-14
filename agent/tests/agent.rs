@@ -343,6 +343,7 @@ impl Agent {
                 path("child"),
             ],
             wait_listen: None,
+            relay: None,
         }
     }
 
@@ -395,10 +396,16 @@ fn the_probe_gets_200_while_the_child_of_the_part_runs() {
     let driver = Driver::start(Holds::NoStart);
     let agent = Agent::start(&driver, "supervisor", &[]);
     // No start is under way: the agent asks again, each time with a new key.
-    let Request::Ask { key, workdir } = driver.next() else {
+    let Request::Ask {
+        key,
+        workdir,
+        tls_spki,
+    } = driver.next()
+    else {
         panic!("the first request is a question");
     };
     assert_eq!(workdir, None, "the workload starts in the other container");
+    assert_eq!(tls_spki, None, "the supervisor container has no relay");
     let Request::Ask { key: again, .. } = driver.next() else {
         panic!("the second request is a question");
     };

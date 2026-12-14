@@ -31,7 +31,7 @@ pub const PATH: &str = "/v1/agent";
 
 /// Each message carries it, and each side refuses another one. A change to
 /// the form of a message changes it.
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 /// The variable in the environment of a container's first process that
 /// holds the key of its agent: the 64 hexadecimal digits of a [`SecretKey`].
@@ -72,10 +72,14 @@ pub enum Request {
     /// The agent asks for the part of its container in the launch of the
     /// start that is under way. The reply is sealed to `key`, which the
     /// agent made for this question. The agent of the sandbox container
-    /// names the directory that the workload starts in.
+    /// names the directory that the workload starts in, and `tls_spki`: the
+    /// lower-case hexadecimal digits of the DER SubjectPublicKeyInfo of the
+    /// key of its TLS client (ECDSA P-256). The driver signs the client
+    /// certificate of the [`Relay`] for that key.
     Ask {
         key: PublicKey,
         workdir: Option<String>,
+        tls_spki: Option<String>,
     },
     /// The container has no child and gets none before the next start.
     /// `generation` is the one that ended or did not start. A container that
@@ -162,6 +166,38 @@ pub struct Manifest {
     pub argv: Vec<String>,
     /// The agent starts the child when this address listens.
     pub wait_listen: Option<Listen>,
+    /// The agent runs this relay before it starts the child. A manifest
+    /// with a relay has no `wait_listen`.
+    pub relay: Option<Relay>,
+}
+
+/// A relay in the agent: each connection to `listen` becomes one TLS
+/// connection to `host`, and the agent copies the bytes both ways.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Relay {
+    /// The address that the relay listens on: the guest's own address.
+    pub listen: SocketAddrV4,
+    /// The DNS name that the relay connects to, and the name in its TLS.
+    pub host: String,
+    pub port: u16,
+    /// The only trust root of that TLS.
+    pub ca_pem: String,
+    /// The client certificate, which the driver signed for the `tls_spki`
+    /// of the question.
+    pub cert_pem: String,
+}
+
+/// The certificates are long and say nothing in a log.
+impl fmt::Debug for Relay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Relay")
+            .field("listen", &self.listen)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("ca_pem_bytes", &self.ca_pem.len())
+            .field("cert_pem_bytes", &self.cert_pem.len())
+            .finish()
+    }
 }
 
 /// An address that the child of the other container listens on.
@@ -391,6 +427,20 @@ mod tests {
                 address: "169.254.17.2:17777".parse().unwrap(),
                 seconds: 60,
             }),
+            relay: None,
+        }
+    }
+
+    // Not a key: the form only.
+    const SPKI: &str = "3059301306072a8648ce3d020106082a8648ce3d030107034200";
+
+    fn relay() -> Relay {
+        Relay {
+            listen: "169.254.17.2:17777".parse().unwrap(),
+            host: "front.openshell.svc.cluster.local".to_string(),
+            port: 8443,
+            ca_pem: "a root".to_string(),
+            cert_pem: "a leaf".to_string(),
         }
     }
 
@@ -398,6 +448,7 @@ mod tests {
         Request::Ask {
             key: PUBLIC.parse().unwrap(),
             workdir: Some("/app".to_string()),
+            tls_spki: Some(SPKI.to_string()),
         }
     }
 
@@ -452,7 +503,7 @@ mod tests {
         }
         // The key of a question too.
         let json = format!(
-            r#"{{"version":10,"body":{{"ask":{{"key":"{}","workdir":null}}}}}}"#,
+            r#"{{"version":11,"body":{{"ask":{{"key":"{}","workdir":null,"tls_spki":null}}}}}}"#,
             LOW_ORDER[2]
         );
         let refused = request(&json).unwrap_err();
@@ -478,16 +529,26 @@ mod tests {
             String::from_utf8(encode(&out)).unwrap()
         };
         let json = format!(
-            r#"{{"version":10,"actor":"u1","body":{{"ask":{{"key":"{PUBLIC}","workdir":"/app"}}}}}}"#
+            concat!(
+                r#"{{"version":11,"actor":"u1","#,
+                r#""body":{{"ask":{{"key":"{}","workdir":"/app","tls_spki":"{}"}}}}}}"#
+            ),
+            PUBLIC, SPKI
         );
         assert_eq!(boxed(&ask()), json);
         assert_eq!(request(&json).unwrap(), ask());
-        // The agent of the supervisor container names no directory.
-        let json = json.replace(r#""/app""#, "null");
-        let Request::Ask { workdir, .. } = request(&json).unwrap() else {
+        // The agent of the supervisor container names no directory and no
+        // key of a TLS client.
+        let json = json
+            .replace(r#""/app""#, "null")
+            .replace(&format!(r#""{SPKI}""#), "null");
+        let Request::Ask {
+            workdir, tls_spki, ..
+        } = request(&json).unwrap()
+        else {
             panic!("no question");
         };
-        assert_eq!(workdir, None);
+        assert_eq!((workdir, tls_spki), (None, None));
 
         let failed = Request::Failed {
             generation: Some("7".to_string()),
@@ -495,7 +556,7 @@ mod tests {
             code: Some(1),
         };
         let json = concat!(
-            r#"{"version":10,"actor":"u1","#,
+            r#"{"version":11,"actor":"u1","#,
             r#""body":{"failed":{"generation":"7","text":"the child ended with status 1","code":1}}}"#
         );
         assert_eq!(boxed(&failed), json);
@@ -510,29 +571,55 @@ mod tests {
         assert_eq!(
             String::from_utf8(encode(&out)).unwrap(),
             concat!(
-                r#"{"version":10,"actor":"u1","role":"sandbox","body":{"generation":"7","#,
+                r#"{"version":11,"actor":"u1","role":"sandbox","body":{"generation":"7","#,
                 r#""files":[{"path":"/tmp/openshell-supervisor/auth.json","mode":384,"data":"a token"}],"#,
                 r#""env":{"OPENSHELL_LOG_LEVEL":"info"},"argv":["/openshell-supervisor"],"#,
-                r#""wait_listen":{"address":"169.254.17.2:17777","seconds":60}}}"#
+                r#""wait_listen":{"address":"169.254.17.2:17777","seconds":60},"relay":null}}"#
             )
         );
+
+        // The manifest of a sandbox that reaches its supervisor through
+        // the relay.
+        let with_relay = Manifest {
+            wait_listen: None,
+            relay: Some(relay()),
+            ..manifest()
+        };
+        let out = ReplyOut {
+            version: VERSION,
+            actor: "u1",
+            role: Role::Sandbox,
+            body: &with_relay,
+        };
+        let json = String::from_utf8(encode(&out)).unwrap();
+        assert!(
+            json.ends_with(concat!(
+                r#""wait_listen":null,"relay":{"listen":"169.254.17.2:17777","#,
+                r#""host":"front.openshell.svc.cluster.local","port":8443,"#,
+                r#""ca_pem":"a root","cert_pem":"a leaf"}}}"#
+            )),
+            "{json}"
+        );
+        let read: ReplyIn = decode(json.as_bytes()).unwrap();
+        assert_eq!(read.body, with_relay);
     }
 
     #[test]
     fn a_message_of_another_version_is_refused() {
-        // A request of version 9 with the form of this version.
-        let json =
-            format!(r#"{{"version":9,"body":{{"ask":{{"key":"{PUBLIC}","workdir":null}}}}}}"#);
+        // A request of version 10 with the form of this version.
+        let json = format!(
+            r#"{{"version":10,"body":{{"ask":{{"key":"{PUBLIC}","workdir":null,"tls_spki":null}}}}}}"#
+        );
         assert_eq!(
             request(&json).unwrap_err(),
-            "the message has version 9 and this side has version 10"
+            "the message has version 10 and this side has version 11"
         );
         // The body of a later version can have another form.
         assert_eq!(
-            request(r#"{"version":11,"body":[]}"#).unwrap_err(),
-            "the message has version 11 and this side has version 10"
+            request(r#"{"version":12,"body":[]}"#).unwrap_err(),
+            "the message has version 12 and this side has version 11"
         );
-        assert!(request(&json.replace(r#""version":9,"#, "")).is_err());
+        assert!(request(&json.replace(r#""version":10,"#, "")).is_err());
     }
 
     fn keys() -> (SecretKey, SecretKey, SecretKey) {
@@ -575,15 +662,15 @@ mod tests {
         };
         // An agent of another version has the key of its container.
         assert_eq!(
-            open(br#"{"version":11,"actor":"u1","body":[]}"#),
+            open(br#"{"version":12,"actor":"u1","body":[]}"#),
             Some((
                 "u1".to_string(),
-                Err("the message has version 11 and this side has version 10".to_string())
+                Err("the message has version 12 and this side has version 11".to_string())
             ))
         );
         // A box that names no actor is no request.
         assert_eq!(open(br#"{"version":2,"body":"wait"}"#), None);
-        assert_eq!(open(br#"{"version":10,"body":{"actor":"u1"}}"#), None);
+        assert_eq!(open(br#"{"version":11,"body":{"actor":"u1"}}"#), None);
         assert_eq!(open(b"no message"), None);
     }
 
@@ -664,6 +751,9 @@ mod tests {
         let printed = format!("{:?}", manifest());
         assert!(printed.contains("auth.json"), "{printed}");
         assert!(!printed.contains("a token"), "{printed}");
+        let printed = format!("{:?}", relay());
+        assert!(printed.contains("front.openshell"), "{printed}");
+        assert!(!printed.contains("a leaf"), "{printed}");
         let printed = format!("{:?}", SECRET.parse::<SecretKey>().unwrap());
         assert!(!printed.contains("7707"), "{printed}");
     }

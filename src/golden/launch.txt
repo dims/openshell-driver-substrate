@@ -13,6 +13,7 @@ env: OPENSHELL_SANDBOX_ID=s1
 env: OPENSHELL_SSH_SOCKET_PATH=/tmp/openshell-supervisor/ssh.sock
 env: OPENSHELL_TLS_CA=/tmp/openshell-supervisor/gateway-ca.pem
 wait_listen: None
+relay: None
 file: /tmp/openshell-supervisor/runtime-descriptor.json 600
 {
   "boundary_id": "s1",
@@ -61,6 +62,7 @@ gateway ca
 generation: generation-1-cad5c8625b20ded2
 argv: ["/.openshell/runtime/openshell-sandbox", "--bootstrap", "/.openshell/channel/sandbox/bootstrap.json", "--log-level", "info"]
 wait_listen: Some(Listen { address: 169.254.17.2:17777, seconds: 60 })
+relay: None
 file: /.openshell/channel/sandbox/bootstrap.json 600
 {
   "auth_epoch": 1,

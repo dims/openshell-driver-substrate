@@ -20,12 +20,12 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use wire::{Listen, Manifest, Request, SecretKey};
+use wire::{Listen, Manifest, Request, Role, SecretKey};
 
 use crate::args::Args;
 use crate::child::{self, Pid};
 use crate::rootphase::Failure;
-use crate::{dns, http, listen, probe};
+use crate::{dns, http, listen, probe, relay};
 
 /// Before the next question, after a question failed.
 const RETRY: Duration = Duration::from_secs(1);
@@ -85,6 +85,10 @@ struct Agent {
     /// The directory that the workload starts in. The agent of the sandbox
     /// container names it in each question.
     workdir: Option<String>,
+    /// The key of the TLS client of the relay. The agent of the sandbox
+    /// container makes it one time in its boot, and each question names its
+    /// public key.
+    tls: Option<relay::Key>,
     passes: Arc<Passes>,
 }
 
@@ -115,6 +119,12 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    // After the drop and with no dump: the key is in the memory of this
+    // process only.
+    let tls = match args.role {
+        Role::Sandbox => Some(relay::Key::generate().map_err(io::Error::other)?),
+        Role::Supervisor => None,
+    };
     let passes = Arc::new(Passes::default());
     probe::serve(listener, {
         let passes = passes.clone();
@@ -125,6 +135,7 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
         key,
         actor,
         workdir,
+        tls,
         passes,
     };
     let report = match no_phase {
@@ -162,9 +173,13 @@ pub fn run(mut args: Args, key: SecretKey) -> io::Result<Infallible> {
     }
 }
 
+fn log(role: Role, text: impl std::fmt::Display) {
+    eprintln!("agent[{}] {text}", role.name());
+}
+
 impl Agent {
     fn log(&self, text: impl std::fmt::Display) {
-        eprintln!("agent[{}] {text}", self.args.role.name());
+        log(self.args.role, text);
     }
 
     /// One line for a text while it repeats.
@@ -196,12 +211,14 @@ impl Agent {
             }
         };
         let (text, code) = match self.start(&mut manifest) {
-            Ok(child) => {
+            Ok((child, relay)) => {
                 self.passes.set(true);
                 let end = child::wait(child);
                 self.passes.set(false);
                 // The processes that the child left go too.
                 child::sweep();
+                // The relay is for the child: nothing accepts after it.
+                drop(relay);
                 match end {
                     Ok(status) => (format!("the child ended ({status})"), status.code()),
                     Err(e) => (format!("the wait for the child: {e}"), None),
@@ -256,6 +273,7 @@ impl Agent {
         let request = Request::Ask {
             key: question.public(),
             workdir: self.workdir.clone(),
+            tls_spki: self.tls.as_ref().map(|tls| tls.spki().to_string()),
         };
         let response = self.post(&request)?;
         // The token of another actor can be on the question when it comes
@@ -274,14 +292,36 @@ impl Agent {
         })
     }
 
-    /// Write the files and start the child, when the address of the
-    /// manifest listens. The part of a later start of this boot takes the
-    /// place of `manifest` while the agent waits, and its wait begins then.
-    fn start(&self, manifest: &mut Manifest) -> Result<Pid, String> {
+    /// The relay of a manifest, which accepts. The certificate of the
+    /// manifest must be for the key of this boot.
+    fn relay(&self, relay: &wire::Relay) -> Result<relay::Listening, String> {
+        let key = self
+            .tls
+            .as_ref()
+            .ok_or("the relay: this container has no TLS key")?;
+        let upstream = relay::Upstream::new(relay, key, self.args.dns)
+            .map_err(|e| format!("the relay: {e}"))?;
+        let role = self.args.role;
+        relay::listen(relay.listen, upstream, move |line| log(role, line))
+            .map_err(|e| format!("the relay: the listener on {}: {e}", relay.listen))
+    }
+
+    /// Write the files and start the child: behind the relay of the
+    /// manifest, or when the address of the manifest listens. The part of a
+    /// later start of this boot takes the place of `manifest` while the
+    /// agent waits, and its wait begins then.
+    fn start(&self, manifest: &mut Manifest) -> Result<(Pid, Option<relay::Listening>), String> {
+        // The agent has the listener of a relay itself: it waits for none.
+        let relay = match &manifest.relay {
+            Some(relay) => Some(self.relay(relay)?),
+            None => None,
+        };
         let mut asked = Instant::now();
         let mut began = asked;
         let mut waits = None;
-        while let Some(Listen { address, seconds }) = manifest.wait_listen {
+        while let Some(Listen { address, seconds }) =
+            manifest.wait_listen.filter(|_| relay.is_none())
+        {
             if waits.as_ref() != Some(&manifest.generation) {
                 self.log(format_args!(
                     "generation {}: the wait for {address}",
@@ -324,7 +364,7 @@ impl Agent {
             "generation {}: process {child}",
             manifest.generation
         ));
-        Ok(child)
+        Ok((child, relay))
     }
 }
 
@@ -365,4 +405,231 @@ fn write_file(file: &wire::File) -> io::Result<()> {
         .open(&new)?
         .write_all(file.data.as_bytes())?;
     fs::rename(&new, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io::Read;
+    use std::net::TcpStream;
+    use std::sync::mpsc::{Receiver, channel};
+
+    use rustls::pki_types::PrivateKeyDer;
+    use rustls::{ServerConfig, ServerConnection, StreamOwned};
+
+    use super::*;
+    use crate::args::Endpoint;
+    use crate::relay::testing::{ca, leaf};
+
+    const ACTOR: &str = "actor-1";
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// A driver that the test plays. No start is under way: it answers 404
+    /// and gives each request of the agent.
+    struct Driver {
+        port: u16,
+        key: SecretKey,
+        /// The key of the agent's container.
+        container: SecretKey,
+        /// The certificate of the driver, which signs itself.
+        ca: tempfile::NamedTempFile,
+        requests: Receiver<Request>,
+    }
+
+    impl Driver {
+        fn start() -> Self {
+            let made = rcgen::generate_simple_self_signed(["127.0.0.1".to_string()]).unwrap();
+            let ca = tempfile::NamedTempFile::new().unwrap();
+            fs::write(ca.path(), made.cert.pem()).unwrap();
+            let tls = ServerConfig::builder_with_provider(http::provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![made.cert.der().clone()],
+                    PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap(),
+                )
+                .unwrap();
+            let tls = Arc::new(tls);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (key, container) = (SecretKey::generate(), SecretKey::generate());
+            let (seen, requests) = channel();
+            let (own, of) = (key.clone(), container.public());
+            std::thread::spawn(move || {
+                for socket in listener.incoming() {
+                    let connection = ServerConnection::new(tls.clone()).unwrap();
+                    let mut stream = StreamOwned::new(connection, socket.unwrap());
+                    let (actor, request) = Request::open(&body(&mut stream), &of, &own).unwrap();
+                    assert_eq!(actor, ACTOR);
+                    stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                        .unwrap();
+                    stream.flush().unwrap();
+                    seen.send(request.unwrap()).unwrap();
+                }
+            });
+            Self {
+                port,
+                key,
+                container,
+                ca,
+                requests,
+            }
+        }
+
+        /// The agent of a container of `role`, after its start.
+        fn agent(&self, role: Role) -> Agent {
+            Agent {
+                args: Args {
+                    role,
+                    endpoint: Endpoint {
+                        host: "127.0.0.1".to_string(),
+                        port: self.port,
+                    },
+                    driver_key: self.key.public(),
+                    actor_uid_file: "/run/ate/actor-uid".into(),
+                    egress_ca_file: self.ca.path().into(),
+                    dns: "127.0.0.1:53".parse().unwrap(),
+                    probe_port: 0,
+                    root: None,
+                },
+                key: self.container.clone(),
+                actor: ACTOR.to_string(),
+                workdir: Some("/sandbox".to_string()),
+                tls: (role == Role::Sandbox).then(|| relay::Key::generate().unwrap()),
+                passes: Arc::default(),
+            }
+        }
+
+        /// The key and the TLS key of the next question.
+        fn question(&self) -> (wire::PublicKey, Option<String>) {
+            match self.requests.recv_timeout(LIMIT).unwrap() {
+                Request::Ask { key, tls_spki, .. } => (key, tls_spki),
+                failed @ Request::Failed { .. } => panic!("{failed:?}"),
+            }
+        }
+    }
+
+    /// The body of one request.
+    fn body(stream: &mut impl Read) -> Vec<u8> {
+        let mut request = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            if let Some(head) = request.windows(4).position(|end| end == b"\r\n\r\n") {
+                let length: usize = String::from_utf8_lossy(&request[..head])
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Content-Length: "))
+                    .expect("a request has a length")
+                    .parse()
+                    .unwrap();
+                if request.len() >= head + 4 + length {
+                    return request[head + 4..head + 4 + length].to_vec();
+                }
+            }
+            let read = stream.read(&mut buffer).unwrap();
+            assert_ne!(read, 0, "the request is cut");
+            request.extend(&buffer[..read]);
+        }
+    }
+
+    #[test]
+    fn each_question_of_a_boot_names_the_same_tls_key_and_has_its_own_key() {
+        let driver = Driver::start();
+        let agent = driver.agent(Role::Sandbox);
+        let spki = agent.tls.as_ref().unwrap().spki().to_string();
+        assert_eq!(spki.len(), 2 * 91);
+        // No start is under way: the agent asks again.
+        let asks = [(); 2].map(|()| {
+            assert!(agent.ask().is_err());
+            driver.question()
+        });
+        let [(first, first_tls), (second, second_tls)] = asks;
+        assert_ne!(first, second, "each question has its own key");
+        assert_eq!(first_tls.as_ref(), Some(&spki));
+        assert_eq!(second_tls, Some(spki));
+
+        // The next boot has another TLS key.
+        let again = driver.agent(Role::Sandbox);
+        assert!(again.ask().is_err());
+        assert_ne!(driver.question().1, first_tls);
+
+        // The supervisor container has no relay.
+        assert!(driver.agent(Role::Supervisor).ask().is_err());
+        assert_eq!(driver.question().1, None);
+    }
+
+    #[test]
+    fn a_part_with_a_relay_starts_its_child_behind_the_listener_of_the_relay() {
+        let driver = Driver::start();
+        let agent = driver.agent(Role::Sandbox);
+        let (ca_pem, ca) = ca();
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let (token, started) = (path("files/token"), path("started"));
+        let part = |listen: &str, key: &relay::Key| Manifest {
+            generation: "1".to_string(),
+            files: vec![wire::File {
+                path: token.clone(),
+                mode: 0o600,
+                data: "a token".to_string(),
+            }],
+            env: BTreeMap::new(),
+            argv: ["/bin/sh", "-c", r#"echo started > "$0""#, &started]
+                .map(str::to_string)
+                .to_vec(),
+            // The agent does not wait for it: nothing listens there.
+            wait_listen: Some(Listen {
+                address: "127.0.0.1:1".parse().unwrap(),
+                seconds: 0,
+            }),
+            relay: Some(wire::Relay {
+                listen: listen.parse().unwrap(),
+                host: "front.test".to_string(),
+                port: 443,
+                ca_pem: ca_pem.clone(),
+                cert_pem: leaf(key.spki(), &ca),
+            }),
+        };
+        let own = agent.tls.as_ref().unwrap();
+        let no_child = |why: &str| {
+            assert!(!Path::new(&token).exists(), "{why}");
+            assert!(!Path::new(&started).exists(), "{why}");
+        };
+
+        // The certificate is for the key of another boot.
+        let other = relay::Key::generate().unwrap();
+        assert_eq!(
+            agent.start(&mut part("127.0.0.1:0", &other)).unwrap_err(),
+            "the relay: the client certificate is for another key than the TLS key of this agent"
+        );
+        no_child("another key");
+
+        // Another socket has the address of the relay.
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = taken.local_addr().unwrap().to_string();
+        let refused = agent.start(&mut part(&address, own)).unwrap_err();
+        let listener = format!("the relay: the listener on {address}: ");
+        assert!(refused.starts_with(&listener), "{refused}");
+        no_child("no listener");
+
+        // The agent of the supervisor container has no TLS key.
+        let supervisor = driver.agent(Role::Supervisor);
+        assert_eq!(
+            supervisor.start(&mut part("127.0.0.1:0", own)).unwrap_err(),
+            "the relay: this container has no TLS key"
+        );
+        no_child("no key");
+
+        let (_child, relay) = agent.start(&mut part("127.0.0.1:0", own)).unwrap();
+        let relay = relay.expect("the part has a relay");
+        // The listener is there when the child starts.
+        TcpStream::connect(relay.address()).unwrap();
+        let begin = Instant::now();
+        while !Path::new(&started).exists() {
+            assert!(begin.elapsed() < LIMIT, "the child starts");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(fs::read_to_string(&token).unwrap(), "a token");
+    }
 }

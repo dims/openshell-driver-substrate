@@ -237,7 +237,13 @@ impl Endpoint {
             ));
         }
         match request {
-            Ok(Request::Ask { key, workdir }) => {
+            // No launch has a relay, so the driver has no use for the key
+            // of the agent's TLS client.
+            Ok(Request::Ask {
+                key,
+                workdir,
+                tls_spki: _,
+            }) => {
                 let workdir = workdir
                     .as_deref()
                     .filter(|_| role == Role::Sandbox)
@@ -383,6 +389,10 @@ pub(crate) mod tests {
     use crate::watch::Notice;
     use crate::{layout, shape};
 
+    /// What the agent of the sandbox container names as the key of its TLS
+    /// client. Not a key: the form only.
+    const TLS_SPKI: &str = "3059301306072a8648ce3d020106082a8648ce3d030107034200";
+
     /// The key in the environment of the container of `role`, in a template
     /// of the driver with the key `driver`.
     fn container_key(driver: &SecretKey, role: Role) -> SecretKey {
@@ -466,7 +476,8 @@ pub(crate) mod tests {
 
         /// The question of the agent of `role`, as actor `ws/alice`, and the
         /// part that the agent of that container opens with the key of the
-        /// question. The workload of the sandbox container starts in `/app`.
+        /// question. The workload of the sandbox container starts in `/app`,
+        /// and its agent names the key of its TLS client.
         async fn ask(&self, role: Role) -> Result<Manifest, (StatusCode, String)> {
             let workdir = (role == Role::Sandbox).then_some("/app");
             self.ask_in(role, workdir).await
@@ -481,6 +492,7 @@ pub(crate) mod tests {
             let request = Request::Ask {
                 key: question.public(),
                 workdir: workdir.map(str::to_string),
+                tls_spki: (role == Role::Sandbox).then(|| TLS_SPKI.to_string()),
             };
             let token = self.idp.token(&claims());
             match self.post(Some(&token), self.sealed(role, &request)).await {
@@ -517,6 +529,7 @@ pub(crate) mod tests {
         let question = Request::Ask {
             key: SecretKey::generate().public(),
             workdir: Some("/app".to_string()),
+            tls_spki: Some(TLS_SPKI.to_string()),
         };
         let report = Request::Failed {
             generation: None,
@@ -564,6 +577,7 @@ pub(crate) mod tests {
         let question = Request::Ask {
             key: SecretKey::generate().public(),
             workdir: Some("/app".to_string()),
+            tls_spki: Some(TLS_SPKI.to_string()),
         };
         let report = Request::Failed {
             generation: Some("g2".to_string()),
@@ -577,7 +591,7 @@ pub(crate) mod tests {
         let sandbox = container_key(&fixture.key, Role::Sandbox);
         for request in [&question, &report] {
             for body in [
-                br#"{"version":10,"actor":"u1","body":{"failed":{"generation":"g2","text":"no child"}}}"#
+                br#"{"version":11,"actor":"u1","body":{"failed":{"generation":"g2","text":"no child"}}}"#
                     .to_vec(),
                 request.seal("u1", &driver, &other),
                 // The box of an agent of another driver.
@@ -605,6 +619,7 @@ pub(crate) mod tests {
         let question = Request::Ask {
             key: SecretKey::generate().public(),
             workdir: Some("/app".to_string()),
+            tls_spki: Some(TLS_SPKI.to_string()),
         };
         let report = Request::Failed {
             generation: None,
@@ -648,6 +663,7 @@ pub(crate) mod tests {
         let request = Request::Ask {
             key: question.public(),
             workdir: None,
+            tls_spki: None,
         };
         let token = fixture.idp.token(&claims());
         let sealed = fixture.sealed(Role::Supervisor, &request);

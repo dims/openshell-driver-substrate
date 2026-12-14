@@ -69,7 +69,7 @@ pub fn post(
     exchange(&mut StreamOwned::new(connection, stream), &host, path, body)
 }
 
-fn provider() -> Arc<CryptoProvider> {
+pub(crate) fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 

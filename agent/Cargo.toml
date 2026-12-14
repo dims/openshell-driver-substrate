@@ -19,6 +19,9 @@ publish = false
 name = "agent"
 
 [dependencies]
+# The key of the relay's TLS client. Already in the graph through rustls,
+# with these features.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 libc = "0.2"
 # The TLS to the egress of the actor.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

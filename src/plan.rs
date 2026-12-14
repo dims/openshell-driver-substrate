@@ -288,6 +288,7 @@ fn launch_with(
                 &in_supervisor("auth.json"),
             ]),
             wait_listen: None,
+            relay: None,
         },
         sandbox: Manifest {
             generation: generation.clone(),
@@ -309,6 +310,7 @@ fn launch_with(
                 address: CONTROL_ADDRESS,
                 seconds: LISTEN_WAIT_SECS,
             }),
+            relay: None,
         },
         generation,
     })
@@ -461,6 +463,7 @@ pub(crate) mod tests {
             writeln!(text, "env: {name}={value}").unwrap();
         }
         writeln!(text, "wait_listen: {:?}", manifest.wait_listen).unwrap();
+        writeln!(text, "relay: {:?}", manifest.relay).unwrap();
         for file in &manifest.files {
             writeln!(text, "file: {} {:o}", file.path, file.mode).unwrap();
             let data = match serde_json::from_str::<Value>(&file.data) {

@@ -11,5 +11,6 @@ pub mod dns;
 pub mod http;
 pub mod listen;
 pub mod probe;
+pub mod relay;
 pub mod rootphase;
 pub mod run;

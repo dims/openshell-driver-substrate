@@ -237,6 +237,7 @@ pub(crate) mod tests {
             env: BTreeMap::new(),
             argv: vec![program.to_string()],
             wait_listen: None,
+            relay: None,
         }
     }
 
