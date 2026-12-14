@@ -12,17 +12,16 @@ use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use wire::{PublicKey, Role};
+use wire::PublicKey;
 
 use crate::rootphase::RootPhase;
 
 pub const USAGE: &str = "\
-usage: agent supervisor|sandbox --endpoint HOST:PORT --driver-key KEY --actor-uid-file FILE --egress-ca-file FILE --dns ADDRESS:PORT --probe-port PORT
-       the sandbox role also takes --uid UID --gid GID --resolver-file FILE --nameserver ADDRESS --private-dir DIR --public-dir DIR --workdir DIR";
+usage: agent --endpoint HOST:PORT --driver-key KEY --actor-uid-file FILE --egress-ca-file FILE --dns ADDRESS:PORT --probe-port PORT
+       --uid UID --gid GID --resolver-file FILE --nameserver ADDRESS --private-dir DIR --public-dir DIR --workdir DIR";
 
 #[derive(Debug, PartialEq)]
 pub struct Args {
-    pub role: Role,
     /// The driver's endpoint, as the egress rule of the actor names it.
     pub endpoint: Endpoint,
     /// The driver's key: each request is sealed to it, and each reply from it.
@@ -36,8 +35,8 @@ pub struct Args {
     pub dns: SocketAddrV4,
     /// Where the wakeup probe of this container asks.
     pub probe_port: u16,
-    /// The start of the sandbox container.
-    pub root: Option<RootPhase>,
+    /// The start of the container.
+    pub root: RootPhase,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,11 +80,10 @@ impl Flags {
 }
 
 impl Args {
-    /// The arguments after the program's name: the role, then pairs of a
-    /// name and a value.
+    /// The arguments after the program's name: pairs of a name and a
+    /// value.
     pub fn parse(words: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut words = words.into_iter();
-        let role: Role = words.next().ok_or("the role is missing")?.parse()?;
         let mut flags = Flags(BTreeMap::new());
         while let Some(name) = words.next() {
             let value = words.next().ok_or(format!("{name} has no value"))?;
@@ -94,31 +92,24 @@ impl Args {
             }
         }
         let args = Self {
-            role,
             endpoint: flags.take("--endpoint")?,
             driver_key: flags.take("--driver-key")?,
             actor_uid_file: flags.take("--actor-uid-file")?,
             egress_ca_file: flags.take("--egress-ca-file")?,
             dns: flags.take("--dns")?,
             probe_port: flags.take("--probe-port")?,
-            root: match role {
-                Role::Supervisor => None,
-                Role::Sandbox => Some(RootPhase {
-                    resolver: flags.take("--resolver-file")?,
-                    nameserver: flags.take("--nameserver")?,
-                    uid: flags.identity("--uid")?,
-                    gid: flags.identity("--gid")?,
-                    private: flags.take("--private-dir")?,
-                    public: flags.take("--public-dir")?,
-                    workdir: flags.take("--workdir")?,
-                }),
+            root: RootPhase {
+                resolver: flags.take("--resolver-file")?,
+                nameserver: flags.take("--nameserver")?,
+                uid: flags.identity("--uid")?,
+                gid: flags.identity("--gid")?,
+                private: flags.take("--private-dir")?,
+                public: flags.take("--public-dir")?,
+                workdir: flags.take("--workdir")?,
             },
         };
         match flags.0.keys().next() {
-            Some(name) => Err(format!(
-                "{name} is not an argument of the {} role",
-                role.name()
-            )),
+            Some(name) => Err(format!("{name} is not an argument")),
             None => Ok(args),
         }
     }
@@ -130,7 +121,7 @@ mod tests {
 
     const KEY: &str = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
 
-    fn words(role: &str, more: &[&str]) -> Vec<String> {
+    fn words(more: &[&str]) -> Vec<String> {
         let common = [
             "--endpoint",
             "openshell-driver.openshell.svc.cluster.local:17790",
@@ -145,8 +136,8 @@ mod tests {
             "--probe-port",
             "17901",
         ];
-        std::iter::once(role)
-            .chain(common)
+        common
+            .into_iter()
             .chain(more.iter().copied())
             .map(str::to_string)
             .collect()
@@ -170,12 +161,10 @@ mod tests {
     ];
 
     #[test]
-    fn each_role_has_its_arguments() {
-        let supervisor = Args::parse(words("supervisor", &[])).unwrap();
+    fn the_agent_has_its_arguments() {
         assert_eq!(
-            supervisor,
+            Args::parse(words(&ROOT)).unwrap(),
             Args {
-                role: Role::Supervisor,
                 endpoint: Endpoint {
                     host: "openshell-driver.openshell.svc.cluster.local".to_string(),
                     port: 17790,
@@ -185,66 +174,54 @@ mod tests {
                 egress_ca_file: "/run/ate/egress-ca.pem".into(),
                 dns: "169.254.17.1:53".parse().unwrap(),
                 probe_port: 17901,
-                root: None,
+                root: RootPhase {
+                    resolver: "/etc/resolv.conf".into(),
+                    nameserver: "127.0.0.53".to_string(),
+                    uid: 1000,
+                    gid: 1001,
+                    private: "/.openshell/channel/sandbox".into(),
+                    public: "/run/openshell-supervisor-ca".into(),
+                    workdir: "/sandbox".into(),
+                },
             }
-        );
-        let sandbox = Args::parse(words("sandbox", &ROOT)).unwrap();
-        assert_eq!(sandbox.role, Role::Sandbox);
-        assert_eq!(
-            sandbox.root,
-            Some(RootPhase {
-                resolver: "/etc/resolv.conf".into(),
-                nameserver: "127.0.0.53".to_string(),
-                uid: 1000,
-                gid: 1001,
-                private: "/.openshell/channel/sandbox".into(),
-                public: "/run/openshell-supervisor-ca".into(),
-                workdir: "/sandbox".into(),
-            })
         );
     }
 
     #[test]
     fn a_wrong_argument_has_a_text() {
         let error = |words: Vec<String>| Args::parse(words).unwrap_err();
-        assert_eq!(error(vec![]), "the role is missing");
-        assert_eq!(error(words("launcher", &[])), "\"launcher\" is not a role");
-        assert_eq!(
-            error(words("supervisor", &ROOT)),
-            "--gid is not an argument of the supervisor role"
-        );
-        assert_eq!(error(words("sandbox", &ROOT[2..])), "--uid is missing");
-        let mut no_ca = words("supervisor", &[]);
+        assert_eq!(error(vec![]), "--endpoint is missing");
+        assert_eq!(error(words(&ROOT[2..])), "--uid is missing");
+        let mut no_ca = words(&ROOT);
         no_ca.retain(|word| !word.contains("egress-ca"));
         assert_eq!(error(no_ca), "--egress-ca-file is missing");
+        let more = [&ROOT[..], &["--role", "sandbox"]].concat();
+        assert_eq!(error(words(&more)), "--role is not an argument");
+        assert_eq!(error(words(&["--probe-port"])), "--probe-port has no value");
         assert_eq!(
-            error(words("supervisor", &["--probe-port"])),
-            "--probe-port has no value"
-        );
-        assert_eq!(
-            error(words("supervisor", &["--dns", "169.254.17.1:53"])),
+            error(words(&["--dns", "169.254.17.1:53"])),
             "--dns is there two times"
         );
         let mut root = ROOT;
         root[1] = "0";
         assert_eq!(
-            error(words("sandbox", &root)),
+            error(words(&root)),
             "--uid 0: the workload does not run as root"
         );
         root[1] = "4294967295";
         assert_eq!(
-            error(words("sandbox", &root)),
+            error(words(&root)),
             "--uid 4294967295: the kernel reads it as no change"
         );
         root[1] = "1000";
         root[3] = "0";
         assert_eq!(
-            error(words("sandbox", &root)),
+            error(words(&root)),
             "--gid 0: the workload does not run as root"
         );
         for endpoint in ["driver", ":17790", "driver:port", "driver:70000"] {
-            let mut words = words("supervisor", &[]);
-            words[2] = endpoint.to_string();
+            let mut words = words(&ROOT);
+            words[1] = endpoint.to_string();
             assert!(
                 error(words).starts_with(&format!("--endpoint {endpoint}: ")),
                 "{endpoint}"

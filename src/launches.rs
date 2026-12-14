@@ -828,7 +828,6 @@ pub(crate) mod tests {
         let manifest = pooled.launch("s1", &spki).await.unwrap();
 
         let relay = manifest.relay.clone().unwrap();
-        assert_eq!(manifest.wait_listen, None);
         assert_eq!(
             (relay.listen, relay.host.as_str(), relay.port),
             (CONTROL_ADDRESS, "front.test", 8443)

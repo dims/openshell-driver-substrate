@@ -327,8 +327,6 @@ fn launch_with(
             ]
             .map(str::to_string)
             .to_vec(),
-            // The sandbox dials the relay, which the agent runs first.
-            wait_listen: None,
             relay: None,
         },
         registration,
@@ -519,7 +517,6 @@ pub(crate) mod tests {
         for (name, value) in &manifest.env {
             writeln!(text, "env: {name}={value}").unwrap();
         }
-        writeln!(text, "wait_listen: {:?}", manifest.wait_listen).unwrap();
         writeln!(text, "relay: {:?}", manifest.relay).unwrap();
         for file in &manifest.files {
             writeln!(text, "file: {} {:o}", file.path, file.mode).unwrap();
@@ -545,7 +542,6 @@ pub(crate) mod tests {
         assert_eq!(launch.route, "rt-000000000000000a");
         assert_eq!(launch.sandbox_id, "s1");
         let manifest = launch.manifest(relay());
-        assert_eq!(manifest.wait_listen, None);
         assert_eq!(manifest.relay, Some(relay()));
         let bootstrap: Value = serde_json::from_str(&manifest.files[0].data).unwrap();
         let listener = &bootstrap["listener"];

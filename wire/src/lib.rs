@@ -7,15 +7,14 @@
 //! actor's token on it. The request is in a NaCl box from the key of the
 //! agent's container to the driver's key. That key is in the container's
 //! environment ([`KEY_ENV`]), so the driver takes a request from a holder of
-//! it only, and the key says which container sends the request. Each reader
-//! of a template has that key, and it is the same in each actor: the box
-//! names the actor of the agent next to the version, and the driver takes it
-//! with the token of that actor only. The answer to [`Request::Ask`] is the
-//! [`Manifest`] of the container, in a box from the driver's key to a key
-//! that the agent makes for the question: only the one that asked reads it,
-//! and the agent takes an answer from the driver only. That box names the
-//! actor of the token and the container: an agent takes an answer for its
-//! own container only.
+//! it only. Each reader of a template has that key, and it is the same in
+//! each actor: the box names the actor of the agent next to the version, and
+//! the driver takes it with the token of that actor only. The answer to
+//! [`Request::Ask`] is the [`Manifest`] of the container, in a box from the
+//! driver's key to a key that the agent makes for the question: only the one
+//! that asked reads it, and the agent takes an answer from the driver only.
+//! That box names the actor of the token: an agent takes an answer for its
+//! own actor only.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -31,51 +30,22 @@ pub const PATH: &str = "/v1/agent";
 
 /// Each message carries it, and each side refuses another one. A change to
 /// the form of a message changes it.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 /// The variable in the environment of a container's first process that
 /// holds the key of its agent: the 64 hexadecimal digits of a [`SecretKey`].
 pub const KEY_ENV: &str = "OPENSHELL_SUBSTRATE_AGENT_KEY";
-
-/// The container an agent is the first process of. Its name is the
-/// container's name and the first argument of the agent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    Supervisor,
-    Sandbox,
-}
-
-impl Role {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Supervisor => "supervisor",
-            Self::Sandbox => "sandbox",
-        }
-    }
-}
-
-impl FromStr for Role {
-    type Err = String;
-
-    fn from_str(name: &str) -> Result<Self, String> {
-        [Self::Supervisor, Self::Sandbox]
-            .into_iter()
-            .find(|role| role.name() == name)
-            .ok_or_else(|| format!("{name:?} is not a role"))
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Request {
     /// The agent asks for the part of its container in the launch of the
     /// start that is under way. The reply is sealed to `key`, which the
-    /// agent made for this question. The agent of the sandbox container
-    /// names the directory that the workload starts in, and `tls_spki`: the
-    /// lower-case hexadecimal digits of the DER SubjectPublicKeyInfo of the
-    /// key of its TLS client (ECDSA P-256). The driver signs the client
-    /// certificate of the [`Relay`] for that key.
+    /// agent made for this question. The agent names the directory that the
+    /// workload starts in, and `tls_spki`: the lower-case hexadecimal digits
+    /// of the DER SubjectPublicKeyInfo of the key of its TLS client (ECDSA
+    /// P-256). The driver signs the client certificate of the [`Relay`] for
+    /// that key.
     Ask {
         key: PublicKey,
         workdir: Option<String>,
@@ -144,14 +114,12 @@ impl Request {
 struct ReplyOut<'a> {
     version: u32,
     actor: &'a str,
-    role: Role,
     body: &'a Manifest,
 }
 
 #[derive(Deserialize)]
 struct ReplyIn {
     actor: String,
-    role: Role,
     body: Manifest,
 }
 
@@ -164,10 +132,7 @@ pub struct Manifest {
     /// Added to the agent's own environment for the child.
     pub env: BTreeMap<String, String>,
     pub argv: Vec<String>,
-    /// The agent starts the child when this address listens.
-    pub wait_listen: Option<Listen>,
-    /// The agent runs this relay before it starts the child. A manifest
-    /// with a relay has no `wait_listen`.
+    /// The agent runs this relay before it starts the child.
     pub relay: Option<Relay>,
 }
 
@@ -180,7 +145,7 @@ pub struct Relay {
     /// The DNS name that the relay connects to, and the name in its TLS.
     pub host: String,
     pub port: u16,
-    /// The only trust root of that TLS.
+    /// The trust roots of that TLS, in PEM.
     pub ca_pem: String,
     /// The client certificate, which the driver signed for the `tls_spki`
     /// of the question.
@@ -200,53 +165,32 @@ impl fmt::Debug for Relay {
     }
 }
 
-/// An address that the child of the other container listens on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Listen {
-    pub address: SocketAddrV4,
-    /// The container gets no child when nothing listens there after this
-    /// many seconds.
-    pub seconds: u32,
-}
-
 impl Manifest {
     /// The manifest as the reply to a question, in a box from the driver's
-    /// key to the key of the question. The box names the container that the
-    /// driver made the reply for: the uid of the actor and the role.
-    pub fn seal(
-        &self,
-        actor: &str,
-        role: Role,
-        question: &PublicKey,
-        driver: &SecretKey,
-    ) -> Vec<u8> {
+    /// key to the key of the question. The box names the actor that the
+    /// driver made the reply for: its uid.
+    pub fn seal(&self, actor: &str, question: &PublicKey, driver: &SecretKey) -> Vec<u8> {
         let out = ReplyOut {
             version: VERSION,
             actor,
-            role,
             body: self,
         };
         boxed(&encode(&out), question, driver)
     }
 
     /// The manifest in `sealed`, when the driver made the box for the key
-    /// of this question and for the container `role` of the actor `actor`.
+    /// of this question and for the actor `actor`.
     pub fn open(
         sealed: &[u8],
         driver: &PublicKey,
         question: &SecretKey,
         actor: &str,
-        role: Role,
     ) -> Result<Self, String> {
         let json = unboxed(sealed, driver, question)
             .ok_or("the reply is not a box from the driver's key to the key of this question")?;
         let of: ReplyIn = decode(&json)?;
-        if (of.actor.as_str(), of.role) != (actor, role) {
-            return Err(format!(
-                "the reply is for the {} container of actor {}",
-                of.role.name(),
-                of.actor
-            ));
+        if of.actor != actor {
+            return Err(format!("the reply is for actor {}", of.actor));
         }
         Ok(of.body)
     }
@@ -423,10 +367,6 @@ mod tests {
             }],
             env: BTreeMap::from([("OPENSHELL_LOG_LEVEL".to_string(), "info".to_string())]),
             argv: vec!["/openshell-supervisor".to_string()],
-            wait_listen: Some(Listen {
-                address: "169.254.17.2:17777".parse().unwrap(),
-                seconds: 60,
-            }),
             relay: None,
         }
     }
@@ -503,7 +443,7 @@ mod tests {
         }
         // The key of a question too.
         let json = format!(
-            r#"{{"version":11,"body":{{"ask":{{"key":"{}","workdir":null,"tls_spki":null}}}}}}"#,
+            r#"{{"version":12,"body":{{"ask":{{"key":"{}","workdir":null,"tls_spki":null}}}}}}"#,
             LOW_ORDER[2]
         );
         let refused = request(&json).unwrap_err();
@@ -530,15 +470,15 @@ mod tests {
         };
         let json = format!(
             concat!(
-                r#"{{"version":11,"actor":"u1","#,
+                r#"{{"version":12,"actor":"u1","#,
                 r#""body":{{"ask":{{"key":"{}","workdir":"/app","tls_spki":"{}"}}}}}}"#
             ),
             PUBLIC, SPKI
         );
         assert_eq!(boxed(&ask()), json);
         assert_eq!(request(&json).unwrap(), ask());
-        // The agent of the supervisor container names no directory and no
-        // key of a TLS client.
+        // A question that names no directory and no key of a TLS client.
+        // The driver gives it no manifest.
         let json = json
             .replace(r#""/app""#, "null")
             .replace(&format!(r#""{SPKI}""#), "null");
@@ -556,7 +496,7 @@ mod tests {
             code: Some(1),
         };
         let json = concat!(
-            r#"{"version":11,"actor":"u1","#,
+            r#"{"version":12,"actor":"u1","#,
             r#""body":{"failed":{"generation":"7","text":"the child ended with status 1","code":1}}}"#
         );
         assert_eq!(boxed(&failed), json);
@@ -565,36 +505,33 @@ mod tests {
         let out = ReplyOut {
             version: VERSION,
             actor: "u1",
-            role: Role::Sandbox,
             body: &manifest(),
         };
         assert_eq!(
             String::from_utf8(encode(&out)).unwrap(),
             concat!(
-                r#"{"version":11,"actor":"u1","role":"sandbox","body":{"generation":"7","#,
+                r#"{"version":12,"actor":"u1","body":{"generation":"7","#,
                 r#""files":[{"path":"/tmp/openshell-supervisor/auth.json","mode":384,"data":"a token"}],"#,
                 r#""env":{"OPENSHELL_LOG_LEVEL":"info"},"argv":["/openshell-supervisor"],"#,
-                r#""wait_listen":{"address":"169.254.17.2:17777","seconds":60},"relay":null}}"#
+                r#""relay":null}}"#
             )
         );
 
         // The manifest of a sandbox that reaches its supervisor through
         // the relay.
         let with_relay = Manifest {
-            wait_listen: None,
             relay: Some(relay()),
             ..manifest()
         };
         let out = ReplyOut {
             version: VERSION,
             actor: "u1",
-            role: Role::Sandbox,
             body: &with_relay,
         };
         let json = String::from_utf8(encode(&out)).unwrap();
         assert!(
             json.ends_with(concat!(
-                r#""wait_listen":null,"relay":{"listen":"169.254.17.2:17777","#,
+                r#""argv":["/openshell-supervisor"],"relay":{"listen":"169.254.17.2:17777","#,
                 r#""host":"front.openshell.svc.cluster.local","port":8443,"#,
                 r#""ca_pem":"a root","cert_pem":"a leaf"}}}"#
             )),
@@ -606,20 +543,20 @@ mod tests {
 
     #[test]
     fn a_message_of_another_version_is_refused() {
-        // A request of version 10 with the form of this version.
+        // A request of version 11 with the form of this version.
         let json = format!(
-            r#"{{"version":10,"body":{{"ask":{{"key":"{PUBLIC}","workdir":null,"tls_spki":null}}}}}}"#
+            r#"{{"version":11,"body":{{"ask":{{"key":"{PUBLIC}","workdir":null,"tls_spki":null}}}}}}"#
         );
         assert_eq!(
             request(&json).unwrap_err(),
-            "the message has version 10 and this side has version 11"
+            "the message has version 11 and this side has version 12"
         );
         // The body of a later version can have another form.
         assert_eq!(
-            request(r#"{"version":12,"body":[]}"#).unwrap_err(),
-            "the message has version 12 and this side has version 11"
+            request(r#"{"version":13,"body":[]}"#).unwrap_err(),
+            "the message has version 13 and this side has version 12"
         );
-        assert!(request(&json.replace(r#""version":10,"#, "")).is_err());
+        assert!(request(&json.replace(r#""version":11,"#, "")).is_err());
     }
 
     fn keys() -> (SecretKey, SecretKey, SecretKey) {
@@ -662,73 +599,63 @@ mod tests {
         };
         // An agent of another version has the key of its container.
         assert_eq!(
-            open(br#"{"version":12,"actor":"u1","body":[]}"#),
+            open(br#"{"version":13,"actor":"u1","body":[]}"#),
             Some((
                 "u1".to_string(),
-                Err("the message has version 12 and this side has version 11".to_string())
+                Err("the message has version 13 and this side has version 12".to_string())
             ))
         );
         // A box that names no actor is no request.
         assert_eq!(open(br#"{"version":2,"body":"wait"}"#), None);
-        assert_eq!(open(br#"{"version":11,"body":{"actor":"u1"}}"#), None);
+        assert_eq!(open(br#"{"version":12,"body":{"actor":"u1"}}"#), None);
         assert_eq!(open(b"no message"), None);
     }
 
-    const SANDBOX: Role = Role::Sandbox;
-
     #[test]
-    fn a_reply_opens_for_the_key_of_its_question_in_its_container() {
+    fn a_reply_opens_for_the_key_of_its_question_in_its_actor() {
         let (driver, question, _) = keys();
-        let seal = || manifest().seal("u1", SANDBOX, &question.public(), &driver);
+        let seal = || manifest().seal("u1", &question.public(), &driver);
         assert_eq!(
-            Manifest::open(&seal(), &driver.public(), &question, "u1", SANDBOX).unwrap(),
+            Manifest::open(&seal(), &driver.public(), &question, "u1").unwrap(),
             manifest()
         );
         assert_ne!(seal(), seal(), "each box has its own nonce");
     }
 
     #[test]
-    fn a_reply_for_another_container_is_refused() {
+    fn a_reply_for_another_actor_is_refused() {
         let (driver, question, _) = keys();
-        let sealed = manifest().seal("u1", SANDBOX, &question.public(), &driver);
-        let open = |actor, role| Manifest::open(&sealed, &driver.public(), &question, actor, role);
+        let sealed = manifest().seal("u1", &question.public(), &driver);
+        let open = |actor| Manifest::open(&sealed, &driver.public(), &question, actor);
         // The token of another actor was on the question.
-        assert_eq!(
-            open("u2", SANDBOX).unwrap_err(),
-            "the reply is for the sandbox container of actor u1"
-        );
-        // The question was in the box of the other container.
-        assert_eq!(
-            open("u1", Role::Supervisor).unwrap_err(),
-            "the reply is for the sandbox container of actor u1"
-        );
-        assert!(open("u1", SANDBOX).is_ok());
+        assert_eq!(open("u2").unwrap_err(), "the reply is for actor u1");
+        assert!(open("u1").is_ok());
     }
 
     #[test]
     fn a_reply_from_or_to_another_key_does_not_open() {
         let (driver, question, other) = keys();
         let reply = manifest();
-        let sealed = reply.seal("u1", SANDBOX, &question.public(), &driver);
+        let sealed = reply.seal("u1", &question.public(), &driver);
         // The reply to another question.
         assert_eq!(
-            Manifest::open(&sealed, &driver.public(), &other, "u1", SANDBOX).unwrap_err(),
+            Manifest::open(&sealed, &driver.public(), &other, "u1").unwrap_err(),
             "the reply is not a box from the driver's key to the key of this question"
         );
-        assert!(Manifest::open(&sealed, &other.public(), &question, "u1", SANDBOX).is_err());
+        assert!(Manifest::open(&sealed, &other.public(), &question, "u1").is_err());
         // The holder of the key of a container has not the driver's key.
-        let forged = reply.seal("u1", SANDBOX, &question.public(), &other);
-        assert!(Manifest::open(&forged, &driver.public(), &question, "u1", SANDBOX).is_err());
+        let forged = reply.seal("u1", &question.public(), &other);
+        assert!(Manifest::open(&forged, &driver.public(), &question, "u1").is_err());
     }
 
     #[test]
     fn a_changed_or_cut_box_does_not_open() {
         let (driver, question, container) = keys();
-        let reply = manifest().seal("u1", SANDBOX, &question.public(), &driver);
+        let reply = manifest().seal("u1", &question.public(), &driver);
         let request = ask().seal("u1", &driver.public(), &container);
         let opens = |sealed: &[u8], reply: bool| {
             if reply {
-                Manifest::open(sealed, &driver.public(), &question, "u1", SANDBOX).is_ok()
+                Manifest::open(sealed, &driver.public(), &question, "u1").is_ok()
             } else {
                 Request::open(sealed, &container.public(), &driver).is_some()
             }
@@ -756,13 +683,5 @@ mod tests {
         assert!(!printed.contains("a leaf"), "{printed}");
         let printed = format!("{:?}", SECRET.parse::<SecretKey>().unwrap());
         assert!(!printed.contains("7707"), "{printed}");
-    }
-
-    #[test]
-    fn a_role_has_the_name_of_its_container() {
-        for role in [Role::Supervisor, Role::Sandbox] {
-            assert_eq!(role.name().parse::<Role>().unwrap(), role);
-        }
-        assert!("Supervisor".parse::<Role>().is_err());
     }
 }

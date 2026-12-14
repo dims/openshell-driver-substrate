@@ -8,7 +8,7 @@
 //! which actor sends the request, and the key says that its agent sends it.
 //! The key is the same in each actor, so the box names the actor too. The
 //! answer to a question is in a box to the key of the question, and that box
-//! names the actor and the container.
+//! names the actor.
 //!
 //! The first question of a boot begins the launch of the sandbox's instance
 //! in the supervisor pool (`launches`), in a task of its own: the launch goes
@@ -35,7 +35,7 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio_rustls::rustls::server::ParsedCertificate;
 use tokio_rustls::server::TlsStream;
-use wire::{Request, Role, SecretKey};
+use wire::{Request, SecretKey};
 
 use crate::jwt::{self, ActorJwtVerifier};
 use crate::launches::Launches;
@@ -258,7 +258,7 @@ impl Endpoint {
             .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "the request is too long"))?;
         // The token says which actor asks, not which process of it. Only
         // the agent has the key of its container.
-        let container = keys::agent(&self.key, Role::Sandbox).public();
+        let container = keys::agent(&self.key).public();
         let Some((from, request)) = Request::open(&body, &container, &self.key) else {
             tracing::warn!(actor = name, "request in no box of an agent");
             return Err((
@@ -322,7 +322,7 @@ impl Endpoint {
                             generation = manifest.generation,
                             "manifest of a launch handed out"
                         );
-                        Ok(manifest.seal(&uid, Role::Sandbox, &key, &self.key))
+                        Ok(manifest.seal(&uid, &key, &self.key))
                     }
                     // The report is in the log already.
                     Some(Err(Reported::First | Reported::Known)) => {
@@ -651,7 +651,7 @@ pub(crate) mod tests {
             match self.post(Some(&token), self.sealed(&request)).await {
                 (StatusCode::OK, body) => {
                     let driver = self.key.public();
-                    Ok(Manifest::open(&body, &driver, &question, "u1", Role::Sandbox).unwrap())
+                    Ok(Manifest::open(&body, &driver, &question, "u1").unwrap())
                 }
                 (status, body) => Err((status, String::from_utf8(body).unwrap())),
             }
@@ -755,13 +755,11 @@ pub(crate) mod tests {
         let sandbox = container_key(&fixture.key);
         for request in [&question, &report] {
             for body in [
-                br#"{"version":11,"actor":"u1","body":{"failed":{"generation":"g2","text":"no child"}}}"#
+                br#"{"version":12,"actor":"u1","body":{"failed":{"generation":"g2","text":"no child"}}}"#
                     .to_vec(),
                 request.seal("u1", &driver, &other),
                 // The box of an agent of another driver.
                 request.seal("u1", &other.public(), &sandbox),
-                // No container of a template has the key of this role.
-                request.seal("u1", &driver, &keys::agent(&fixture.key, Role::Supervisor)),
                 Vec::new(),
             ] {
                 let (status, said) = fixture.post(Some(&token), body).await;
@@ -798,7 +796,7 @@ pub(crate) mod tests {
             question.seal("u2", &driver, &sandbox),
             report.seal("u2", &driver, &sandbox),
             // A box of that agent that holds no request of this version.
-            manifest("g2", "sandbox").seal("u2", Role::Sandbox, &driver, &sandbox),
+            manifest("g2", "sandbox").seal("u2", &driver, &sandbox),
         ] {
             let (status, said) = fixture.post(Some(&token), sealed).await;
             assert_eq!(status, StatusCode::FORBIDDEN);
@@ -830,14 +828,11 @@ pub(crate) mod tests {
         // container and not the key of the question.
         let driver = fixture.key.public();
         for other in [SecretKey::generate(), container_key(&fixture.key)] {
-            assert!(Manifest::open(&sealed, &driver, &other, "u1", Role::Sandbox).is_err());
+            assert!(Manifest::open(&sealed, &driver, &other, "u1").is_err());
         }
         // The box names the actor of the token.
-        let open = |actor| Manifest::open(&sealed, &driver, &question, actor, Role::Sandbox);
-        assert_eq!(
-            open("u2").unwrap_err(),
-            "the reply is for the sandbox container of actor u1"
-        );
+        let open = |actor| Manifest::open(&sealed, &driver, &question, actor);
+        assert_eq!(open("u2").unwrap_err(), "the reply is for actor u1");
         let manifest = open("u1").unwrap();
         assert!(start.taken());
 
@@ -1196,8 +1191,7 @@ pub(crate) mod tests {
         let _start = fixture.start("g3");
         let token = fixture.idp.token(&claims());
         let sandbox = container_key(&fixture.key);
-        let no_request =
-            manifest("g1", "sandbox").seal("u1", Role::Sandbox, &fixture.key.public(), &sandbox);
+        let no_request = manifest("g1", "sandbox").seal("u1", &fixture.key.public(), &sandbox);
         assert_eq!(
             fixture.post(Some(&token), no_request).await.0,
             StatusCode::BAD_REQUEST
@@ -1218,7 +1212,7 @@ pub(crate) mod tests {
         let driver = fixture.key.public();
         let no_request = || {
             let sandbox = container_key(&fixture.key);
-            manifest("g1", "sandbox").seal("u1", Role::Sandbox, &driver, &sandbox)
+            manifest("g1", "sandbox").seal("u1", &driver, &sandbox)
         };
         // No start, and a start that did not end the boot before its own
         // yet.
@@ -1285,7 +1279,7 @@ pub(crate) mod tests {
 
     /// The agent says a report again after 30 s when it got a 200 or a 4xx,
     /// and after 1 s when it got another answer. Its wakeup probe gets a
-    /// 200 after a 200 here only (`agent/tests/agent.rs`).
+    /// 200 after a 200 here only (`agent/src/run/tests.rs`).
     #[tokio::test]
     async fn a_report_with_no_generation_is_of_a_start_before_its_first_question_only() {
         let fixture = fixture().await;
@@ -1639,9 +1633,13 @@ pub(crate) mod tests {
         );
     }
 
-    /// The agent binary of `agent/` in the sandbox role. It is in the
-    /// process group of the test: a signal to the group ends it too.
-    struct Agent(Child);
+    /// The agent binary of `agent/`. It is in the process group of the
+    /// test: a signal to the group ends it too.
+    struct Agent {
+        process: Child,
+        /// Where its wakeup probe asks.
+        probe_port: u16,
+    }
 
     impl Agent {
         /// `dir` has the files that Substrate writes for the actor:
@@ -1655,8 +1653,16 @@ pub(crate) mod tests {
                 .status()
                 .unwrap();
             assert!(built.success(), "the agent builds");
+            // After the build: the port is free now, and nothing keeps it.
+            // When another process takes it before the agent listens, the
+            // agent ends and the test fails. The port is below the ones that
+            // the kernel gives to a socket that names none, and the search
+            // begins at a port of this process, so that is seldom.
+            let first = 20000 + u16::try_from(std::process::id() % 10000).unwrap();
+            let probe_port = (first..32768)
+                .find(|port| std::net::TcpListener::bind(("0.0.0.0", *port)).is_ok())
+                .unwrap();
             let process = Command::new(format!("{target}/debug/openshell-substrate-agent"))
-                .arg(Role::Sandbox.name())
                 .args(["--endpoint", &format!("127.0.0.1:{endpoint}")])
                 .args(["--driver-key", &driver.public().to_string()])
                 .arg("--actor-uid-file")
@@ -1664,7 +1670,7 @@ pub(crate) mod tests {
                 .arg("--egress-ca-file")
                 .arg(dir.join("egress-ca.pem"))
                 .args(["--dns", "127.0.0.1:53"])
-                .args(["--probe-port", "0"])
+                .args(["--probe-port", &probe_port.to_string()])
                 .args(["--uid", "1000", "--gid", "1000"])
                 .arg("--resolver-file")
                 .arg(dir.join("resolv.conf"))
@@ -1678,14 +1684,17 @@ pub(crate) mod tests {
                 .env(wire::KEY_ENV, container_key(driver).hex())
                 .spawn()
                 .unwrap();
-            Self(process)
+            Self {
+                process,
+                probe_port,
+            }
         }
     }
 
     impl Drop for Agent {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = self.process.kill();
+            let _ = self.process.wait();
         }
     }
 
@@ -1697,11 +1706,40 @@ pub(crate) mod tests {
         }
     }
 
+    /// The status that the wakeup probe of the agent on `port` gets.
+    /// Nothing when no status comes in 5 s: the agent does not listen, or
+    /// it sends no status line of 64 bytes at most.
+    fn probe(port: u16) -> Option<u16> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let left = || {
+            Some(deadline.saturating_duration_since(Instant::now())).filter(|left| !left.is_zero())
+        };
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = std::net::TcpStream::connect_timeout(&address, left()?).ok()?;
+        stream.set_write_timeout(Some(left()?)).ok()?;
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: probe\r\n\r\n")
+            .ok()?;
+        // The status line only: a peer can send without an end.
+        let mut head = [0; 64];
+        let mut read = 0;
+        while !head[..read].contains(&b'\n') {
+            stream.set_read_timeout(Some(left()?)).ok()?;
+            match std::io::Read::read(&mut stream, &mut head[read..]).ok()? {
+                0 => return None,
+                count => read += count,
+            }
+        }
+        let head = std::str::from_utf8(&head[..read]).ok()?;
+        head.split(' ').nth(1)?.parse().ok()
+    }
+
     /// The two halves of a report, each of them the real one. A layer puts
     /// the token of the actor on each request, as Substrate's egress does,
     /// and the agent takes the driver's certificate for the one of the
-    /// egress. The agent starts a child as root only, so the one of a test
-    /// reports that and asks for nothing.
+    /// egress. The agent must start as root: it drops to the identity of
+    /// the workload, and starts its child then. The process of a test is
+    /// not root, so its agent reports that and asks for nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_agent_binary_reports_to_the_endpoint_that_it_is_not_root() {
         // SAFETY: geteuid reads one value of the process.
@@ -1722,7 +1760,7 @@ pub(crate) mod tests {
         std::fs::write(dir.path().join("actor-uid"), "u1").unwrap();
 
         let _start = fixture.start("g1");
-        let _agent = Agent::start(port, &fixture.key, dir.path());
+        let agent = Agent::start(port, &fixture.key, dir.path());
         let failed = || fixture.tickets.failed("alice", "u1");
         until("the agent reports", || failed().is_some());
         assert_eq!(
@@ -1731,6 +1769,10 @@ pub(crate) mod tests {
                 "the sandbox container: the container starts as uid {euid}: Substrate did not apply the template's run_as_user"
             )
         );
+        // The agent has the answer to its report: the wakeup can end.
+        until("the probe gets 200", || {
+            probe(agent.probe_port) == Some(200)
+        });
         // The agent asked for nothing: no launch began.
         assert_eq!(fixture.registry.launch("alice"), None);
     }

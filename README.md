@@ -161,9 +161,9 @@ sends it to the driver over TLS. The driver
 answers only a box of an agent, and only when the box and the token name the
 same actor. In the actor, only the agent of a container has its key, so
 another process of the actor gets no answer. The driver seals the answer to a
-key that the agent made for the question, and the answer names the actor and
-the container. Only the agent has that key, so it takes an answer from the
-driver only, and only one for its own container. The agent writes the files
+key that the agent made for the question, and the answer names the actor.
+Only the agent has that key, so it takes an answer from the
+driver only, and only one for its own actor. The agent writes the files
 and starts `openshell-supervisor` or `openshell-sandbox`. It answers
 Substrate's wakeup probe with 200 while that child runs. So `ResumeActor`
 returns when both containers run their child, and the supervisor's session
@@ -652,26 +652,22 @@ and `Isolation boundary attached` is the pair.
 
 ### The agents
 
-Each agent writes to the worker pod log as `agent[supervisor]` or
-`agent[sandbox]`: `generation <id>: the wait for <address>` when the agent of
-the sandbox container has its part and waits for the supervisor's listener,
+The agent writes to the worker pod log as `agent`:
 `generation <id>: process <pid>` when it started a child, the text of a
 question that failed
 (`the lookup of <host>`, `the request to <host>`, `<host> answered 401`,
 `403`, `404`, `409` or `503` with the driver's reason, or a reply that is for
-another container; `the request to <host>: invalid peer certificate` is a
+another actor; `the request to <host>: invalid peer certificate` is a
 certificate of the egress that the agent does not accept: the CA in
 `/run/ate/egress-ca.pem` does not sign it for the driver's name, the file
 holds a certificate that the agent cannot read, or the certificate is not
-valid at the clock of the guest), `the child ended (<status>)`, `the wait for <address>
-ended: <why>` when the other container has no child or nothing listens there
-after 60 s, and `the report: <why>` when a report got no 200. A text that repeats is one line.
+valid at the clock of the guest), `the child ended (<status>)`,
+and `the report: <why>` when a report got no 200. A text that repeats is one line.
 An agent asks again one second after a question that failed, and no more
 after a `409`. The driver logs `part
 of a launch handed out` for each part, and `part of a launch handed out
 again` when a part goes out a second time in one start: the first reply did
-not come to the agent, the agent of the sandbox container waits for the
-supervisor's listener and asks each 5 s, or another holder of the key of
+not come to the agent, or another holder of the key of
 the container asked.
 It logs `connection with no TLS handshake` with the reason for a peer that
 speaks no TLS or does not take the driver's certificate,

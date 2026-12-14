@@ -41,6 +41,13 @@ pub struct RootPhase {
     pub workdir: PathBuf,
 }
 
+/// What the phase leaves to the agent.
+#[derive(Debug)]
+pub struct Prepared {
+    /// The workload's working directory. The process is in it.
+    pub workdir: String,
+}
+
 /// Why the phase did not end.
 #[derive(Debug)]
 pub enum Failure {
@@ -70,9 +77,8 @@ impl std::fmt::Display for Failure {
 impl RootPhase {
     /// Point the resolver file at the nameserver, give the directories to
     /// the workload's identity, become that identity with no capability and
-    /// with `no_new_privs`, and enter the workload's working directory. The
-    /// result is that directory.
-    pub fn run(&self) -> Result<String, Failure> {
+    /// with `no_new_privs`, and enter the workload's working directory.
+    pub fn run(&self) -> Result<Prepared, Failure> {
         // SAFETY: geteuid reads one value of the process.
         let euid = unsafe { libc::geteuid() };
         if euid != 0 {
@@ -83,6 +89,7 @@ impl RootPhase {
         ended(prepared, dropped, |workdir| {
             std::env::set_current_dir(workdir).map_err(|e| at(Path::new(workdir), e))
         })
+        .map(|workdir| Prepared { workdir })
     }
 
     /// The steps that need root, in a container that starts in `start`: the

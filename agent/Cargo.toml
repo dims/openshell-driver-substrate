@@ -3,7 +3,7 @@
 
 [package]
 name = "openshell-substrate-agent"
-description = "The first process of both containers of a sandbox's actor"
+description = "The first process of the container of a sandbox's actor"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"

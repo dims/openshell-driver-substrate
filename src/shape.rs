@@ -20,7 +20,7 @@ use openshell_core::proto::compute::v1::DriverSandbox;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use tonic::Status;
-use wire::{Role, SecretKey};
+use wire::SecretKey;
 
 use crate::config::Config;
 use crate::limits::{self, Size};
@@ -189,12 +189,10 @@ pub fn template(
     size: Size,
 ) -> ateapi::ActorTemplate {
     let (network, images) = (&config.network, &config.images);
-    let role = Role::Sandbox;
     let probe_port = layout::SANDBOX_PROBE_PORT;
     let container = |arguments: &[&str], mounts: &[(&str, &str)], capabilities: &[&str]| {
         let command = [
             layout::AGENT,
-            role.name(),
             "--endpoint",
             &format!("{}:{}", network.launch_host, network.launch_port),
             "--driver-key",
@@ -213,14 +211,14 @@ pub fn template(
         .map(str::to_string)
         .collect();
         ateapi::Container {
-            name: role.name().to_string(),
+            name: "sandbox".to_string(),
             image: image.to_string(),
             command,
             // Not an argument: each process of a container can read the
             // arguments of the first one.
             env: vec![ateapi::EnvVar {
                 name: wire::KEY_ENV.to_string(),
-                value: keys::agent(key, role).hex(),
+                value: keys::agent(key).hex(),
             }],
             wakeup_probe: Some(ateapi::WakeupProbe {
                 http_get: Some(ateapi::HttpGetAction {
@@ -476,7 +474,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_actor_has_one_container_and_its_agent_has_the_sandbox_role() {
+    fn the_actor_has_one_container_and_its_command_is_the_agent() {
         let config = example();
         let built = template(&config, &key(), IMAGE, config.size.default);
         let [container] = built.containers.as_slice() else {
@@ -486,7 +484,7 @@ pub(crate) mod tests {
             (container.name.as_str(), container.image.as_str()),
             ("sandbox", IMAGE)
         );
-        assert_eq!(container.command[..2], [layout::AGENT, "sandbox"]);
+        assert_eq!(container.command[..2], [layout::AGENT, "--endpoint"]);
         let images: Vec<&str> = built
             .volumes
             .iter()
@@ -542,7 +540,7 @@ pub(crate) mod tests {
     fn name_is_stable_and_dns_safe_and_covers_each_input() {
         let config = example();
         let base = name(&template(&config, &key(), IMAGE, config.size.default));
-        assert_eq!(base, "oshl-c9498286ff7136d2");
+        assert_eq!(base, "oshl-fae597eb8574a54b");
         assert!(is_ours(&base));
         assert!(
             base.chars()

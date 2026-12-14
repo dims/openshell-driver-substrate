@@ -259,8 +259,8 @@ The shape is code, and a change to a template field needs a driver build:
 
 | Part | What it is |
 |---|---|
-| `sandbox` container | The request's image, unchanged. Its command is the agent with the role `sandbox`. It starts as root, whatever `USER` the image names (`run_as_user` 0), with `CHOWN`, `DAC_OVERRIDE`, `SETGID`, `SETPCAP` and `SETUID` and no other capability; the agent uses them for its root phase and drops them. |
-| `supervisor` container | OpenShell's supervisor image, unchanged (`images.supervisor`). Its command is the agent with the role `supervisor`. It drops all capabilities. |
+| `sandbox` container | The request's image, unchanged. Its command is the agent. It starts as root, whatever `USER` the image names (`run_as_user` 0), with `CHOWN`, `DAC_OVERRIDE`, `SETGID`, `SETPCAP` and `SETUID` and no other capability; the agent uses them for its root phase and drops them. |
+| `supervisor` container | OpenShell's supervisor image, unchanged (`images.supervisor`). Its command is the agent. It drops all capabilities. |
 | Environment | One variable in each container, `OPENSHELL_SUBSTRATE_AGENT_KEY`: the key of that container's agent. |
 | `agent` volume | The agent image (`images.agent`): one static binary, at `/opt/openshell-substrate` in both containers. |
 | `runtime` volume | OpenShell's sandbox image (`images.sandbox`), at `/.openshell/runtime` in the sandbox container, for `openshell-sandbox`. |
@@ -271,7 +271,7 @@ The shape is code, and a change to a template field needs a driver build:
 
 The agent's arguments are in the template too, so the agent holds no path and
 no address of its own: the driver's endpoint and public key, the file with
-the CA of the egress, Substrate's resolver in the actor, the probe port, and for the sandbox role the workload's
+the CA of the egress, Substrate's resolver in the actor, the probe port, the workload's
 uid and gid (`workload` in the configuration file), the resolver file and the
 directories of the root phase (`src/layout.rs`). A worker selector names the pool that decides the sandbox
 class (micro-VM in the harness). Substrate mounts a tmpfs at `/tmp`, where the
@@ -392,7 +392,7 @@ is one boot of its container:
   the key of the container, which the agent reads from its environment at its
   start. The answer is the manifest of the container, in a box from the
   driver's key to the key of the
-  question. The box names the uid of the actor and the container, and the
+  question. The box names the uid of the actor, and the
   agent takes no answer for another one.
 - A manifest carries files, an environment, a command, and for the sandbox
   container an address that must listen: `169.254.17.2:17777`, where the
@@ -460,8 +460,8 @@ sequenceDiagram
   participant D as driver
   participant WL as workload
 
-  A->>SU: start the agent, role supervisor
-  A->>SB: start the agent, role sandbox, as root
+  A->>SU: start the agent
+  A->>SB: start the agent, as root
   SB->>SB: root phase: resolver file, directories, drop to the uid and gid of the workload, no_new_privs, the working directory
   Note over A,SB: the wakeup probes ask GET /healthz on 17901 and 17902 until each answers 200. An agent answers 503 until its child runs
   SU->>D: ask, in the box of the supervisor container: the actor uid, a key for the question
@@ -835,11 +835,11 @@ Seven things make this safe:
    launch, and the
    agent takes a reply from the driver's key only, which the template gives
    it, and only as the answer to a question that it sent.
-5. The box of a reply names the uid of the actor and the container that the
+5. The box of a reply names the uid of the actor that the
    driver made it for, and the agent takes no reply for another one. A
    reader of the template has the keys of the containers and can
    make a question in the place of an agent's. The reply to it names the
-   actor of its token and the container of its key.
+   actor of its token.
 6. The launch is bound to the actor's uid: the endpoint refuses a token whose
    `actor.ate.dev` uid is not the ticket's, and the sandbox refuses a
    bootstrap whose `substrate.actor_uid` claim does not match

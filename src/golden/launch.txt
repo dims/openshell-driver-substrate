@@ -1,7 +1,6 @@
 == sandbox
 generation: generation-1-cad5c8625b20ded2
 argv: ["/.openshell/runtime/openshell-sandbox", "--bootstrap", "/.openshell/channel/sandbox/bootstrap.json", "--log-level", "info"]
-wait_listen: None
 relay: Some(Relay { listen: 169.254.17.2:17777, host: "front.test", port: 8443, ca_pem_bytes: 19, cert_pem_bytes: 20 })
 file: /.openshell/channel/sandbox/bootstrap.json 600
 {

@@ -823,7 +823,7 @@ pub(crate) mod testing {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::net::UdpSocket;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, channel};
@@ -840,20 +840,20 @@ mod tests {
     const HOST: &str = "front.test";
     const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
-    type Stream = StreamOwned<ServerConnection, TcpStream>;
+    pub(crate) type Stream = StreamOwned<ServerConnection, TcpStream>;
 
     /// A CA, the TLS of a front with a certificate of it, and the key of an
     /// agent with the certificate that the driver signed for it.
-    struct World {
+    pub(crate) struct World {
         ca_pem: String,
-        ca: Issuer<'static, KeyPair>,
-        front: Arc<ServerConfig>,
+        pub(crate) ca: Issuer<'static, KeyPair>,
+        pub(crate) front: Arc<ServerConfig>,
         key: Key,
         cert_pem: String,
     }
 
     impl World {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let (ca_pem, ca) = ca();
             let front_key = KeyPair::generate().unwrap();
             let certificate = CertificateParams::new([HOST.to_string()])
@@ -890,7 +890,7 @@ mod tests {
         }
 
         /// What the driver sends for a front on `port`.
-        fn manifest(&self, port: u16) -> wire::Relay {
+        pub(crate) fn manifest(&self, port: u16) -> wire::Relay {
             wire::Relay {
                 listen: SocketAddrV4::new(LOCAL, 0),
                 host: HOST.to_string(),
@@ -926,7 +926,7 @@ mod tests {
 
     /// A resolver that gives 127.0.0.1 for each name, and the number of its
     /// answers.
-    fn resolver() -> (SocketAddrV4, Arc<AtomicUsize>) {
+    pub(crate) fn resolver() -> (SocketAddrV4, Arc<AtomicUsize>) {
         let socket = UdpSocket::bind((LOCAL, 0)).unwrap();
         let SocketAddr::V4(address) = socket.local_addr().unwrap() else {
             panic!("an IPv4 socket has an IPv4 address");
@@ -952,7 +952,7 @@ mod tests {
 
     /// A front that the test plays: `serve` gets each connection after its
     /// handshake. The port, and the number of the connections.
-    fn front(
+    pub(crate) fn front(
         tls: &Arc<ServerConfig>,
         serve: impl Fn(Stream) + Send + Sync + 'static,
     ) -> (u16, Arc<AtomicUsize>) {

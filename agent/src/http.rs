@@ -172,8 +172,8 @@ mod tests {
         };
         assert_eq!(text(b"no start of the actor\n"), "no start of the actor");
         assert_eq!(
-            text(b"refused\r\nagent[supervisor] generation 7\x1b[2J"),
-            "refused  agent[supervisor] generation 7 [2J"
+            text(b"refused\r\nagent: generation 7\x1b[2J"),
+            "refused  agent: generation 7 [2J"
         );
         assert_eq!(text(&[b'x'; 5000]).len(), 200);
     }

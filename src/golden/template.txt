@@ -13,7 +13,6 @@ ActorTemplate {
             image: "registry.example/image@sha256:i",
             command: [
                 "/opt/openshell-substrate/agent",
-                "sandbox",
                 "--endpoint",
                 "openshell-driver.ate-openshell-microvm.svc.cluster.local:17790",
                 "--driver-key",
