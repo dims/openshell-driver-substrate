@@ -228,6 +228,7 @@ pub async fn start(
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -235,12 +236,15 @@ mod tests {
     use axum::http::StatusCode;
     use axum::routing::get;
     use rcgen::{CustomExtension, DnType, SanType};
+    use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time::timeout;
     use tokio_rustls::rustls::crypto::aws_lc_rs;
     use tokio_rustls::rustls::pki_types::{PrivateKeyDer, ServerName};
     use tokio_rustls::rustls::sign::{CertifiedKey, SingleCertAndKey};
-    use tokio_rustls::rustls::{ClientConfig, HandshakeKind, RootCertStore};
+    use tokio_rustls::rustls::{
+        self, AlertDescription, ClientConfig, HandshakeKind, RootCertStore,
+    };
 
     use super::*;
     use crate::frontapi::tests::{FRONT, agent_of, for_client, front_of, identity, signed};
@@ -328,11 +332,12 @@ mod tests {
             ("client_ca_key_file", path(&relay.client_ca_key_file)),
             ("api_listen", relay.api_listen.clone()),
         ] {
-            let line = text
-                .lines()
-                .find(|line| line.starts_with(&format!("{key} = ")));
-            let line = line.unwrap_or_else(|| panic!("{key}")).to_string();
-            text = text.replace(&line, &format!("{key} = {value:?}"));
+            let start = format!("{key} = ");
+            let mut lines = text.lines().filter(|line| line.starts_with(&start));
+            let (Some(line), None) = (lines.next(), lines.next()) else {
+                panic!("{key}: not one line of the file has it");
+            };
+            text = text.replace(line, &format!("{start}{value:?}"));
         }
         let file = deployment._dir.path().join("driver.toml");
         std::fs::write(&file, text).unwrap();
@@ -347,6 +352,26 @@ mod tests {
         port
     }
 
+    /// A client with `identity` for the listener of `port`, which has
+    /// `certificate`.
+    fn client(
+        certificate: &str,
+        port: u16,
+        identity: Option<reqwest::Identity>,
+    ) -> reqwest::Client {
+        let root = reqwest::Certificate::from_pem(certificate.as_bytes()).unwrap();
+        let mut client = reqwest::Client::builder()
+            .use_rustls_tls()
+            // A proxy of the environment gets no request.
+            .no_proxy()
+            .add_root_certificate(root)
+            .resolve("driver.test", ([127, 0, 0, 1], port).into());
+        if let Some(identity) = identity {
+            client = client.identity(identity);
+        }
+        client.build().unwrap()
+    }
+
     /// The status of the page of the listener of `port`, which has
     /// `certificate`, for a client with `identity`. An error when the client
     /// got no answer.
@@ -355,16 +380,8 @@ mod tests {
         port: u16,
         identity: Option<reqwest::Identity>,
     ) -> Result<StatusCode, String> {
-        let root = reqwest::Certificate::from_pem(certificate.as_bytes()).unwrap();
-        let mut client = reqwest::Client::builder()
-            .use_rustls_tls()
-            .add_root_certificate(root)
-            .resolve("driver.test", ([127, 0, 0, 1], port).into());
-        if let Some(identity) = identity {
-            client = client.identity(identity);
-        }
         let url = format!("https://driver.test:{port}/");
-        let answer = client.build().unwrap().get(url).send().await;
+        let answer = client(certificate, port, identity).get(url).send().await;
         answer
             .map(|answer| answer.status())
             .map_err(|e| e.to_string())
@@ -728,6 +745,103 @@ mod tests {
             let front = Some(identity(&front_of(ca)));
             assert_eq!(ask(&certificate, api, front).await, Ok(StatusCode::OK));
         }
+    }
+
+    #[tokio::test]
+    async fn a_start_serves_the_endpoint_and_the_api_on_the_ports_that_its_file_names() {
+        let mut deployment = deployment();
+        // A step that does not end fails the test.
+        let limit = Duration::from_secs(10);
+        let mut failed = 0;
+        let (ports, _driver, server) = loop {
+            // Two ports that differ: both sockets are open at one time.
+            let held = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+            let ports = held.each_ref().map(|held| held.local_addr().unwrap());
+            let [launch, api] = ports.map(|port| port.to_string());
+            let config = &mut deployment.config;
+            (config.network.launch_listen, config.relay.api_listen) = (launch.clone(), api.clone());
+            let file = config_file(&deployment);
+            // From here to the bind of the start, another test can take a
+            // port. The start then fails at that port: the test starts again.
+            drop(held);
+            let started = timeout(limit, start(&file, SharedSupervision::new())).await;
+            match started.expect("the start ends") {
+                Ok((driver, server)) => break (ports, driver, server),
+                Err(err) => {
+                    failed += 1;
+                    let err = err.to_string();
+                    let at_port = |port: &String| err.starts_with(&format!("{port}: "));
+                    assert!(failed < 5 && [launch, api].iter().any(at_port), "{err}");
+                }
+            }
+        };
+        tokio::spawn(server);
+        let [launch, api] = ports.map(|port| port.port());
+        let certificate = &deployment.certificate;
+
+        // The status of a POST to `path` of the listener of `port`.
+        let post = async |port, identity, path: &str| {
+            let url = format!("https://driver.test:{port}{path}");
+            let request = client(certificate, port, identity).post(url);
+            let answer = request.json(&json!({"routes": []})).send();
+            let answer = timeout(limit, answer).await.expect(path);
+            answer
+                .map(|answer| answer.status())
+                .map_err(|e| e.to_string())
+        };
+        // The endpoint of the agents is on the port of `launch_listen`: a
+        // client shows no certificate.
+        let no_bearer = post(launch, None, wire::PATH).await;
+        assert_eq!(no_bearer, Ok(StatusCode::UNAUTHORIZED));
+        for path in [frontapi::TERMS_PATH, frontapi::ADMIT_PATH] {
+            let no_route = post(launch, None, path).await;
+            assert_eq!(no_route, Ok(StatusCode::NOT_FOUND), "{path}");
+        }
+        // The answers to the front are on the port of `api_listen`.
+        let front = Some(identity(&front_of(&deployment.front_ca)));
+        let terms = post(api, front.clone(), frontapi::TERMS_PATH).await;
+        assert_eq!(terms, Ok(StatusCode::OK));
+        let no_route = post(api, front, wire::PATH).await;
+        assert_eq!(no_route, Ok(StatusCode::NOT_FOUND));
+
+        // A client with no certificate. TLS 1.3 ends its handshake before
+        // the listener refuses it, so it sends the request and reads.
+        let mut roots = RootCertStore::empty();
+        let root = CertificateDer::from_pem_slice(certificate.as_bytes()).unwrap();
+        roots.add(root).unwrap();
+        let tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+        let refused = async {
+            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", api)).await;
+            let name = ServerName::try_from("driver.test").unwrap();
+            let stream = connector.connect(name, tcp.expect("a connection")).await;
+            let mut stream = stream.expect("the handshake of the client");
+            let request = format!(
+                "POST {} HTTP/1.1\r\nHost: driver.test\r\nConnection: close\r\n\
+                 Content-Type: application/json\r\nContent-Length: 13\r\n\r\n{{\"routes\":[]}}",
+                frontapi::TERMS_PATH
+            );
+            let sent = stream.write_all(request.as_bytes()).await;
+            sent.expect("the request");
+            stream.flush().await.expect("the end of the request");
+            stream.read(&mut [0u8; 1]).await
+        };
+        let refused = timeout(limit, refused).await;
+        let refused = refused.expect("a client with no certificate");
+        // A byte of an answer and the end of the stream are no refusal. The
+        // alert names the refusal. A reset shows only that this client saw
+        // no byte of an answer.
+        let refused = refused.expect_err("a byte of an answer or the end of the stream");
+        let alert = rustls::Error::AlertReceived(AlertDescription::CertificateRequired);
+        let alert = refused.get_ref().and_then(|e| e.downcast_ref()) == Some(&alert);
+        assert!(
+            alert || refused.kind() == ErrorKind::ConnectionReset,
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]
