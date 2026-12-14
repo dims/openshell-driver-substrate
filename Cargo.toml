@@ -72,6 +72,9 @@ tempfile = "3"
 tokio = { version = "1.53", features = ["test-util"] }
 # A signing key and a CA certificate for the tests of the token verifier.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# The roots of the host in reqwest, as a gateway that links the driver has
+# them, for the test of the token verifier.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots-no-provider"] }
 # `oneshot` on the router of the endpoint, and the layer that plays the egress.
 tower = { version = "0.5", features = ["util"] }
 # Signals to the agent binary and its child, in the test that runs it.

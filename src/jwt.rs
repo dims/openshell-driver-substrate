@@ -109,6 +109,8 @@ impl ActorJwtVerifier {
     ) -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .use_rustls_tls()
+            // A build with reqwest's root features adds the host's roots.
+            .tls_built_in_root_certs(false)
             .timeout(Duration::from_secs(10))
             .add_root_certificate(
                 reqwest::Certificate::from_pem(ca_pem).map_err(|e| e.to_string())?,
@@ -328,5 +330,42 @@ pub(crate) mod tests {
         // One key set served every token. The unknown key fetched no second
         // one: the first is newer than JWKS_REFRESH_INTERVAL.
         assert_eq!(idp.fetches.load(Ordering::SeqCst), 1);
+    }
+    /// A gateway that links the driver builds reqwest with the roots of the
+    /// host, which SSL_CERT_FILE names. The variable is of a child process:
+    /// this one has more threads, and they read the environment.
+    #[tokio::test]
+    async fn verifier_trusts_no_root_of_the_host() {
+        const CHILD: &str = "VERIFIER_TEST_HOST_ROOTS";
+        let Some(roots) = std::env::var_os(CHILD) else {
+            let dir = tempfile::tempdir().unwrap();
+            let roots = dir.path().join("roots.pem");
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "jwt::tests::verifier_trusts_no_root_of_the_host"])
+                .env(CHILD, &roots)
+                .env("SSL_CERT_FILE", &roots)
+                .output()
+                .unwrap();
+            let output = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success(), "{output}");
+            return;
+        };
+        let app = Router::new().route("/jwks", get(|| async { Json(JwkSet { keys: vec![] }) }));
+        let (port, certificate) = crate::endpoint::tests::serve(app, "localhost").await;
+        std::fs::write(roots, &certificate).unwrap();
+        let verifier = |ca: &str| {
+            let url = format!("https://localhost:{port}/jwks");
+            ActorJwtVerifier::new(ISSUER.to_string(), AUDIENCE.to_string(), url, ca.as_bytes())
+                .unwrap()
+        };
+        // The key set comes to a verifier with the CA of the server.
+        let keys = verifier(&certificate).key("k1", false).await;
+        assert!(matches!(keys, Ok(None)), "{keys:?}");
+        let another = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .unwrap()
+            .cert
+            .pem();
+        let keys = verifier(&another).key("k1", false).await;
+        assert!(matches!(keys, Err(Error::Keys(_))), "{keys:?}");
     }
 }

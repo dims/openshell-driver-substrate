@@ -359,7 +359,7 @@ pub(crate) fn part(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::process::CommandExt;
@@ -930,7 +930,7 @@ mod tests {
 
     /// `app` behind the listener of the endpoint, with a certificate for
     /// `name`: the port, and the certificate.
-    async fn serve(app: Router, name: &str) -> (u16, String) {
+    pub(crate) async fn serve(app: Router, name: &str) -> (u16, String) {
         let (certificate, key) = certificate(name);
         let tls = tls(certificate.as_bytes(), key.as_bytes(), name).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
