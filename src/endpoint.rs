@@ -404,8 +404,6 @@ impl Endpoint {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::io::Write;
-    use std::net::TcpListener;
-    use std::os::unix::process::CommandExt;
     use std::path::Path;
     use std::process::{Child, Command};
     use std::sync::Mutex;
@@ -1170,8 +1168,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// The agent binary of `agent/` in the sandbox role, in a process group
-    /// of its own.
+    /// The agent binary of `agent/` in the sandbox role. It is in the
+    /// process group of the test: a signal to the group ends it too.
     struct Agent(Child);
 
     impl Agent {
@@ -1180,26 +1178,12 @@ pub(crate) mod tests {
         fn start(endpoint: u16, driver: &SecretKey, dir: &Path) -> Self {
             let target = concat!(env!("CARGO_MANIFEST_DIR"), "/agent/target");
             let built = Command::new(env!("CARGO"))
-                .args(["build", "--quiet", "--manifest-path"])
+                .args(["build", "--quiet", "--locked", "--manifest-path"])
                 .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/agent/Cargo.toml"))
                 .args(["--target-dir", target])
                 .status()
                 .unwrap();
             assert!(built.success(), "the agent builds");
-            // The agent listens on each address, and macOS refuses that for
-            // a port that a socket of another user has.
-            let probe_port = loop {
-                let port = TcpListener::bind("127.0.0.1:0")
-                    .unwrap()
-                    .local_addr()
-                    .unwrap()
-                    .port();
-                match TcpListener::bind(("0.0.0.0", port)) {
-                    Ok(_) => break port,
-                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
-                    Err(e) => panic!("a listener on port {port} of each address: {e}"),
-                }
-            };
             let process = Command::new(format!("{target}/debug/openshell-substrate-agent"))
                 .arg(Role::Sandbox.name())
                 .args(["--endpoint", &format!("127.0.0.1:{endpoint}")])
@@ -1209,7 +1193,7 @@ pub(crate) mod tests {
                 .arg("--egress-ca-file")
                 .arg(dir.join("egress-ca.pem"))
                 .args(["--dns", "127.0.0.1:53"])
-                .args(["--probe-port", &probe_port.to_string()])
+                .args(["--probe-port", "0"])
                 .args(["--uid", "1000", "--gid", "1000"])
                 .arg("--resolver-file")
                 .arg(dir.join("resolv.conf"))
@@ -1221,7 +1205,6 @@ pub(crate) mod tests {
                 .arg("--workdir")
                 .arg(dir.join("sandbox"))
                 .env(wire::KEY_ENV, container_key(driver).hex())
-                .process_group(0)
                 .spawn()
                 .unwrap();
             Self(process)
@@ -1230,9 +1213,7 @@ pub(crate) mod tests {
 
     impl Drop for Agent {
         fn drop(&mut self) {
-            let group = i32::try_from(self.0.id()).unwrap();
-            // SAFETY: kill takes two integers. A negative id is a process group.
-            unsafe { libc::kill(-group, libc::SIGKILL) };
+            let _ = self.0.kill();
             let _ = self.0.wait();
         }
     }
