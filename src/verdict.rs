@@ -9,7 +9,7 @@ use std::time::Duration;
 use openshell_supervisor_control::InstanceSupervision;
 
 use crate::launches::Launches;
-use crate::registry::{LaunchState, Launched};
+use crate::registry::{Failed, LaunchState, View};
 use crate::supervision::{Gone, gone};
 
 /// The time between two readings of the instance of a boot.
@@ -32,11 +32,13 @@ enum Poll {
 
 impl Launches {
     /// What the watcher of the boot of `route` does now, by the launch of
-    /// the current boot of the actor.
+    /// the current boot of the actor and the cause of its sandbox.
     fn watched(&self, actor: &str, route: &str, generation: &str) -> Poll {
-        let launch = self.registry.launch(actor);
-        let launch = launch.filter(|launch| {
-            launch.route == route && launch.generation == generation && launch.failure.is_none()
+        let view = self.registry.view(actor);
+        let launch = view.launch.as_ref().filter(|launch| {
+            launch.route == route
+                && launch.generation == generation
+                && view.cause(&launch.actor_uid).is_none()
         });
         match launch.map(|launch| launch.state) {
             Some(LaunchState::Launched) => Poll::Read,
@@ -100,17 +102,19 @@ impl Launches {
         }
     }
 
-    /// The instance of the boot failed with `text`. False when the driver
-    /// did not keep it.
+    /// The instance of the boot failed with `text`: the cause of the
+    /// sandbox, in the place of one that a later start superseded and of
+    /// one of another actor. False when the driver did not keep it.
     fn fail(&self, actor: &str, route: &str, generation: &str, text: &str) -> bool {
-        let failed = self.registry.change_launch(actor, |launch| {
+        let failed = self.registry.change(actor, |view| {
+            let launch = view.launch.as_ref()?;
             let watched = launch.route == route
                 && launch.generation == generation
                 && launch.state == LaunchState::Launched
-                && launch.failure.is_none();
-            watched.then(|| Launched {
-                failure: Some(text.to_string()),
-                ..launch.clone()
+                && view.cause(&launch.actor_uid).is_none();
+            watched.then(|| View {
+                failed: Some(Failed::of(launch, text.to_string())),
+                ..view.clone()
             })
         });
         match failed {
@@ -178,11 +182,12 @@ mod tests {
             // One time: the watcher of the boot ended.
             tokio::time::sleep(Duration::from_secs(10)).await;
             assert!(notices.try_recv().is_err());
-            // The failure stays with the record until the next launch.
+            // The cause shows until the next launch.
             pooled.launches.stop("s1", "u1").stopped("stop");
             assert_eq!(pooled.failure("s1"), Some(text));
             assert_eq!(pooled.state("s1"), LaunchState::Retired);
-            assert_eq!(pooled.launched("s1").await.failure, None);
+            pooled.launched("s1").await;
+            assert_eq!(pooled.failure("s1"), None);
         }
     }
 

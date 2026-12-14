@@ -122,7 +122,6 @@ async fn a_stop_whose_suspend_fails_leaves_the_launch_live_and_watched() {
     assert_eq!(ready.message, WORKSPACE_VALIDATION_FAILED_MESSAGE);
     f.start("s1", "generation-2").await.unwrap();
     assert!(has(&f.get("s1").await, "Ready", "True"));
-    assert_eq!(f.launch("s1").failure, None);
 }
 
 #[tokio::test]

@@ -484,7 +484,6 @@ impl Launches {
             tls_spki: key.tls_spki(),
             workdir: workdir.to_string(),
             state: LaunchState::Launching,
-            failure: None,
             activation_uid: None,
         };
         let log = |result: &str| {
@@ -591,11 +590,13 @@ impl Launches {
     /// or makes it live again.
     pub fn recover(self: &Arc<Self>) {
         for (actor, launch) in self.registry.launches() {
+            let view = self.registry.view(&actor);
+            let failed = view.cause(&launch.actor_uid).is_some();
             match launch.state {
                 LaunchState::Launching => {
                     self.retire_route(&actor, &launch.route, "the driver started again");
                 }
-                LaunchState::Launched | LaunchState::Stopping if launch.failure.is_none() => {
+                LaunchState::Launched | LaunchState::Stopping if !failed => {
                     tokio::spawn(self.clone().watch(
                         actor,
                         launch.route,
@@ -667,6 +668,7 @@ pub(crate) mod tests {
     use crate::leaf::tests::{ca, client_key, verify_client};
     use crate::plan::tests::launch_of;
     use crate::registry::tests::launched;
+    use crate::registry::{Failed, View};
     use crate::supervision::SUPERVISOR_FAILED;
     use crate::supervision::testing::{MEMBER, PROCESS, Placement, status};
     use crate::verdict::VERDICT_POLL;
@@ -807,8 +809,11 @@ pub(crate) mod tests {
             self.registry.launch(id).unwrap().state
         }
 
+        /// Why the sandbox `id` failed, for the actor of its launch.
         pub(crate) fn failure(&self, id: &str) -> Option<String> {
-            self.registry.launch(id).unwrap().failure
+            let view = self.registry.view(id);
+            let uid = &view.launch.as_ref().unwrap().actor_uid;
+            view.cause(uid).map(|failed| failed.text.clone())
         }
     }
 
@@ -1274,6 +1279,17 @@ pub(crate) mod tests {
         let asked = record("s1", "rt-0000000000000001", LaunchState::Launching);
         let live = record("s2", "rt-0000000000000002", LaunchState::Launched);
         let stops = record("s3", "rt-0000000000000003", LaunchState::Stopping);
+        // The first boot of s4 failed, and the boot of its next start runs.
+        let first = record("s4", "rt-0000000000000004", LaunchState::Launched);
+        let cause = Failed::of(&first, "ended".to_string());
+        let fails = |view: &View| {
+            Some(View {
+                failed: Some(cause),
+                ..view.clone()
+            })
+        };
+        registry.change("s4", fails).unwrap();
+        let next = record("s4", "rt-0000000000000005", LaunchState::Launched);
         pooled.launches.recover();
         assert_eq!(pooled.state("s1"), LaunchState::Retired);
         assert!(pooled.withdrawn(&asked.route));
@@ -1302,6 +1318,12 @@ pub(crate) mod tests {
         ends(&live);
         tokio::time::sleep(VERDICT_POLL * 3).await;
         assert_eq!(pooled.failure("s2"), Some(SUPERVISOR_FAILED.to_string()));
+
+        // The one of the boot beside the cause that its start superseded:
+        // its watcher reads it too.
+        ends(&next);
+        tokio::time::sleep(VERDICT_POLL * 3).await;
+        assert_eq!(pooled.failure("s4"), Some(SUPERVISOR_FAILED.to_string()));
 
         // The one of the boot that stops is no failure. A stop of that boot
         // then fails while its actor runs, and its watcher reads again.

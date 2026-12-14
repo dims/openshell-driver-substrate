@@ -492,6 +492,81 @@ async fn a_start_binds_the_activation_of_its_resume_to_its_launch() {
     assert_eq!(second.state, LaunchState::Launched);
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_cause_of_a_boot_shows_until_the_next_start_and_the_next_boot_has_its_own() {
+    use crate::registry::{Failed, Source};
+    use crate::supervision::SUPERVISOR_FAILED;
+    use openshell_core::driver_utils::CONDITION_EXITED;
+
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    // The instance of the boot of `launch`, which runs, ends with `error`.
+    // The cause that the driver keeps for it.
+    let ends = |launch: &Launched, error: &str, text: &str| {
+        let error = error.to_string();
+        f.pooled
+            .report(launch, SandboxInstancePhaseReport::Failed { error });
+        Failed {
+            actor_uid: launch.actor_uid.clone(),
+            route: launch.route.clone(),
+            generation: launch.generation.clone(),
+            text: text.to_string(),
+            source: Source::Supervisor,
+            activation: Some(f.fake.activation("s1")),
+            owes: None,
+            superseded: false,
+        }
+    };
+    let kept = || f.driver.registry.view("s1").failed;
+    let ready = || async {
+        let conditions = f.get("s1").await.status.unwrap().conditions;
+        let [ready] = conditions.as_slice() else {
+            panic!("{conditions:?}");
+        };
+        [
+            ready.status.clone(),
+            ready.reason.clone(),
+            ready.message.clone(),
+        ]
+    };
+
+    let refused = "image workspace validation failed: /srv";
+    let first = ends(
+        &f.launch("s1"),
+        refused,
+        WORKSPACE_VALIDATION_FAILED_MESSAGE,
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(kept(), Some(first.clone()));
+    assert_eq!(
+        ready().await,
+        [
+            "False",
+            CONDITION_WORKSPACE_VALIDATION_FAILED,
+            WORKSPACE_VALIDATION_FAILED_MESSAGE
+        ]
+    );
+
+    // The boot of the next start works: the record keeps the text, and the
+    // sandbox does not show it.
+    f.start("s1", "generation-2").await.unwrap();
+    let superseded = Failed {
+        superseded: true,
+        ..first
+    };
+    assert_eq!(kept(), Some(superseded));
+    assert_eq!(ready().await[0], "True");
+
+    // That boot fails: the cause is its own.
+    let second = ends(&f.launch("s1"), "the token abc", SUPERVISOR_FAILED);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(kept(), Some(second));
+    assert_eq!(
+        ready().await,
+        ["False", CONDITION_EXITED, SUPERVISOR_FAILED]
+    );
+}
+
 #[tokio::test]
 async fn a_start_that_goes_on_with_the_resume_of_the_start_before_it_binds_no_activation() {
     let f = fixture();

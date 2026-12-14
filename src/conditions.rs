@@ -24,8 +24,8 @@ const REASON_STARTING: &str = "ContainerStarting";
 /// name from every snapshot, so an actor with no recorded name shows under
 /// its id. `spec` is `None`: the gateway already has the spec it gave us at
 /// create time. `tickets` has what an agent of the actor reported since
-/// the last start, and `registry` has the failure of the instance of its
-/// last launch in the supervisor pool.
+/// the last start, and `registry` has the cause of the sandbox: the failure
+/// of the instance of its last launch in the supervisor pool.
 pub(crate) fn actor_to_driver_sandbox(
     actor: &ateapi::Actor,
     names: &HashMap<String, String>,
@@ -34,10 +34,8 @@ pub(crate) fn actor_to_driver_sandbox(
 ) -> DriverSandbox {
     let meta = actor.metadata.clone().unwrap_or_default();
     let failed = tickets.failed(&meta.name, &meta.uid);
-    let verdict = registry
-        .launch(&meta.name)
-        .filter(|launch| launch.actor_uid == meta.uid)
-        .and_then(|launch| launch.failure);
+    let view = registry.view(&meta.name);
+    let verdict = view.cause(&meta.uid).map(|cause| cause.text.as_str());
     DriverSandbox {
         id: meta.name.clone(),
         name: names
@@ -49,7 +47,7 @@ pub(crate) fn actor_to_driver_sandbox(
         status: Some(actor_to_driver_status(
             actor,
             failed.as_deref().unwrap_or_default(),
-            verdict.as_deref().unwrap_or_default(),
+            verdict.unwrap_or_default(),
         )),
         workspace: meta.atespace,
     }
@@ -383,14 +381,22 @@ mod tests {
     #[test]
     fn the_failure_of_a_launch_is_of_the_actor_that_it_launched() {
         use crate::registry::tests::launched;
+        use crate::registry::{Failed, View};
         use openshell_core::driver_utils::WORKSPACE_VALIDATION_FAILED_MESSAGE;
 
         let dir = tempfile::tempdir().unwrap();
         let registry = Registry::open(dir.path().to_path_buf()).unwrap();
         registry.put("a", "name-of-a").unwrap();
-        let mut launch = launched("a", "rt-0000000000000001");
-        launch.failure = Some(WORKSPACE_VALIDATION_FAILED_MESSAGE.to_string());
-        registry.put_launch("a", launch).unwrap();
+        let launch = launched("a", "rt-0000000000000001");
+        registry.put_launch("a", launch.clone()).unwrap();
+        let text = WORKSPACE_VALIDATION_FAILED_MESSAGE.to_string();
+        let fails = |view: &View| {
+            Some(View {
+                failed: Some(Failed::of(&launch, text)),
+                ..view.clone()
+            })
+        };
+        registry.change("a", fails).unwrap().unwrap();
         let ready = |uid: &str| {
             let actor = ateapi::Actor {
                 metadata: Some(ateapi::ResourceMetadata {

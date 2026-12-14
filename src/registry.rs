@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! What the driver keeps about each sandbox: the gateway's name for it, the
-//! workspace of its first start, and the launch of its current boot. One
-//! file for each actor, written through to the disk before a call returns,
-//! so a driver restart and a host crash keep them. No file holds a secret.
+//! workspace of its first start, the launch of its current boot, and why it
+//! failed. One file for each actor, written through to the disk before a
+//! call returns, so a driver restart and a host crash keep them. No file
+//! holds a secret.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -24,6 +25,18 @@ struct Entry {
     /// None before the first boot that asked for a launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch: Option<Launched>,
+    /// None for a sandbox that did not fail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed: Option<Failed>,
+}
+
+impl Entry {
+    fn view(&self) -> View {
+        View {
+            launch: self.launch.clone(),
+            failed: self.failed.clone(),
+        }
+    }
 }
 
 /// The launch of one boot of an actor: the instance in the supervisor pool
@@ -44,9 +57,6 @@ pub struct Launched {
     pub tls_spki: String,
     pub workdir: String,
     pub state: LaunchState,
-    /// Why the instance of the boot supervises no sandbox: a fixed text.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure: Option<String>,
     /// Substrate's name for the boot (`actor_activation_uid`), from the
     /// answer of the resume that made it. None in a record of an older
     /// driver, for a boot whose start got no such answer, and in a driver
@@ -85,6 +95,115 @@ impl LaunchState {
     }
 }
 
+/// Why the sandbox of an actor failed. The cause is of one boot, and it
+/// stays in the file when the launch of a later boot takes the place of the
+/// launch of that boot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Failed {
+    /// The uid, the route and the generation of the launch of that boot.
+    pub actor_uid: String,
+    pub route: String,
+    pub generation: String,
+    /// The text that the sandbox shows, in words of the driver.
+    pub text: String,
+    pub source: Source,
+    /// Substrate's name for that boot, when its launch names it.
+    pub activation: Option<String>,
+    /// The call that the driver owes for `activation`.
+    pub owes: Option<Owed>,
+    /// A later start put a launch in the place of the one of that boot.
+    pub superseded: bool,
+}
+
+impl Failed {
+    /// The cause `text` of the boot of `launch`, from the supervisor pool.
+    /// The driver owes no call for it.
+    pub(crate) fn of(launch: &Launched, text: String) -> Self {
+        Self {
+            actor_uid: launch.actor_uid.clone(),
+            route: launch.route.clone(),
+            generation: launch.generation.clone(),
+            text,
+            source: Source::Supervisor,
+            activation: launch.activation_uid.clone(),
+            owes: None,
+            superseded: false,
+        }
+    }
+}
+
+/// Who said that the sandbox failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Source {
+    /// The supervisor pool, about the instance of the boot.
+    Supervisor,
+    /// An agent of the actor.
+    Agent,
+}
+
+/// The call of Substrate that the driver owes for the boot of a cause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Owed {
+    /// SuspendActor.
+    Suspend,
+    /// RevertActor.
+    Revert,
+}
+
+/// What the registry has of an actor at one moment: the launch of its
+/// current boot, and why its sandbox failed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct View {
+    pub launch: Option<Launched>,
+    pub failed: Option<Failed>,
+}
+
+impl View {
+    /// Why the sandbox of the actor `uid` failed. Nothing for the cause of
+    /// another actor of the name, and for one that a later start
+    /// superseded.
+    pub(crate) fn cause(&self, uid: &str) -> Option<&Failed> {
+        let failed = self.failed.as_ref();
+        failed.filter(|failed| failed.actor_uid == uid && !failed.superseded)
+    }
+}
+
+/// The part of a file that only a driver before this one wrote: the cause
+/// was a text on the launch.
+#[derive(Deserialize)]
+struct Before {
+    launch: Option<BeforeLaunch>,
+}
+
+#[derive(Deserialize)]
+struct BeforeLaunch {
+    failure: Option<String>,
+}
+
+/// How the text of a driver before this one begins for an instance that
+/// ended with an exit code. `converted` keeps no cause for it.
+const EXITED: &str = "the sandbox instance ended with exit code ";
+
+/// `entry` of a driver before this one, whose launch had the cause `text`,
+/// as this driver keeps it: the boot is over, and the cause is beside the
+/// launch. An entry with a text of `EXITED` keeps its launch as it is, and
+/// has no cause.
+fn converted(entry: Entry, text: String) -> Entry {
+    let Some(launch) = entry.launch.clone().filter(|_| !text.starts_with(EXITED)) else {
+        return entry;
+    };
+    Entry {
+        failed: Some(Failed::of(&launch, text)),
+        launch: Some(Launched {
+            state: LaunchState::Retired,
+            ..launch
+        }),
+        ..entry
+    }
+}
+
 /// The registry does not say what it holds: a thread ended in the middle of
 /// a write.
 #[derive(Debug, PartialEq, Eq)]
@@ -97,10 +216,15 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// The entries of the files of `dir`. The file of a driver that kept
+    /// the cause on the launch gets the form of this driver here, one time
+    /// (`converted`).
     pub fn open(dir: PathBuf) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
         let mut entries = HashMap::new();
-        for file in std::fs::read_dir(&dir)? {
+        // Before the loop: it writes to `dir`.
+        let files: Vec<_> = std::fs::read_dir(&dir)?.collect();
+        for file in files {
             let path = file?.path();
             let Some(actor) = path
                 .file_name()
@@ -109,12 +233,19 @@ impl Registry {
             else {
                 continue;
             };
-            let entry: Entry = serde_json::from_slice(&std::fs::read(&path)?).map_err(|e| {
+            let invalid = |e: serde_json::Error| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("{}: {e}", path.display()),
                 )
-            })?;
+            };
+            let bytes = std::fs::read(&path)?;
+            let mut entry: Entry = serde_json::from_slice(&bytes).map_err(invalid)?;
+            let before: Before = serde_json::from_slice(&bytes).map_err(invalid)?;
+            if let Some(text) = before.launch.and_then(|launch| launch.failure) {
+                entry = converted(entry, text);
+                write_through(&dir, actor, &entry)?;
+            }
             entries.insert(actor.to_string(), entry);
         }
         Ok(Self {
@@ -145,6 +276,7 @@ impl Registry {
                 name: name.to_string(),
                 workdir: None,
                 launch: None,
+                failed: None,
             },
         };
         write_through(&self.dir, actor, &entry)?;
@@ -198,8 +330,9 @@ impl Registry {
     }
 
     /// `launch` is the launch of the current boot of `actor`, in the place
-    /// of the one before, which this returns. An error for an actor that
-    /// runs no sandbox of this driver.
+    /// of the one before, which this returns. The same write supersedes the
+    /// cause that the entry has, and what the driver owes for it. An error
+    /// for an actor that runs no sandbox of this driver.
     pub fn put_launch(&self, actor: &str, launch: Launched) -> std::io::Result<Option<Launched>> {
         let mut entries = self.lock();
         let Some(entry) = entries.get(actor) else {
@@ -209,13 +342,52 @@ impl Registry {
             ));
         };
         let before = entry.launch.clone();
+        let failed = entry.failed.clone().map(|failed| Failed {
+            owes: None,
+            superseded: true,
+            ..failed
+        });
         let entry = Entry {
             launch: Some(launch),
+            failed,
             ..entry.clone()
         };
         write_through(&self.dir, actor, &entry)?;
         entries.insert(actor.to_string(), entry);
         Ok(before)
+    }
+
+    /// The launch and the cause of `actor`, as one value. Neither for an
+    /// actor that runs no sandbox of this driver.
+    #[must_use]
+    pub(crate) fn view(&self, actor: &str) -> View {
+        self.lock().get(actor).map(Entry::view).unwrap_or_default()
+    }
+
+    /// Change the launch and the cause of `actor` to what `change` makes of
+    /// them, in one write. `change` returns nothing for an entry that stays
+    /// as it is. The view after the change, and nothing when nothing
+    /// changed.
+    pub(crate) fn change(
+        &self,
+        actor: &str,
+        change: impl FnOnce(&View) -> Option<View>,
+    ) -> std::io::Result<Option<View>> {
+        let mut entries = self.lock();
+        let Some(entry) = entries.get(actor) else {
+            return Ok(None);
+        };
+        let Some(changed) = change(&entry.view()) else {
+            return Ok(None);
+        };
+        let entry = Entry {
+            launch: changed.launch.clone(),
+            failed: changed.failed.clone(),
+            ..entry.clone()
+        };
+        write_through(&self.dir, actor, &entry)?;
+        entries.insert(actor.to_string(), entry);
+        Ok(Some(changed))
     }
 
     /// Change the launch of `actor` to what `change` makes of it. `change`
@@ -226,20 +398,14 @@ impl Registry {
         actor: &str,
         change: impl FnOnce(&Launched) -> Option<Launched>,
     ) -> std::io::Result<Option<Launched>> {
-        let mut entries = self.lock();
-        let Some(entry) = entries.get(actor) else {
-            return Ok(None);
-        };
-        let Some(changed) = entry.launch.as_ref().and_then(change) else {
-            return Ok(None);
-        };
-        let entry = Entry {
-            launch: Some(changed.clone()),
-            ..entry.clone()
-        };
-        write_through(&self.dir, actor, &entry)?;
-        entries.insert(actor.to_string(), entry);
-        Ok(Some(changed))
+        let changed = self.change(actor, |view| {
+            let launch = view.launch.as_ref().and_then(change)?;
+            Some(View {
+                launch: Some(launch),
+                ..view.clone()
+            })
+        })?;
+        Ok(changed.and_then(|view| view.launch))
     }
 
     /// The launch of `actor` with `route` goes from a state of `from` to
@@ -261,8 +427,9 @@ impl Registry {
 
     /// The launch of `actor` with `uid`, `route` and `generation` names
     /// the activation `activation` of its boot, when it names none. The
-    /// launch after that, and nothing for another launch and for one that
-    /// names an activation.
+    /// cause of that boot names it in the same write. The launch after
+    /// that, and nothing for another launch and for one that names an
+    /// activation.
     pub fn bind_activation(
         &self,
         actor: &str,
@@ -271,14 +438,36 @@ impl Registry {
         generation: &str,
         activation: &str,
     ) -> std::io::Result<Option<Launched>> {
-        self.change_launch(actor, |launch| {
+        let bound = self.change(actor, |view| {
+            let launch = view.launch.as_ref()?;
             let own =
                 launch.actor_uid == uid && launch.route == route && launch.generation == generation;
-            (own && launch.activation_uid.is_none()).then(|| Launched {
-                activation_uid: Some(activation.to_string()),
-                ..launch.clone()
+            if !own || launch.activation_uid.is_some() {
+                return None;
+            }
+            let activation = Some(activation.to_string());
+            let failed = view.failed.clone().map(|failed| {
+                let of_boot = failed.actor_uid == uid
+                    && failed.route == route
+                    && failed.generation == generation;
+                Failed {
+                    activation: if of_boot {
+                        activation.clone()
+                    } else {
+                        failed.activation.clone()
+                    },
+                    ..failed
+                }
+            });
+            Some(View {
+                launch: Some(Launched {
+                    activation_uid: activation,
+                    ..launch.clone()
+                }),
+                failed,
             })
-        })
+        })?;
+        Ok(bound.and_then(|view| view.launch))
     }
 
     /// True for an actor that runs a sandbox of this driver.
@@ -376,6 +565,14 @@ pub(crate) mod tests {
         actors.iter().map(|actor| (*actor).to_string()).collect()
     }
 
+    /// The file of the actor `a1` with the launch of `launched`, up to the
+    /// state of the launch.
+    const HEAD: &str = concat!(
+        r#"{"name":"alice","workdir":"/app","launch":{"sandbox_id":"a1","actor_uid":"u1","#,
+        r#""generation":"g1","route":"rt-0000000000000001","leaf_sha256":"aa","#,
+        r#""tls_spki":"3059","workdir":"/app","state":"#
+    );
+
     /// The launch of a boot of the sandbox `id` with the route `route`.
     pub(crate) fn launched(id: &str, route: &str) -> Launched {
         Launched {
@@ -387,7 +584,6 @@ pub(crate) mod tests {
             tls_spki: "3059".to_string(),
             workdir: "/app".to_string(),
             state: LaunchState::Launching,
-            failure: None,
             activation_uid: None,
         }
     }
@@ -524,16 +720,16 @@ pub(crate) mod tests {
         assert_eq!(registry.by_route(&first.route), Ok(None));
         let found = registry.by_route(&second.route).unwrap().unwrap();
         assert_eq!(found, ("a1".to_string(), second.clone()));
-        let failed = registry
+        let retired = registry
             .change_launch("a1", |launch| {
                 Some(Launched {
-                    failure: Some("a fixed text".to_string()),
+                    state: LaunchState::Retired,
                     ..launch.clone()
                 })
             })
             .unwrap()
             .unwrap();
-        assert_eq!(open().launch("a1"), Some(failed));
+        assert_eq!(open().launch("a1"), Some(retired));
         assert_eq!(registry.names(), names(&[("a1", "carol")]));
 
         registry.remove("a1").unwrap();
@@ -575,10 +771,18 @@ pub(crate) mod tests {
 
         let launch = Launched {
             state: LaunchState::Stopping,
-            failure: Some("a fixed text".to_string()),
             ..launched("a1", route)
         };
         registry.put_launch("a1", launch.clone()).unwrap();
+        // The boot failed before the answer of its resume came.
+        let cause = Failed::of(&launch, "a fixed text".to_string());
+        let fails = |view: &View| {
+            Some(View {
+                failed: Some(cause.clone()),
+                ..view.clone()
+            })
+        };
+        registry.change("a1", fails).unwrap().unwrap();
         // The record is of another actor, route or generation.
         for (uid, route, generation) in [
             ("u2", route, "g1"),
@@ -590,8 +794,10 @@ pub(crate) mod tests {
             assert_eq!(bound, None, "{uid} {route} {generation}");
         }
         assert_eq!(registry.launch("a1"), Some(launch.clone()));
+        assert_eq!(registry.view("a1").failed, Some(cause.clone()));
 
-        // The cause and the state stay.
+        // The state stays, and the cause of the boot names the activation
+        // too.
         let bound = Launched {
             activation_uid: Some("x1".to_string()),
             ..launch
@@ -600,11 +806,186 @@ pub(crate) mod tests {
         // The same activation again, and another one.
         assert_eq!(bind("u1", route, "g1", "x1"), None);
         assert_eq!(bind("u1", route, "g1", "x2"), None);
-        assert_eq!(registry.launch("a1"), Some(bound.clone()));
-        assert_eq!(open().launch("a1"), Some(bound));
+        let view = View {
+            launch: Some(bound),
+            failed: Some(Failed {
+                activation: Some("x1".to_string()),
+                ..cause.clone()
+            }),
+        };
+        assert_eq!(registry.view("a1"), view);
+        assert_eq!(open().view("a1"), view);
         let file = std::fs::read_to_string(dir.path().join("a1.json")).unwrap();
-        let end = r#""state":"stopping","failure":"a fixed text","activation_uid":"x1"}}"#;
+        let end = concat!(
+            r#""state":"stopping","activation_uid":"x1"},"failed":{"actor_uid":"u1","#,
+            r#""route":"rt-0000000000000001","generation":"g1","text":"a fixed text","#,
+            r#""source":"supervisor","activation":"x1","owes":null,"superseded":false}}"#
+        );
         assert!(file.ends_with(end), "{file}");
+    }
+
+    #[test]
+    fn the_launch_of_a_later_boot_supersedes_the_cause_of_the_boot_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Registry::open(dir.path().to_path_buf()).unwrap();
+        let registry = open();
+        registry.put("a1", "alice").unwrap();
+        let first = Launched {
+            state: LaunchState::Launched,
+            activation_uid: Some("x1".to_string()),
+            ..launched("a1", "rt-0000000000000001")
+        };
+        registry.put_launch("a1", first.clone()).unwrap();
+        // The boot failed, and the driver owes a call for it.
+        let cause = Failed {
+            owes: Some(Owed::Suspend),
+            ..Failed::of(&first, "a fixed text".to_string())
+        };
+        let fails = |view: &View| {
+            Some(View {
+                failed: Some(cause.clone()),
+                ..view.clone()
+            })
+        };
+        let failed = registry.change("a1", fails).unwrap().unwrap();
+        assert_eq!(failed.launch, Some(first));
+        assert_eq!(failed.cause("u1"), Some(&cause));
+        assert_eq!(open().view("a1"), failed);
+        // A change that changes nothing, and one of an actor with no entry.
+        assert_eq!(registry.change("a1", |_| None).unwrap(), None);
+        assert_eq!(registry.change("a2", fails).unwrap(), None);
+        assert_eq!(registry.view("a1"), failed);
+        assert_eq!(registry.view("a2"), View::default());
+
+        // The next boot: the text stays in the file. The sandbox has no
+        // cause, and the driver owes no call.
+        let second = launched("a1", "rt-0000000000000002");
+        registry.put_launch("a1", second.clone()).unwrap();
+        let superseded = Failed {
+            owes: None,
+            superseded: true,
+            ..cause.clone()
+        };
+        let view = registry.view("a1");
+        assert_eq!(view.failed, Some(superseded.clone()));
+        assert_eq!(view.cause("u1"), None);
+        // The activation of the next boot is not the one of that cause.
+        let bound = Launched {
+            activation_uid: Some("x2".to_string()),
+            ..second
+        };
+        let named = registry.bind_activation("a1", "u1", &bound.route, "g1", "x2");
+        assert_eq!(named.unwrap(), Some(bound.clone()));
+        let view = View {
+            launch: Some(bound),
+            failed: Some(superseded),
+        };
+        assert_eq!(registry.view("a1"), view);
+        assert_eq!(open().view("a1"), view);
+    }
+
+    #[test]
+    fn a_file_of_a_driver_that_kept_the_cause_on_the_launch_gets_the_form_of_this_driver() {
+        use crate::supervision::SUPERVISOR_FAILED;
+        use crate::verdict::NOT_HOSTED;
+        use LaunchState::{Launched as Live, Retired, Stopping};
+        use openshell_core::driver_utils::WORKSPACE_VALIDATION_FAILED_MESSAGE;
+
+        const EXIT_3: &str = "the sandbox instance ended with exit code 3";
+        // The state and the cause of the launch of that driver, the
+        // activation that it names, the state after the load, and whether
+        // the sandbox has the cause.
+        let rows = [
+            (
+                Live,
+                WORKSPACE_VALIDATION_FAILED_MESSAGE,
+                Some("x1"),
+                Retired,
+                true,
+            ),
+            (Stopping, SUPERVISOR_FAILED, None, Retired, true),
+            (Retired, NOT_HOSTED, None, Retired, true),
+            (Live, EXIT_3, Some("x1"), Live, false),
+            (Stopping, EXIT_3, None, Stopping, false),
+            (Retired, EXIT_3, None, Retired, false),
+        ];
+        for (state, text, activation, after, cause) in rows {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a1.json");
+            let named = activation.map_or(String::new(), |a| format!(r#","activation_uid":"{a}""#));
+            let before = format!(r#"{HEAD}"{}","failure":"{text}"{named}}}}}"#, state.name());
+            std::fs::write(&path, before).unwrap();
+
+            let launch = Launched {
+                state: after,
+                activation_uid: activation.map(str::to_string),
+                ..launched("a1", "rt-0000000000000001")
+            };
+            let failed = cause.then(|| Failed {
+                actor_uid: "u1".to_string(),
+                route: "rt-0000000000000001".to_string(),
+                generation: "g1".to_string(),
+                text: text.to_string(),
+                source: Source::Supervisor,
+                activation: activation.map(str::to_string),
+                owes: None,
+                superseded: false,
+            });
+            let view = View {
+                launch: Some(launch),
+                failed,
+            };
+            let file = if cause {
+                let activation = activation.map_or("null".to_string(), |a| format!(r#""{a}""#));
+                format!(
+                    concat!(
+                        r#"{}"retired"{}}},"failed":{{"actor_uid":"u1","#,
+                        r#""route":"rt-0000000000000001","generation":"g1","text":"{}","#,
+                        r#""source":"supervisor","activation":{},"owes":null,"superseded":false}}}}"#
+                    ),
+                    HEAD, named, text, activation
+                )
+            } else {
+                format!(r#"{HEAD}"{}"{named}}}}}"#, after.name())
+            };
+            // The load, and the load after it.
+            for _ in 0..2 {
+                let registry = Registry::open(dir.path().to_path_buf()).unwrap();
+                assert_eq!(registry.view("a1"), view, "{state:?} {text}");
+                let kept = std::fs::read_to_string(&path).unwrap();
+                assert_eq!(kept, file, "{state:?} {text}");
+                assert_eq!(registry.names(), names(&[("a1", "alice")]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_conversion_that_cannot_make_its_temporary_file_fails_the_load_and_leaves_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Registry::open(dir.path().to_path_buf());
+        let path = dir.path().join("a1.json");
+        let before = format!(r#"{HEAD}"launched","failure":"a fixed text"}}}}"#);
+        std::fs::write(&path, &before).unwrap();
+        // A directory has the name of the temporary file: the write fails
+        // before the rename.
+        let in_the_way = dir.path().join("a1.json.tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+        assert!(open().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        // With no directory there, the load converts the file.
+        std::fs::remove_dir(&in_the_way).unwrap();
+        let view = open().unwrap().view("a1");
+        let cause = view.cause("u1").map(|cause| cause.text.as_str());
+        assert_eq!(cause, Some("a fixed text"));
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(after, before);
+
+        // The load of the converted file writes nothing: it works with the
+        // directory there again.
+        std::fs::create_dir(&in_the_way).unwrap();
+        assert_eq!(open().unwrap().view("a1"), view);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
     }
 
     #[test]
