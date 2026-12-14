@@ -26,8 +26,33 @@ pub struct Config {
     pub size: Sizes,
     pub network: Network,
     pub tokens: Tokens,
+    pub relay: Relay,
     #[serde(default)]
     pub workload: Workload,
+}
+
+/// The way of each sandbox to its supervisor, which is an instance in the
+/// supervisor pool of the gateway. The agent of the sandbox relays the
+/// connection to the front of the pool, and the front asks the driver about
+/// each connection.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Relay {
+    /// The front as an actor reaches it. Its TLS passes through Substrate's
+    /// egress.
+    pub front_host: String,
+    pub front_port: u16,
+    /// The CA of the front. An agent verifies the front with it, and the
+    /// driver takes a question of the front from a client certificate of
+    /// it only.
+    pub front_ca_file: PathBuf,
+    /// The CA that signs the client certificate of each agent, and its key.
+    /// The front verifies an agent with the certificate.
+    pub client_ca_cert_file: PathBuf,
+    pub client_ca_key_file: PathBuf,
+    /// Where the driver answers the front, such as `0.0.0.0:8444`. The
+    /// certificate is the one of the endpoint of the agents.
+    pub api_listen: String,
 }
 
 /// The identity of the workload in each sandbox. The driver cannot read the
@@ -87,10 +112,8 @@ pub struct Control {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Images {
-    /// The agent (`agent/`): an image volume of both containers.
+    /// The agent (`agent/`): an image volume of the container.
     pub agent: String,
-    /// OpenShell's supervisor image, unchanged: the supervisor container.
-    pub supervisor: String,
     /// OpenShell's sandbox image, unchanged: an image volume of the sandbox
     /// container.
     pub sandbox: String,
@@ -128,37 +151,10 @@ pub struct Network {
     /// trusts the CA that signs the chain.
     pub launch_tls_cert_file: PathBuf,
     pub launch_tls_key_file: PathBuf,
-    /// The gateway as a supervisor reaches it: over TLS, with this name on
-    /// the gateway's certificate.
-    pub gateway_host: String,
-    pub gateway_port: u16,
-    /// The CA bundle a supervisor verifies the gateway with.
-    pub gateway_ca_file: Option<PathBuf>,
-    /// More hosts a workload may reach.
-    #[serde(default)]
-    pub egress: Vec<EgressHost>,
-    /// An actor also gets egress rules for the hosts of its sandbox's
-    /// policy. Without it a workload reaches the hosts of this file only,
-    /// whatever its policy allows.
-    #[serde(default)]
-    pub egress_from_policy: bool,
-    /// The address of `host.openshell.internal`. A supervisor dials it for
-    /// the name, and an actor whose sandbox's policy names the host gets an
-    /// egress rule for the name. Cluster DNS must answer the name with it
-    /// too: Substrate's egress dials what cluster DNS answers. Without it a
-    /// sandbox does not have the name.
+    /// The address of `host.openshell.internal`: the supervisor of a
+    /// sandbox dials it for the name. Without it a sandbox does not have
+    /// the name.
     pub host_gateway_ip: Option<Ipv4Addr>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EgressHost {
-    pub host: String,
-    pub port: u16,
-    /// The host speaks TLS, which Substrate's egress passes through. The
-    /// default is plain HTTP.
-    #[serde(default)]
-    pub tls: bool,
 }
 
 /// The actor JWT that Substrate's egress puts on each request of an agent.
@@ -192,8 +188,9 @@ fn size<'de, D: Deserializer<'de>>(d: D) -> Result<Size, D::Error> {
 pub fn parse(text: &str) -> Result<Config, String> {
     let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
     let (control, network, tokens) = (&config.control, &config.network, &config.tokens);
+    let relay = &config.relay;
     let images = &config.images;
-    for image in [&images.agent, &images.supervisor, &images.sandbox]
+    for image in [&images.agent, &images.sandbox]
         .into_iter()
         .chain(&images.default)
     {
@@ -234,6 +231,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
         ("tokens.issuer", &tokens.issuer),
         ("tokens.audience", &tokens.audience),
         ("tokens.jwks_url", &tokens.jwks_url),
+        ("relay.api_listen", &relay.api_listen),
     ] {
         if value.is_empty() {
             return Err(format!("{key} is empty"));
@@ -246,19 +244,8 @@ pub fn parse(text: &str) -> Result<Config, String> {
             &network.launch_host,
             network.launch_port,
         ),
-        (
-            "network.gateway_host",
-            &network.gateway_host,
-            network.gateway_port,
-        ),
-    ]
-    .into_iter()
-    .chain(
-        network
-            .egress
-            .iter()
-            .map(|e| ("network.egress.host", &e.host, e.port)),
-    ) {
+        ("relay.front_host", &relay.front_host, relay.front_port),
+    ] {
         if host.is_empty() || host.contains(['/', ':']) {
             return Err(format!("{key} {host:?} is not a host name"));
         }
@@ -296,8 +283,13 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "network.launch_tls_key_file",
             Some(&network.launch_tls_key_file),
         ),
-        ("network.gateway_ca_file", network.gateway_ca_file.as_ref()),
         ("tokens.jwks_ca_file", Some(&tokens.jwks_ca_file)),
+        ("relay.front_ca_file", Some(&relay.front_ca_file)),
+        (
+            "relay.client_ca_cert_file",
+            Some(&relay.client_ca_cert_file),
+        ),
+        ("relay.client_ca_key_file", Some(&relay.client_ca_key_file)),
     ] {
         if path.is_some_and(|path| !Path::new(path).is_absolute()) {
             return Err(format!("{key} is not an absolute path"));
@@ -317,10 +309,6 @@ pub(crate) mod tests {
             ("ATESPACE", "ate-openshell-microvm"),
             ("AGENT_IMAGE", "registry.example/agent@sha256:a"),
             (
-                "OPENSHELL_SUPERVISOR_IMAGE",
-                "registry.example/supervisor@sha256:s",
-            ),
-            (
                 "OPENSHELL_SANDBOX_IMAGE",
                 "registry.example/sandbox@sha256:b",
             ),
@@ -331,18 +319,14 @@ pub(crate) mod tests {
             ),
             ("LAUNCH_PORT", "17790"),
             ("LAUNCH_AUDIENCE", "openshell-driver-substrate"),
-            (
-                "GATEWAY_HOST",
-                "openshell-gateway.ate-openshell-microvm.svc.cluster.local",
-            ),
-            ("GATEWAY_PORT", "17670"),
-            (
-                "EGRESS",
-                r#"{ host = "ollama.ate-openshell-microvm.svc.cluster.local", port = 11434 }"#,
-            ),
             ("LARGEST_MEMORY", "1Gi"),
-            ("EGRESS_FROM_POLICY", "false"),
             ("HOST_GATEWAY_IP", "172.18.0.1"),
+            (
+                "FRONT_HOST",
+                "openshell-front.openshell-supervisor.svc.cluster.local",
+            ),
+            ("FRONT_PORT", "8443"),
+            ("FRONT_API_PORT", "8444"),
             ("WORKLOAD_UID", "1000"),
             ("WORKLOAD_GID", "1001"),
         ] {
@@ -375,21 +359,18 @@ pub(crate) mod tests {
             config.network.launch_tls_key_file,
             Path::new("/etc/openshell-driver-tls/tls.key")
         );
-        assert!(!config.network.egress[0].tls);
-        // With one host of EGRESS_HOSTS.
-        let more = r#"port = 11434 }, { host = "api.example.com", port = 443, tls = true }]"#;
-        let config = parse(&example_text().replace("port = 11434 }]", more)).unwrap();
-        assert!(config.network.egress[1].tls);
-        assert!(!config.network.egress_from_policy);
-        let (off, on) = (
-            "egress_from_policy = false\n",
-            "egress_from_policy = true\n",
+        assert_eq!(
+            (config.relay.front_host.as_str(), config.relay.front_port),
+            (
+                "openshell-front.openshell-supervisor.svc.cluster.local",
+                8443
+            )
         );
-        let config = parse(&example_text().replace(off, on)).unwrap();
-        assert!(config.network.egress_from_policy);
-        // A file without the key: the hosts of the file only.
-        let config = parse(&example_text().replace(off, "")).unwrap();
-        assert!(!config.network.egress_from_policy);
+        assert_eq!(config.relay.api_listen, "0.0.0.0:8444");
+        assert_eq!(
+            config.relay.client_ca_key_file,
+            Path::new("/etc/openshell-relay-client-ca/tls.key")
+        );
         let address = "host_gateway_ip = \"172.18.0.1\"\n";
         assert_eq!(
             config.network.host_gateway_ip,
@@ -440,12 +421,6 @@ pub(crate) mod tests {
                 "is not name@sha256:digest",
             ),
             (
-                "a supervisor image with no digest",
-                "supervisor@sha256:s",
-                "supervisor:latest",
-                "is not name@sha256:digest",
-            ),
-            (
                 "a sandbox image with no digest",
                 "sandbox@sha256:b",
                 "sandbox:latest",
@@ -475,7 +450,12 @@ pub(crate) mod tests {
                 "default = { cpu = \"4\"",
                 "size.default is above size.largest",
             ),
-            ("a port that is no port", "17670", "70000", "gateway_port"),
+            (
+                "a port that is no port",
+                "front_port = 8443",
+                "front_port = 70000",
+                "front_port",
+            ),
             (
                 "a port of 0",
                 "launch_port = 17790",
@@ -529,12 +509,6 @@ pub(crate) mod tests {
                 "launch_host = \"",
                 "launch_host = \"http://",
                 "is not a host name",
-            ),
-            (
-                "an egress host with a port",
-                "{ host = \"ollama.",
-                "{ host = \"ollama:80.",
-                "network.egress.host",
             ),
             (
                 "a host address that is no IPv4 address",
@@ -597,6 +571,42 @@ pub(crate) mod tests {
                 "missing field `launch_tls_cert_file`",
             ),
             (
+                "a file with no front",
+                "front_port = 8443\n",
+                "",
+                "missing field `front_port`",
+            ),
+            (
+                "a front with a port",
+                "front_host = \"",
+                "front_host = \"front:1.",
+                "relay.front_host",
+            ),
+            (
+                "a front on port 0",
+                "front_port = 8443",
+                "front_port = 0",
+                "the port of relay.front_host",
+            ),
+            (
+                "no address for the front",
+                "api_listen = \"0.0.0.0:8444\"",
+                "api_listen = \"\"",
+                "relay.api_listen is empty",
+            ),
+            (
+                "a relative CA of the front",
+                "front_ca_file = \"/etc",
+                "front_ca_file = \"etc",
+                "relay.front_ca_file is not an absolute path",
+            ),
+            (
+                "a relative key of the CA of the agents",
+                "client_ca_key_file = \"/etc",
+                "client_ca_key_file = \"etc",
+                "relay.client_ca_key_file is not an absolute path",
+            ),
+            (
                 "a relative key of the certificate",
                 "launch_tls_key_file = \"/etc",
                 "launch_tls_key_file = \"etc",
@@ -622,8 +632,8 @@ pub(crate) mod tests {
             ("[size]", "[size]\nextra = 1"),
             ("default = { cpu", "default = { extra = 1, cpu"),
             ("[network]", "[network]\nextra = 1"),
-            ("egress = [{ host", "egress = [{ extra = 1, host"),
             ("[tokens]", "[tokens]\nextra = 1"),
+            ("[relay]", "[relay]\nextra = 1"),
             ("[workload]", "[workload]\nextra = 1"),
         ] {
             assert_eq!(text.matches(from).count(), 1, "{from}");

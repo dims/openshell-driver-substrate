@@ -69,7 +69,7 @@ async fn start_records_the_name_of_a_sandbox_that_the_registry_does_not_hold() {
 #[tokio::test]
 async fn start_suspends_an_actor_that_runs_and_reverts_a_crashed_one_before_the_resume() {
     for (state, first) in [
-        // The agents take a launch at a boot only.
+        // The agent takes a launch at a boot only.
         (ActorState::Running, "SuspendActor s1"),
         (ActorState::Suspending, "SuspendActor s1"),
         // A resume that the driver did not start: no agent got a launch.
@@ -99,7 +99,112 @@ async fn start_suspends_an_actor_that_runs_and_reverts_a_crashed_one_before_the_
 }
 
 #[tokio::test]
-async fn a_start_whose_launch_the_agents_did_not_take_fails() {
+async fn a_start_of_an_actor_that_runs_ends_the_instance_of_the_boot_before_it() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let first = f.launch("s1");
+    f.fake.take_calls();
+
+    // What the driver has at each call of the start.
+    let at = Arc::new(Mutex::new(Vec::new()));
+    for rpc in ["SuspendActor", "ResumeActor"] {
+        f.fake.before(rpc, {
+            let (seen, at) = (seen_at(&f, &first.route), at.clone());
+            move |_| at.lock().unwrap().push(seen())
+        });
+    }
+    f.start("s1", "generation-2").await.unwrap();
+    assert_eq!(
+        *at.lock().unwrap(),
+        [(LaunchState::Stopping, false), (LaunchState::Retired, true)]
+    );
+    // The boot of the start has its own route.
+    let second = f.launch("s1");
+    assert_eq!(second.state, LaunchState::Launched);
+    assert_ne!(second.route, first.route);
+    assert!(f.admits(&second) && !f.admits(&first));
+    assert!(!f.pooled.withdrawn(&second.route));
+
+    // A suspend that fails: the sandbox runs on, with its instance.
+    let no_connection = || Status::unavailable("no connection");
+    f.fake.fail_next("SuspendActor", no_connection());
+    f.start("s1", "generation-3").await.unwrap_err();
+    assert_eq!(f.launch("s1"), second);
+    assert!(f.admits(&second) && !f.pooled.withdrawn(&second.route));
+
+    // A suspend whose answer is lost: the actor is suspended, and its boot
+    // is over.
+    f.fake.before("SuspendActor", |fake| {
+        fake.set_actor_state("s1", ActorState::Suspended);
+    });
+    f.fake.fail_next("SuspendActor", no_connection());
+    f.start("s1", "generation-3").await.unwrap_err();
+    assert_eq!(f.launch("s1").state, LaunchState::Retired);
+    assert!(f.pooled.withdrawn(&second.route));
+}
+
+#[tokio::test]
+async fn a_start_sends_no_call_of_its_stop_to_a_later_actor_of_the_name() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let launch = f.launch("s1");
+    // A later actor has the name, and it runs.
+    f.fake
+        .add_actor("s1", &template_name(), ActorState::Running);
+    f.fake.take_calls();
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(
+        (err.code(), err.message()),
+        (Code::Aborted, "the name s1 has a later actor")
+    );
+    // The read of the start shows the later actor: no other read.
+    assert_eq!(
+        f.fake.take_calls(),
+        ["GetActor s1", "GetActorEgressPolicy s1"]
+    );
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
+    // The boot of the launch is over.
+    assert_eq!(f.launch("s1").state, LaunchState::Retired);
+    assert!(f.pooled.withdrawn(&launch.route));
+
+    // The next start has no launch to end, and it is one of the later actor.
+    f.start("s1", "generation-2").await.unwrap();
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            "GetActor s1",
+            "GetActorEgressPolicy s1",
+            "SuspendActor s1",
+            "ResumeActor s1"
+        ]
+    );
+    let later = f.launch("s1");
+    assert_eq!(later.state, LaunchState::Launched);
+    assert_ne!(later.actor_uid, launch.actor_uid);
+}
+
+#[tokio::test]
+async fn a_start_of_an_actor_that_substrate_suspended_ends_the_instance_of_its_last_boot() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let first = f.launch("s1");
+    // An operator's suspend, and no poll of a watch since.
+    f.fake.set_actor_state("s1", ActorState::Suspended);
+    let at_resume = Arc::new(Mutex::new(None));
+    f.fake.before("ResumeActor", {
+        let (seen, at_resume) = (seen_at(&f, &first.route), at_resume.clone());
+        move |_| *at_resume.lock().unwrap() = Some(seen())
+    });
+    f.start("s1", "generation-2").await.unwrap();
+    assert_eq!(
+        *at_resume.lock().unwrap(),
+        Some((LaunchState::Retired, true))
+    );
+    assert_ne!(f.launch("s1").route, first.route);
+}
+
+#[tokio::test]
+async fn a_start_whose_launch_the_agent_did_not_take_fails() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
@@ -111,10 +216,197 @@ async fn a_start_whose_launch_the_agents_did_not_take_fails() {
     assert_eq!(err.code(), Code::Unavailable);
     assert_eq!(
         err.message(),
-        "actor s1 runs, and its agents did not take the launch of this start"
+        "actor s1 runs, and its agent did not take the launch of this start"
     );
 
     f.start("s1", "generation-3").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_start_whose_resume_answer_is_lost_leaves_the_launch_of_an_actor_that_runs() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    f.fake.take_calls();
+    f.take_took();
+    // The agent took the launch, and the answer of the resume did not come.
+    f.fake
+        .lose_next_resume_answer(Status::unavailable("no connection"));
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(
+        (err.code(), err.message()),
+        (Code::Unavailable, "no connection")
+    );
+    // One read after the resume: the actor runs.
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            "GetActor s1",
+            "GetActorEgressPolicy s1",
+            "ResumeActor s1",
+            "GetActor s1"
+        ]
+    );
+    let generation = f.took_one("generation-2");
+    let launch = f.launch("s1");
+    assert_eq!(
+        (launch.state, &launch.generation),
+        (LaunchState::Launched, &generation)
+    );
+    assert!(f.admits(&launch));
+    let withdrawals = f.pooled.supervision.controller().pool_withdrawals();
+    assert_eq!(
+        withdrawals.len(),
+        1,
+        "the route of the boot before the stop"
+    );
+    assert!(!f.pooled.withdrawn(&launch.route));
+}
+
+#[tokio::test]
+async fn a_start_whose_resume_fails_ends_its_own_launch_when_the_actor_is_suspended() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    f.fake.take_calls();
+    f.take_took();
+    // The agent took the launch. The answer of the resume did not come, and
+    // the actor is suspended again at the read after it.
+    f.fake
+        .lose_next_resume_answer(Status::unavailable("no connection"));
+    f.fake.before("ResumeActor", |fake| {
+        fake.before("GetActor", |fake| {
+            fake.set_actor_state("s1", ActorState::Suspended);
+        });
+    });
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            "GetActor s1",
+            "GetActorEgressPolicy s1",
+            "ResumeActor s1",
+            "GetActor s1"
+        ]
+    );
+    let generation = f.took_one("generation-2");
+    let launch = f.launch("s1");
+    assert_eq!(
+        (launch.state, &launch.generation),
+        (LaunchState::Retired, &generation)
+    );
+    assert!(f.pooled.withdrawn(&launch.route));
+}
+
+#[tokio::test]
+async fn a_start_whose_resume_fails_keeps_its_launch_when_the_read_after_it_fails() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    f.take_took();
+    // The agent took the launch. The answer of the resume did not come, and
+    // the read after it fails.
+    let no_connection = || Status::unavailable("no connection");
+    f.fake.lose_next_resume_answer(no_connection());
+    f.fake.before("ResumeActor", move |fake| {
+        fake.fail_next("GetActor", no_connection());
+    });
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+    let generation = f.took_one("generation-2");
+    let launch = f.launch("s1");
+    assert_eq!(
+        (launch.state, &launch.generation),
+        (LaunchState::Launched, &generation)
+    );
+    assert!(f.admits(&launch) && !f.pooled.withdrawn(&launch.route));
+}
+
+#[tokio::test]
+async fn a_start_whose_resume_fails_keeps_its_launch_while_the_actor_resumes() {
+    // What the next list of the actors shows.
+    for listed in [ActorState::Running, ActorState::Crashed] {
+        let f = fixture();
+        f.create("s1").await.unwrap();
+        f.stop("s1").await.unwrap();
+        f.take_took();
+        // The agent took the launch. The call of the resume ended at its
+        // deadline, and Substrate has the actor RESUMING at the read after
+        // it.
+        f.fake
+            .lose_next_resume_answer(Status::deadline_exceeded("deadline"));
+        f.fake.before("ResumeActor", |fake| {
+            fake.before("GetActor", |fake| {
+                fake.set_actor_state("s1", ActorState::Resuming);
+            });
+        });
+        let err = f.start("s1", "generation-2").await.unwrap_err();
+        assert_eq!(err.code(), Code::DeadlineExceeded);
+        let generation = f.took_one("generation-2");
+        let launch = f.launch("s1");
+        assert_eq!(
+            (launch.state, &launch.generation),
+            (LaunchState::Launched, &generation)
+        );
+        assert!(f.admits(&launch) && !f.pooled.withdrawn(&launch.route));
+
+        // The launch stays while the actor runs, and it ends with the boot.
+        let before = f.driver.registry.launches();
+        let actor = crate::launches::tests::actor("s1", &launch.actor_uid, listed);
+        f.pooled.launches.reconcile(&before, &[actor]);
+        let over = listed == ActorState::Crashed;
+        let state = if over {
+            LaunchState::Retired
+        } else {
+            LaunchState::Launched
+        };
+        assert_eq!(f.launch("s1").state, state);
+        assert_eq!(f.admits(&launch), !over);
+        assert_eq!(f.pooled.withdrawn(&launch.route), over);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_resume_of_a_second_start_leaves_the_launch_of_the_boot_that_goes_on() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let first = f.launch("s1");
+    // For Substrate, the resume of the first start is under way still.
+    f.fake.set_actor_state("s1", ActorState::Resuming);
+    f.fake
+        .fail_next("ResumeActor", Status::unavailable("no connection"));
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(f.launch("s1"), first);
+    assert!(!f.pooled.withdrawn(&first.route));
+    // The actor runs on the launch of the first start.
+    f.fake.set_actor_state("s1", ActorState::Running);
+    assert!(f.admits(&first));
+}
+
+#[tokio::test]
+async fn a_start_whose_resume_fails_leaves_a_launch_with_another_route() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let first = f.launch("s1");
+    // For Substrate, the resume of the first start is under way still. The
+    // resume of the second start fails, and the actor is suspended at the
+    // read after it.
+    f.fake.set_actor_state("s1", ActorState::Resuming);
+    f.fake.before("ResumeActor", |fake| {
+        fake.set_actor_state("s1", ActorState::Suspended);
+    });
+    f.fake
+        .fail_next("ResumeActor", Status::unavailable("no connection"));
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+    // No agent took the launch of the second start. The registry has the
+    // launch of the first one, which has another route: the next list of
+    // the actors ends it.
+    assert_eq!(f.launch("s1"), first);
+    let withdrawals = f.pooled.supervision.controller().pool_withdrawals();
+    assert!(withdrawals.is_empty(), "{withdrawals:?}");
 }
 
 #[tokio::test]
@@ -164,6 +456,7 @@ async fn a_resume_stops_at_the_fourth_lost_claim() {
         err.message(),
         "concurrent update conflict, please retry: persistence: version conflict; 4 resumes lost the claim of a worker"
     );
+    // One read after the resume that failed.
     assert_eq!(
         f.fake.take_calls(),
         [
@@ -172,7 +465,8 @@ async fn a_resume_stops_at_the_fourth_lost_claim() {
             "ResumeActor s1",
             "ResumeActor s1",
             "ResumeActor s1",
-            "ResumeActor s1"
+            "ResumeActor s1",
+            "GetActor s1"
         ]
     );
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
@@ -226,7 +520,8 @@ async fn a_start_that_finds_no_room_in_two_minutes_fails_with_substrates_text() 
         err.message(),
         "no worker has room for the actor; waited 120 s in 61 resumes"
     );
-    assert_eq!(f.fake.take_calls().len(), 63);
+    // Two reads, the resumes, and one read after the last of them.
+    assert_eq!(f.fake.take_calls().len(), 64);
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
     assert_eq!(generation_of(&f.tickets, "s1"), None);
 }
@@ -255,18 +550,20 @@ async fn a_failed_start_says_what_an_agent_reported() {
     );
 }
 
-/// The agents take the launch of the next boot, and the child of one ends.
-/// That agent lets the wakeup end when the driver has its report, `text`.
-/// The generation of that boot.
+/// The agent takes the launch of each boot, and its child ends at the next
+/// one. The agent lets the wakeup end when the driver has its report,
+/// `text`. The generation of that boot.
 fn a_child_ends_at_the_next_boot(f: &Fixture, text: &'static str) -> Arc<Mutex<Option<String>>> {
-    let (tickets, ended) = (f.tickets.clone(), Arc::new(Mutex::new(None)));
+    let (launches, tickets) = (f.pooled.launches.clone(), f.tickets.clone());
+    let ended = Arc::new(Mutex::new(None));
     f.fake.at_wakeup({
         let ended = ended.clone();
         move |name, uid| {
-            let (tickets, ended) = (tickets.clone(), ended.clone());
+            let (launches, tickets, ended) = (launches.clone(), tickets.clone(), ended.clone());
             async move {
+                let generation = agent(&launches, &tickets, &name, &uid).await;
                 let mut ended = ended.lock().unwrap();
-                if let (Some(generation), None) = (agents(&tickets, &name, &uid), &*ended) {
+                if let (Some(generation), None) = (generation, &*ended) {
                     let reported = tickets.report(&name, &uid, Some(&generation), text.to_string());
                     assert_eq!(reported, Reported::First);
                     *ended = Some(generation);
@@ -283,13 +580,13 @@ async fn a_start_with_a_report_fails_and_frees_the_worker() {
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
     f.fake.take_calls();
-    let text = "the supervisor container: the child ended";
+    let text = "the sandbox container: the child ended";
     let ended = a_child_ends_at_the_next_boot(&f, text);
     let err = f.start("s1", "generation-2").await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
     assert_eq!(
         err.message(),
-        "actor s1 had no child in a container and is stopped again; an agent reported: the supervisor container: the child ended"
+        "actor s1 had no child in a container and is stopped again; an agent reported: the sandbox container: the child ended"
     );
     assert_eq!(
         f.fake.take_calls(),
@@ -302,6 +599,11 @@ async fn a_start_with_a_report_fails_and_frees_the_worker() {
         ]
     );
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+    // The pool ends the instance of the start that failed.
+    let failed = f.launch("s1");
+    assert_eq!(failed.state, LaunchState::Retired);
+    assert!(failed.generation.starts_with("generation-2-"));
+    assert!(f.pooled.withdrawn(&failed.route));
 
     // A later start has other keys. An agent of the boot that ended says
     // its report again while the resume of that start runs.
@@ -323,16 +625,60 @@ async fn a_start_with_a_report_says_so_when_the_revert_fails() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
-    a_child_ends_at_the_next_boot(&f, "the supervisor container: the child ended");
+    a_child_ends_at_the_next_boot(&f, "the sandbox container: the child ended");
     f.fake
         .fail_next("RevertActor", Status::unavailable("no connection"));
     let err = f.start("s1", "generation-2").await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
     assert_eq!(
         err.message(),
-        "actor s1 runs with no child in a container; an agent reported: the supervisor container: the child ended; RevertActor failed: no connection"
+        "actor s1 runs with no child in a container; an agent reported: the sandbox container: the child ended; RevertActor failed: no connection"
     );
     assert_eq!(f.state("s1"), Some(ActorState::Running));
+    assert_eq!(f.launch("s1").state, LaunchState::Retired);
+}
+
+#[tokio::test]
+async fn a_start_with_a_report_leaves_a_launch_with_another_route() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let first = f.launch("s1");
+    // For Substrate, the resume of the first start is under way still. A
+    // container of the boot of the second start can start no child: its
+    // agent takes no launch.
+    f.fake.set_actor_state("s1", ActorState::Resuming);
+    let tickets = f.tickets.clone();
+    f.fake.before("ResumeActor", move |_| {
+        let text = "the sandbox container: not root".to_string();
+        assert_eq!(tickets.report("s1", "uid-1", None, text), Reported::First);
+    });
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+    // The registry has the launch of the first start, which has another
+    // route: the next list of the actors ends it.
+    assert_eq!(f.launch("s1"), first);
+    let withdrawals = f.pooled.supervision.controller().pool_withdrawals();
+    assert!(withdrawals.is_empty(), "{withdrawals:?}");
+}
+
+#[tokio::test]
+async fn a_start_whose_launch_the_pool_does_not_take_fails_with_the_cause() {
+    let f = fixture();
+    let refuse = &f.pooled.placement.refuse;
+    *refuse.lock().unwrap() = Some("no member has room".to_string());
+    let err = f.create("s1").await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert_eq!(
+        err.message(),
+        "actor s1 had no child in a container and is stopped again; an agent reported: the supervisor pool did not take the sandbox: no member has room"
+    );
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+    let launch = f.launch("s1");
+    assert_eq!(launch.state, LaunchState::Retired);
+    assert!(f.pooled.withdrawn(&launch.route));
+    let controller = f.pooled.supervision.controller();
+    assert!(controller.assignment(&launch.route).is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -376,7 +722,7 @@ async fn a_second_start_of_an_actor_fails_while_the_first_is_under_way() {
         f.fake.take_calls(),
         ["GetActor s1", "GetActorEgressPolicy s1"]
     );
-    // The agents of the boot get the launch of the first start.
+    // The agent of the boot gets the launch of the first start.
     let generation = generation_of(&f.tickets, "s1").unwrap();
     assert!(generation.starts_with("generation-2-"), "{generation}");
 }
@@ -389,7 +735,7 @@ async fn a_running_sandbox_whose_agent_reports_no_child_is_not_ready_until_its_n
     let report = {
         let tickets = f.tickets.clone();
         move || {
-            let text = "the supervisor container: the child ended".to_string();
+            let text = "the sandbox container: the child ended".to_string();
             let reported = tickets.report("s1", "uid-1", Some(&generation), text);
             assert_ne!(reported, Reported::OtherActor);
         }
@@ -407,7 +753,7 @@ async fn a_running_sandbox_whose_agent_reports_no_child_is_not_ready_until_its_n
     assert!(has(&failed, "Ready", "False"), "{failed:?}");
     let message = &failed.status.as_ref().unwrap().conditions[0].message;
     assert!(
-        message.contains("the supervisor container: the child ended"),
+        message.contains("the sandbox container: the child ended"),
         "{message}"
     );
 

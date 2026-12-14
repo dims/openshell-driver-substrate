@@ -34,7 +34,7 @@ struct State {
     holds: HashMap<&'static str, oneshot::Receiver<()>>,
     resume_hangs: bool,
     resume_answer_lost: Option<Status>,
-    /// What the agents of an actor do at a wakeup, by its name and uid.
+    /// What the agent of an actor does at a wakeup, by its name and uid.
     agents: Option<Agents>,
     calls: Vec<String>,
 }
@@ -413,7 +413,7 @@ impl ActorWriter for FakeControl {
                 }
             }
         };
-        // The wakeup probes get their 200 before the call returns.
+        // The wakeup probe gets its 200 before the call returns.
         if let Some((agents, uid)) = wakeup {
             agents(name, uid).await;
         }

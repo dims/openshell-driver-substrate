@@ -22,9 +22,29 @@ async fn create_makes_the_template_the_actor_and_the_policy_and_resumes_with_a_t
         ]
     );
     assert_eq!(f.state("s1"), Some(ActorState::Running));
-    // The agents get the launch during the resume only.
-    f.took_one("generation-1");
+    // The agent gets the launch during the resume only.
+    let generation = f.took_one("generation-1");
     assert_eq!(generation_of(&f.tickets, "s1"), None);
+    // The actor reaches the driver and the front, whatever its sandbox
+    // may reach.
+    assert_eq!(
+        f.fake.policy_rules("s1"),
+        Some(shape::egress_rules(&config()))
+    );
+    // The pool has the instance of the boot, and the front admits it.
+    let launch = f.launch("s1");
+    assert_eq!(
+        (
+            launch.state,
+            launch.generation.as_str(),
+            launch.actor_uid.as_str()
+        ),
+        (LaunchState::Launched, generation.as_str(), "uid-1")
+    );
+    let controller = f.pooled.supervision.controller();
+    let assignment = controller.assignment(&launch.route).unwrap();
+    assert_eq!(assignment.sandbox_id, "s1");
+    assert!(f.admits(&launch));
 }
 
 #[tokio::test]
@@ -77,23 +97,16 @@ async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_acto
     f.create("s1").await.unwrap();
     f.fake.take_calls();
 
-    // The operator let the workloads reach one more host between the two
-    // creates.
+    // The operator moved the front between the two creates.
     let mut config = config();
-    config.network.egress.push(config::EgressHost {
-        host: "model.example".to_string(),
-        port: 443,
-        tls: true,
-    });
-    let rules = shape::egress_rules(&config, None).0;
+    config.relay.front_port = 9443;
+    let rules = shape::egress_rules(&config);
     let driver = SubstrateComputeDriver::new(
         config,
         plan::Gateway::default(),
         shape::tests::key(),
         f.fake.clone(),
-        f.tickets.clone(),
-        f.driver.registry.clone(),
-        Notices::default(),
+        f.pooled.launches.clone(),
     );
     let request = CreateSandboxRequest {
         sandbox: Some(sandbox("s1")),
@@ -122,47 +135,6 @@ async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_acto
     assert_eq!(err.code(), Code::AlreadyExists);
     assert_eq!(f.fake.take_calls().last().unwrap(), "GetActor s2");
     assert_eq!(f.state("s2"), Some(ActorState::Suspended));
-}
-
-#[tokio::test]
-async fn create_gives_the_actor_the_hosts_of_its_policy_when_the_configuration_says_so() {
-    let f = fixture();
-    let mut config = config();
-    config.network.egress_from_policy = true;
-    let notices = Notices::default();
-    let mut events = notices.subscribe();
-    let driver = SubstrateComputeDriver::new(
-        config.clone(),
-        plan::Gateway::default(),
-        shape::tests::key(),
-        f.fake.clone(),
-        f.tickets.clone(),
-        f.driver.registry.clone(),
-        notices,
-    );
-    let policy = shape::tests::policy(&[("pypi.org", 443, &[]), ("**.example.com", 443, &[])]);
-    let mut sandbox = sandbox("s1");
-    sandbox.spec.as_mut().unwrap().policy = Some(policy.clone());
-    let request = CreateSandboxRequest {
-        sandbox: Some(sandbox),
-    };
-    driver.create_sandbox(Request::new(request)).await.unwrap();
-
-    let (rules, _) = shape::egress_rules(&config, Some(&policy));
-    assert_eq!(rules.len(), shape::egress_rules(&config, None).0.len() + 1);
-    assert_eq!(f.fake.policy_rules("s1"), Some(rules));
-    let Ok(Notice::Platform(of)) = events.try_recv() else {
-        panic!("a platform event");
-    };
-    let event = of.event.unwrap();
-    assert_eq!(
-        [&of.sandbox_id, &event.r#type, &event.reason],
-        ["s1", "Warning", "EgressSkipped"]
-    );
-    assert_eq!(
-        event.message,
-        r#"the egress policy of the actor has no rule for: "**.example.com":443"#
-    );
 }
 
 #[tokio::test]

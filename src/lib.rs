@@ -8,8 +8,7 @@
 //! against a content-addressed, auto-synthesized `ActorTemplate` (see
 //! `shape.rs`). `create`/`start` -> `CreateActor`+`ResumeActor`, `stop` ->
 //! `SuspendActor`, `delete` -> `DeleteActor`. The driver runs linked into
-//! OpenShell's gateway (`gateway/`), or as its own binary (`main.rs`) that
-//! serves `ComputeDriverServer` over a socket to a stock gateway.
+//! OpenShell's gateway (`gateway/`).
 
 pub use driver::SubstrateComputeDriver;
 pub use substrate::{ActorReader, ActorWriter, ApiControl};
@@ -35,8 +34,10 @@ mod driver;
 pub mod endpoint;
 #[cfg(test)]
 mod fake;
+pub mod frontapi;
 pub mod jwt;
 pub mod keys;
+pub mod launches;
 pub mod layout;
 pub mod leaf;
 mod lifecycle;

@@ -8,9 +8,8 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 /// Every Substrate actor has this address (`internal/ateworker/actornet`).
-/// The supervisor listens on it and the sandbox dials it: OpenShell refuses
-/// a boundary listener on loopback and a supervisor peer on the sandbox's
-/// own address, and the two containers share the guest's network namespace.
+/// The relay of the agent listens on it and the sandbox dials it for its
+/// supervisor: OpenShell refuses a boundary listener on loopback.
 pub const CONTROL_ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(169, 254, 17, 2), 17777);
 
 /// Substrate's resolver in every actor (`ActorVethGateway` in
@@ -22,23 +21,15 @@ pub const ACTOR_DNS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(169, 254, 17
 pub const RESOLVER_FILE: &str = "/etc/resolv.conf";
 pub const SANDBOX_DNS: &str = "127.0.0.53";
 
-/// The agent image is an image volume of both containers. The agent is the
-/// first process of each container, and its first argument is the
+/// The agent image is an image volume of the container. The agent is the
+/// first process of the container, and its first argument is the
 /// container's name.
 pub const AGENT_DIR: &str = "/opt/openshell-substrate";
 pub const AGENT: &str = "/opt/openshell-substrate/agent";
 
-/// Where each agent answers the wakeup probe of its container.
+/// Where the agent answers the wakeup probe of its container.
 pub const PROBE_PATH: &str = "/healthz";
 pub const SANDBOX_PROBE_PORT: u16 = 17902;
-pub const SUPERVISOR_PROBE_PORT: u16 = 17901;
-
-/// The stock supervisor image has its binary here.
-pub const SUPERVISOR_BINARY: &str = "/openshell-supervisor";
-
-/// The files of the supervisor, on its container's own filesystem: the
-/// workload does not see them. The stock image lets each user write `/tmp`.
-pub const SUPERVISOR_DIR: &str = "/tmp/openshell-supervisor";
 
 /// The stock sandbox image is an image volume of the sandbox container.
 pub const RUNTIME_DIR: &str = "/.openshell/runtime";

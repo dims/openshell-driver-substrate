@@ -13,7 +13,6 @@ bearer_token_file = "/var/run/secrets/ate/token"
 
 [images]
 agent = "${AGENT_IMAGE}"
-supervisor = "${OPENSHELL_SUPERVISOR_IMAGE}"
 sandbox = "${OPENSHELL_SANDBOX_IMAGE}"
 default = "${DEFAULT_IMAGE}"
 
@@ -30,13 +29,6 @@ launch_port = ${LAUNCH_PORT}
 launch_key_file = "/etc/openshell-driver-key/launch.key"
 launch_tls_cert_file = "/etc/openshell-driver-tls/tls.crt"
 launch_tls_key_file = "/etc/openshell-driver-tls/tls.key"
-gateway_host = "${GATEWAY_HOST}"
-gateway_port = ${GATEWAY_PORT}
-gateway_ca_file = "/etc/openshell-gateway-ca/ca.crt"
-# The model endpoint of examples/helpdesk, then EGRESS_HOSTS of gateway-up.sh.
-egress = [${EGRESS}]
-# EGRESS_FROM_POLICY of gateway-up.sh.
-egress_from_policy = ${EGRESS_FROM_POLICY}
 # HOST_GATEWAY_IP of gateway-up.sh: the address of host.openshell.internal.
 host_gateway_ip = "${HOST_GATEWAY_IP}"
 
@@ -45,6 +37,15 @@ issuer = "https://idp.ate-system.svc"
 audience = "${LAUNCH_AUDIENCE}"
 jwks_url = "https://idp.ate-system.svc/openid/v1/jwks"
 jwks_ca_file = "/etc/ate/ctb.crt"
+
+# The front of the supervisor pool and the two CAs of gateway-up.sh.
+[relay]
+front_host = "${FRONT_HOST}"
+front_port = ${FRONT_PORT}
+front_ca_file = "/etc/openshell-front-ca/ca.crt"
+client_ca_cert_file = "/etc/openshell-relay-client-ca/tls.crt"
+client_ca_key_file = "/etc/openshell-relay-client-ca/tls.key"
+api_listen = "0.0.0.0:${FRONT_API_PORT}"
 
 # WORKLOAD_UID and WORKLOAD_GID of gateway-up.sh.
 [workload]

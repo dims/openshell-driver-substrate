@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # The OpenShell gateway with this driver linked in, as a pod in the harness cluster,
 # one member of its supervisor pool in the namespace openshell-supervisor,
+# the front of that pool (front-up.sh), the CA of the front and the CA of the
+# client certificates of the agents,
 # the Services the actors dial, the access policy the driver needs, the images
 # the driver puts into each actor, the certificate of the driver's endpoint
 # from the launch CA of kind-up.sh, the name host.openshell.internal in
@@ -22,13 +24,7 @@
 # platform only, so run this on the architecture the cluster runs),
 # OPENSHELL_CLI_DIR (a directory with the CLI tarball and
 # openshell-checksums-sha256.txt, in place of the download of a release or
-# the build of a commit), MODEL_HOST and
-# MODEL_PORT (default the Ollama Service examples/helpdesk/model-up.sh deploys
-# in the atespace, 11434): a host the egress rules let a workload reach
-# besides the gateway and the driver, EGRESS_HOSTS (more such hosts, each as
-# host:port, or host:port:tls for one that speaks TLS, with spaces between;
-# default none), EGRESS_FROM_POLICY (true: an actor also gets egress rules
-# for the hosts of its sandbox's policy; default false), HOST_GATEWAY_IP (the
+# the build of a commit), HOST_GATEWAY_IP (the
 # address a sandbox reaches as host.openshell.internal; default the IPv4
 # gateway of the Docker network kind, which is this host), DEFAULT_IMAGE (the
 # image of a sandbox
@@ -37,7 +33,8 @@
 # LARGEST_MEMORY (the memory of the largest sandbox the driver accepts,
 # default 1Gi; a larger one needs workers with more WORKER_MEMORY, which
 # kind-up.sh sets), WORKLOAD_UID and WORKLOAD_GID (the identity of the
-# workload in each sandbox, default 1000 and the uid).
+# workload in each sandbox, default 1000 and the uid), and FRONT_TEST_CONTROL
+# (front-up.sh says what it is).
 set -o errexit -o nounset -o pipefail
 shopt -s inherit_errexit
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
@@ -52,11 +49,9 @@ OPENSHELL_VERSION=${OPENSHELL_VERSION:-$OPENSHELL_REV}
 OPENSHELL_REGISTRY=${OPENSHELL_REGISTRY:-quay.io/ai-openshell}
 export GATEWAY_PORT=17670 GATEWAY_HEALTH_PORT=17671 LAUNCH_PORT=17790 LAUNCH_AUDIENCE=openshell-driver-substrate
 export GATEWAY_HOST=openshell-gateway.${ATESPACE}.svc.cluster.local LAUNCH_HOST=openshell-driver.${ATESPACE}.svc.cluster.local
-# The port where the driver answers the front.
-export FRONT_API_PORT=8444
-export MODEL_HOST=${MODEL_HOST:-ollama.${ATESPACE}.svc.cluster.local} MODEL_PORT=${MODEL_PORT:-11434}
+# The front as an actor dials it, and the port where the driver answers the front.
+export FRONT_HOST=openshell-front.openshell-supervisor.svc.cluster.local FRONT_PORT=8443 FRONT_API_PORT=8444
 export LARGEST_MEMORY=${LARGEST_MEMORY:-1Gi}
-export EGRESS_FROM_POLICY=${EGRESS_FROM_POLICY:-false}
 export WORKLOAD_UID=${WORKLOAD_UID:-1000}
 export WORKLOAD_GID=${WORKLOAD_GID:-$WORKLOAD_UID}
 mkdir -p "$DIR/pki" "$WORK/bin"
@@ -68,17 +63,17 @@ fail() { echo "FAILED: $*" >&2; exit 1; }
 
 step "tools"
 for t in docker kubectl kubectl-ate cargo go git openssl curl python3; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
+# The CAs get basicConstraints from -addext of req. Before OpenSSL 3.0, and in
+# LibreSSL, that adds to the extensions of the configuration file, and a CA
+# with two basicConstraints is not valid.
+ssl_version=$(openssl version) || fail "openssl did not print its version"
+[[ $ssl_version =~ ^OpenSSL\ ([0-9]+)\. && ${BASH_REMATCH[1]} -ge 3 ]] ||
+  fail "openssl must be OpenSSL 3.0 or later, and it is: $ssl_version"
 # The network has an IPv6 gateway too.
 HOST_GATEWAY_IP=${HOST_GATEWAY_IP:-$(docker network inspect kind -f '{{range .IPAM.Config}}{{println .Gateway}}{{end}}' | grep -m1 -E '^[0-9.]+$' || true)}
 [ -n "$HOST_GATEWAY_IP" ] || fail "the Docker network kind has no IPv4 gateway: set HOST_GATEWAY_IP"
 [[ $HOST_GATEWAY_IP =~ ^[0-9]+(\.[0-9]+){3}$ ]] || fail "HOST_GATEWAY_IP must be an IPv4 address, and it is $HOST_GATEWAY_IP"
 export HOST_GATEWAY_IP
-printf -v egress '{ host = "%s", port = %s }' "$MODEL_HOST" "$MODEL_PORT"
-for entry in ${EGRESS_HOSTS:-}; do
-  IFS=: read -r host port tls <<<"$entry"
-  [[ -n $host && $port =~ ^[0-9]+$ && ${tls:-tls} == tls ]] || fail "EGRESS_HOSTS: $entry is not host:port or host:port:tls"
-  printf -v egress '%s, { host = "%s", port = %s%s }' "$egress" "$host" "$port" "${tls:+, tls = true}"
-done
 # shellcheck source=/dev/null  # CONFORMANCE_IMAGE
 [ ! -f "$REPO/out/conformance.env" ] || . "$REPO/out/conformance.env"
 # shellcheck source=/dev/null  # SANDBOX_IMAGE
@@ -209,11 +204,42 @@ kubectl -n "$ATESPACE" create secret tls openshell-gateway-tls --cert="$DIR/pki/
 kubectl -n "$ATESPACE" create secret generic openshell-gateway-jwt --from-file=signing.pem="$DIR/pki/signing.pem" --from-file=public.pem="$DIR/pki/public.pem" --from-file=kid="$DIR/pki/kid" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n "$ATESPACE" create secret generic openshell-driver-key --from-file=launch.key="$DIR/pki/launch.key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n "$ATESPACE" create secret tls openshell-driver-tls --cert="$DIR/pki/driver.crt" --key="$DIR/pki/driver.key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-kubectl -n "$ATESPACE" create configmap openshell-gateway-ca --from-file=ca.crt="$DIR/pki/ca.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl create namespace openshell-supervisor --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n openshell-supervisor create configmap openshell-gateway-ca --from-file=ca.crt="$DIR/pki/ca.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl get clustertrustbundle servicedns.podcert.ate.dev:identity:primary-bundle -o jsonpath='{.spec.trustBundle}' > "$DIR/ctb.crt"
 kubectl -n "$ATESPACE" create configmap ate-ca --from-file=ctb.crt="$DIR/ctb.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+
+step "front CA, agent client CA and the certificates of the front"
+# Not the launch CA, which Substrate's egress trusts. The front CA signs the
+# two certificates of the front, and its key stays in $DIR/pki. The driver
+# signs the client certificate of each agent with the agent client CA.
+new_ca() {  # stem subject: a CA in $DIR/pki, made once
+  [ -f "$DIR/pki/$1.crt" ] || (
+    umask 077
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 -subj "/CN=$2" \
+      -addext "basicConstraints=critical,CA:TRUE" -keyout "$DIR/pki/$1.key" -out "$DIR/pki/$1.crt" 2>/dev/null
+  ) || fail "openssl made no $2"
+}
+front_leaf() {  # stem subject extension...: a certificate of the front CA in $DIR/pki
+  local stem=$1 subject=$2 err
+  shift 2
+  err=$(
+    cd "$DIR/pki" && umask 077 &&
+      openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$subject" -keyout "$stem.key" -out "$stem.csr" 2>&1 &&
+      printf '%s\n' "$@" > "$stem.cnf" &&
+      openssl x509 -req -in "$stem.csr" -CA front-ca.crt -CAkey front-ca.key -CAcreateserial -days 365 -extfile "$stem.cnf" -out "$stem.crt" 2>&1
+  ) || fail "openssl made no certificate $stem: $err"
+}
+new_ca front-ca "openshell front CA"
+new_ca agent-client-ca "openshell agent client CA"
+front_leaf front openshell-front "subjectAltName=DNS:$FRONT_HOST" extendedKeyUsage=serverAuth
+front_leaf front-client openshell-front-client extendedKeyUsage=clientAuth
+kubectl -n "$ATESPACE" create configmap openshell-front-ca --from-file=ca.crt="$DIR/pki/front-ca.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl -n "$ATESPACE" create secret tls openshell-relay-client-ca --cert="$DIR/pki/agent-client-ca.crt" --key="$DIR/pki/agent-client-ca.key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl -n openshell-supervisor create secret tls openshell-front-tls --cert="$DIR/pki/front.crt" --key="$DIR/pki/front.key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl -n openshell-supervisor create secret tls openshell-front-client --cert="$DIR/pki/front-client.crt" --key="$DIR/pki/front-client.key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+# The front verifies an agent with the first and the driver with the second.
+kubectl -n openshell-supervisor create configmap openshell-front-trust --from-file=agent-client-ca.crt="$DIR/pki/agent-client-ca.crt" --from-file=driver-ca.crt="$ROOTS/ca.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
 step "access policy"
 MEMBER=user:system:serviceaccount:${ATESPACE}:openshell-driver
@@ -249,7 +275,7 @@ step "configuration and pod"
 # The configuration last, with the restart: conformance.sh reads it as what
 # the driver runs with.
 render "$REPO/harness/gateway/gateway.toml.tmpl" > "$DIR/gateway.toml"
-EGRESS="$egress" render "$REPO/harness/gateway/driver.toml.tmpl" > "$DIR/driver.toml"
+render "$REPO/harness/gateway/driver.toml.tmpl" > "$DIR/driver.toml"
 kubectl -n "$ATESPACE" create configmap openshell-gateway-config --from-file=gateway.toml="$DIR/gateway.toml" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n "$ATESPACE" create configmap openshell-driver-config --from-file=driver.toml="$DIR/driver.toml" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 render "$REPO/harness/gateway/supervisor.yaml.tmpl" | kubectl apply -f - >/dev/null
@@ -288,3 +314,8 @@ attached || {
 echo "gateway https://$GATEWAY_HOST:$GATEWAY_PORT, endpoint of the agents https://$LAUNCH_HOST:$LAUNCH_PORT"
 echo "CLI: kubectl -n $ATESPACE port-forward svc/openshell-gateway $GATEWAY_PORT:$GATEWAY_PORT, then"
 echo "     openshell --gateway-endpoint https://127.0.0.1:$GATEWAY_PORT --gateway-insecure sandbox list"
+
+# The front asks the driver at its start, so it comes after the gateway. The
+# name is the one in the certificate of the endpoint of the agents.
+export DRIVER_FRONT_API=$LAUNCH_HOST:$FRONT_API_PORT
+"$REPO/harness/scripts/front-up.sh"

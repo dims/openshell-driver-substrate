@@ -1,5 +1,6 @@
 # The OpenShell gateway with this driver linked in: one process serves the
-# gateway and, on its own port over TLS, the endpoint of the agents. The
+# gateway and, each on its own port over TLS, the endpoint of the agents and
+# the driver's API for the front of the supervisor pool. The
 # gateway's database and credential key and the driver's registry live on
 # volumes, so a new pod keeps every sandbox.
 apiVersion: v1
@@ -56,6 +57,55 @@ spec:
     - name: launch
       port: ${LAUNCH_PORT}
       targetPort: ${LAUNCH_PORT}
+    - name: front-api
+      port: ${FRONT_API_PORT}
+      targetPort: ${FRONT_API_PORT}
+---
+# Who reaches the gateway pod: the members of the pool on the gateway's
+# port, the front on the port of the driver's API for it, and Substrate's
+# egress on the port of the endpoint of the agents. The CLI of the harness
+# comes through a port-forward, which no policy sees.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openshell-gateway
+  namespace: ${ATESPACE}
+spec:
+  podSelector:
+    matchLabels:
+      app: openshell-gateway
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openshell-supervisor
+          podSelector:
+            matchLabels:
+              app: openshell-supervisor
+      ports:
+        - protocol: TCP
+          port: ${GATEWAY_PORT}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openshell-supervisor
+          podSelector:
+            matchLabels:
+              app: openshell-front
+      ports:
+        - protocol: TCP
+          port: ${FRONT_API_PORT}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+      ports:
+        - protocol: TCP
+          port: ${LAUNCH_PORT}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -94,6 +144,8 @@ spec:
               containerPort: ${GATEWAY_HEALTH_PORT}
             - name: launch
               containerPort: ${LAUNCH_PORT}
+            - name: front-api
+              containerPort: ${FRONT_API_PORT}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -138,8 +190,10 @@ spec:
               mountPath: /etc/ate
             - name: ate-token
               mountPath: /var/run/secrets/ate
-            - name: gateway-ca
-              mountPath: /etc/openshell-gateway-ca
+            - name: front-ca
+              mountPath: /etc/openshell-front-ca
+            - name: relay-client-ca
+              mountPath: /etc/openshell-relay-client-ca
             - name: driver-state
               mountPath: /var/lib/openshell-driver
       volumes:
@@ -152,9 +206,6 @@ spec:
         - name: gateway-jwt
           secret:
             secretName: openshell-gateway-jwt
-        - name: gateway-ca
-          configMap:
-            name: openshell-gateway-ca
         - name: gateway-data
           persistentVolumeClaim:
             claimName: openshell-gateway-data
@@ -170,6 +221,13 @@ spec:
         - name: driver-tls
           secret:
             secretName: openshell-driver-tls
+            defaultMode: 0440
+        - name: front-ca
+          configMap:
+            name: openshell-front-ca
+        - name: relay-client-ca
+          secret:
+            secretName: openshell-relay-client-ca
             defaultMode: 0440
         - name: ate-ca
           configMap:

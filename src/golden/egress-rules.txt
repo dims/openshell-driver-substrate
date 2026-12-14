@@ -45,37 +45,17 @@
         tls_passthrough: Some(
             TlsPassthroughRule {
                 hostnames: [
-                    "openshell-gateway.ate-openshell-microvm.svc.cluster.local",
+                    "openshell-front.openshell-supervisor.svc.cluster.local",
                 ],
                 ports: Some(
                     Ports {
                         all: None,
                         numbers: [
-                            17670,
+                            8443,
                         ],
                     },
                 ),
             },
         ),
-    },
-    EgressRule {
-        http: Some(
-            HttpRule {
-                hostnames: [
-                    "ollama.ate-openshell-microvm.svc.cluster.local",
-                ],
-                ports: Some(
-                    Ports {
-                        all: None,
-                        numbers: [
-                            11434,
-                        ],
-                    },
-                ),
-                effects: None,
-            },
-        ),
-        https: None,
-        tls_passthrough: None,
     },
 ]

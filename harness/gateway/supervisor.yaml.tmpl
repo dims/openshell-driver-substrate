@@ -267,8 +267,12 @@ spec:
               mountPath: /etc/openshell-gateway-ca
               readOnly: true
       volumes:
+        # The member writes the key of the proxy CA of each session under this
+        # directory, so it is a tmpfs: the key is in no file on the node's disk.
         - name: run
-          emptyDir: {}
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
         - name: logs
           emptyDir: {}
         - name: supervisor-token

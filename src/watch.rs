@@ -25,6 +25,7 @@ use tonic::Status;
 
 use crate::conditions::actor_to_driver_sandbox;
 use crate::driver::DRIVER_NAME;
+use crate::launches::Launches;
 use crate::registry::Registry;
 use crate::substrate::{self, ActorReader};
 use crate::tickets::Tickets;
@@ -116,12 +117,14 @@ pub(crate) async fn driver_actors(
 
 /// A stream of the changes to the driver's sandboxes, from a loop that ends
 /// when the stream is dropped or `closing` turns true. A poll sends the
-/// platform events of `notices` first.
+/// platform events of `notices` first. A poll also ends, in `launches`, the
+/// launch of an actor that Substrate suspended with no call of the driver.
 pub(crate) fn stream(
     reader: Arc<dyn ActorReader>,
     atespace: String,
     registry: Arc<Registry>,
     tickets: Arc<Tickets>,
+    launches: Arc<Launches>,
     mut notices: broadcast::Receiver<Notice>,
     mut closing: watch::Receiver<bool>,
 ) -> WatchStream {
@@ -132,6 +135,8 @@ pub(crate) fn stream(
             if tx.is_closed() {
                 return;
             }
+            // Before the list: a boot that begins after it is not in it.
+            let before = registry.launches();
             let actors = match driver_actors(&*reader, &atespace).await {
                 Ok(actors) => actors,
                 Err(status) => {
@@ -142,11 +147,12 @@ pub(crate) fn stream(
                     continue;
                 }
             };
+            launches.reconcile(&before, &actors);
             let names = registry.names();
             let current: HashMap<String, Seen> = actors
                 .iter()
                 .map(|a| {
-                    let sandbox = actor_to_driver_sandbox(a, &names, &tickets);
+                    let sandbox = actor_to_driver_sandbox(a, &names, &tickets, &registry);
                     let version = a.metadata.as_ref().map_or(0, |m| m.version);
                     (sandbox.id.clone(), (version, sandbox))
                 })
@@ -250,8 +256,14 @@ mod tests {
 
     #[test]
     fn events_report_a_deleted_sandbox_no_poll_saw() {
-        let listed =
-            actor_to_driver_sandbox(&actor("listed"), &HashMap::new(), &Tickets::default());
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::open(dir.path().to_path_buf()).unwrap();
+        let listed = actor_to_driver_sandbox(
+            &actor("listed"),
+            &HashMap::new(),
+            &Tickets::default(),
+            &registry,
+        );
         // What the watch loop holds once delete_sandbox named both.
         let named = |id: &str| {
             let named = DriverSandbox {

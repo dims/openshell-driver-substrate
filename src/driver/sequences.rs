@@ -7,26 +7,34 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use openshell_core::driver_utils::{
+    CONDITION_WORKSPACE_VALIDATION_FAILED, WORKSPACE_VALIDATION_FAILED_MESSAGE,
+};
 use openshell_core::proto::compute::v1::{
     CreateSandboxRequest, DeleteSandboxRequest, DriverSandbox, DriverSandboxSpec,
     DriverSandboxTemplate, EnsureWorkspaceRequest, GetSandboxRequest, ListSandboxesRequest,
     StartSandboxRequest, StopSandboxRequest, SuspendSandboxRequest, WatchSandboxesRequest,
     compute_driver_server::ComputeDriver, watch_sandboxes_event::Payload,
 };
+use openshell_supervisor_control::SandboxInstancePhaseReport;
 use tokio_stream::StreamExt;
 use tonic::{Code, Request, Status};
 
 use crate::ateapi::{self, ActorState};
 use crate::config::{self, Config};
 use crate::fake::{CRASH_MESSAGE, FakeControl};
-use crate::plan::tests::launch_authentication;
-use crate::registry::Registry;
+use crate::launches::tests::{Pooled, pooled_with};
+use crate::launches::{Launches, Since, Term};
+use crate::leaf::tests::client_key;
+use crate::plan::tests::{launch_authentication, launch_of};
+use crate::registry::{LaunchState, Launched, Registry};
 use crate::tickets::{Answer, Reported, Tickets};
 use crate::watch::{Notice, Notices, WatchStream};
-use crate::{SubstrateComputeDriver, endpoint, plan, shape, substrate};
+use crate::{SubstrateComputeDriver, plan, shape, substrate};
 
 mod create;
 mod delete;
+mod overlap;
 mod recover;
 mod start;
 mod stop;
@@ -37,7 +45,9 @@ struct Fixture {
     fake: Arc<FakeControl>,
     tickets: Arc<Tickets>,
     driver: SubstrateComputeDriver,
-    /// The generation that the agents of an actor took at a boot, as
+    /// The supervisor pool that the driver launches into.
+    pooled: Pooled,
+    /// The generation that the agent of an actor took at a boot, as
     /// `<actor> <generation>`, oldest first.
     took: Arc<Mutex<Vec<String>>>,
 }
@@ -52,12 +62,13 @@ fn fixture() -> Fixture {
     let registry = Arc::new(Registry::open(dir.path().join("sandboxes")).unwrap());
     let fake = Arc::new(FakeControl::default());
     let took = Arc::new(Mutex::new(Vec::new()));
+    let pooled = pooled_with(registry.clone(), tickets.clone(), Notices::default());
     fake.at_wakeup({
-        let (tickets, took) = (tickets.clone(), took.clone());
+        let (launches, tickets, took) = (pooled.launches.clone(), tickets.clone(), took.clone());
         move |name, uid| {
-            let (tickets, took) = (tickets.clone(), took.clone());
+            let (launches, tickets, took) = (launches.clone(), tickets.clone(), took.clone());
             async move {
-                if let Some(generation) = agents(&tickets, &name, &uid) {
+                if let Some(generation) = agent(&launches, &tickets, &name, &uid).await {
                     took.lock().unwrap().push(format!("{name} {generation}"));
                 }
             }
@@ -68,31 +79,38 @@ fn fixture() -> Fixture {
         plan::Gateway::default(),
         shape::tests::key(),
         fake.clone(),
-        tickets.clone(),
-        registry,
-        Notices::default(),
+        pooled.launches.clone(),
     );
     Fixture {
         _dir: dir,
         fake,
         tickets,
         driver,
+        pooled,
         took,
     }
 }
 
-/// What the two agents of an actor do at a boot, while a start is under
-/// way for it: each takes its part of the launch. The one of the sandbox
-/// container says where the workload starts. The generation of the launch.
-fn agents(tickets: &Tickets, name: &str, uid: &str) -> Option<String> {
-    let mut generation = None;
-    for (role, workdir) in [
-        (wire::Role::Sandbox, Some("/sandbox")),
-        (wire::Role::Supervisor, None),
-    ] {
-        let manifest = endpoint::part(tickets, (name, uid), role, workdir).ok()?;
-        generation = Some(manifest.generation);
+/// What the agent of an actor does at a boot, while a start is under way
+/// for it: it asks for its manifest, with a new key for its relay, and says
+/// where the workload starts. As the endpoint does for the first question
+/// of a boot, the pool gets the launch. The generation of the manifest.
+async fn agent(
+    launches: &Arc<Launches>,
+    tickets: &Tickets,
+    name: &str,
+    uid: &str,
+) -> Option<String> {
+    let key = client_key().1;
+    let Answer::First { launch, outcome } = tickets.ask(name, uid, "/sandbox", &key) else {
+        return None;
+    };
+    let launched = launches.launch(name, uid, &launch, "/sandbox", &key).await;
+    if let Err(text) = &launched {
+        tickets.report(name, uid, Some(&launch.generation), text.clone());
     }
+    let generation = launched.as_ref().ok().map(|m| m.generation.clone());
+    outcome.send_replace(Some(launched));
     generation
 }
 
@@ -188,12 +206,26 @@ impl Fixture {
         got.unwrap().into_inner().sandbox.unwrap()
     }
 
-    /// What the agents took since the last call.
+    /// The launch of the current boot of the sandbox.
+    fn launch(&self, id: &str) -> Launched {
+        self.driver.registry.launch(id).unwrap()
+    }
+
+    /// What the front gets for a new connection of the route of `launch`.
+    fn admits(&self, launch: &Launched) -> bool {
+        let admitted = self
+            .pooled
+            .launches
+            .admit(&launch.route, &launch.leaf_sha256);
+        admitted.is_ok()
+    }
+
+    /// What the agent took since the last call.
     fn take_took(&self) -> Vec<String> {
         std::mem::take(&mut self.took.lock().unwrap())
     }
 
-    /// The agents took one launch since the last call, for the generation
+    /// The agent took one launch since the last call, for the generation
     /// `of` of the gateway. The generation of the launch.
     fn took_one(&self, of: &str) -> String {
         let took = self.take_took();
@@ -209,13 +241,25 @@ impl Fixture {
     }
 }
 
-/// The generation of the part that the sandbox container's agent of the
-/// first actor of `id` gets now.
+/// The generation of the launch that the agent of the first actor of `id`
+/// gets now.
 fn generation_of(tickets: &Tickets, id: &str) -> Option<String> {
-    match tickets.ask(id, "uid-1", wire::Role::Sandbox, Some("/sandbox")) {
-        Answer::Part(manifest) => Some(manifest.generation),
+    match tickets.ask(id, "uid-1", "/sandbox", &client_key().1) {
+        Answer::First { launch, .. } => Some(launch.generation),
         Answer::NoTicket => None,
         other => panic!("{other:?}"),
+    }
+}
+
+/// What a hook of the fake reads of the launch of `s1` and of the pool: the
+/// state of the launch, and whether the pool stops the instance of `route`.
+fn seen_at(f: &Fixture, route: &str) -> impl Fn() -> (LaunchState, bool) + Send + 'static {
+    let (registry, supervision) = (f.driver.registry.clone(), f.pooled.supervision.clone());
+    let route = route.to_string();
+    move || {
+        let withdrawals = supervision.controller().pool_withdrawals();
+        let state = registry.launch("s1").unwrap().state;
+        (state, withdrawals.contains(&route))
     }
 }
 

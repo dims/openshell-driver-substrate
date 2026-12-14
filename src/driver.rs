@@ -24,9 +24,10 @@ use wire::SecretKey;
 
 use crate::conditions::actor_to_driver_sandbox;
 use crate::config::Config;
+use crate::launches::{Launches, Seen, Since, Stop};
 use crate::plan::{self, Launch};
 use crate::substrate::ActorWriter;
-use crate::tickets::Tickets;
+use crate::tickets::{NoStart, Tickets};
 use crate::{ateapi, lifecycle, registry, shape, watch};
 
 pub(crate) const DRIVER_NAME: &str = "substrate";
@@ -56,7 +57,7 @@ const ROOM_POLL: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 pub struct SubstrateComputeDriver {
     config: Arc<Config>,
-    /// The gateway the supervisors dial, put into every launch.
+    /// What each launch has of the gateway's host.
     gateway: Arc<plan::Gateway>,
     /// The driver's key. Each template names its public half and holds
     /// the keys of the agents, which are made from it.
@@ -65,8 +66,10 @@ pub struct SubstrateComputeDriver {
     /// The launch of each start under way, where the endpoint of the agents
     /// reads it.
     tickets: Arc<Tickets>,
-    /// The gateway's name for each sandbox.
+    /// The gateway's name for each sandbox, and the launch of its boot.
     registry: Arc<registry::Registry>,
+    /// The instance of each sandbox in the supervisor pool.
+    launches: Arc<Launches>,
     /// For the watch loops: the sandboxes `delete_sandbox` was asked to
     /// delete, and the platform events of a resume.
     notices: watch::Notices,
@@ -89,18 +92,17 @@ impl SubstrateComputeDriver {
         gateway: plan::Gateway,
         key: SecretKey,
         control: Arc<dyn ActorWriter>,
-        tickets: Arc<Tickets>,
-        registry: Arc<registry::Registry>,
-        notices: watch::Notices,
+        launches: Arc<Launches>,
     ) -> Self {
         Self {
             config: Arc::new(config),
             gateway: Arc::new(gateway),
             key,
             control,
-            tickets,
-            registry,
-            notices,
+            tickets: launches.tickets.clone(),
+            registry: launches.registry.clone(),
+            notices: launches.notices.clone(),
+            launches,
             closing: tokio::sync::watch::channel(false).0,
         }
     }
@@ -125,52 +127,92 @@ impl SubstrateComputeDriver {
     }
 
     /// The calls of `lifecycle::start` for the actor as `read` has it. The
-    /// agents of the actor get `launch` while the calls run: `ResumeActor`
-    /// boots the actor and returns when each agent runs a part, or when an
-    /// agent reported that a container has no child. A start with a report
+    /// agent of the actor gets `launch` at the boot of the resume: its
+    /// first question puts the instance of the sandbox into the supervisor
+    /// pool. `ResumeActor` returns when the agent runs the sandbox, or when
+    /// it reported that the container has no child. A start with a report
     /// fails and reverts the actor, which then holds no worker. A start
-    /// whose launch the agents did not take fails too. A failure carries
-    /// what an agent reported. The resume waits `room` for
-    /// a worker with room.
+    /// whose launch the agent did not take fails too. A failure carries
+    /// what the agent reported. The resume waits `room` for a worker with
+    /// room.
+    ///
+    /// A start that failed ends the launch of its own boot only, which has
+    /// the route of `launch`. After a resume that failed, one read of the
+    /// actor says if that boot is over (`Launches::start_failed`).
+    ///
+    /// The calls before the resume end the boot before this start. Its
+    /// launch is `stopping` before them, and the pool stops its instance
+    /// after them. `stop_ended` says what the launch is when one of them
+    /// fails.
+    ///
+    /// `seen` is `Launches::seen` from before `read`. A start gets no ticket
+    /// for `Since::Changed`. For `Since::Same`, `read` is no older than the
+    /// launch that the start ends or takes the place of. For `Since::Over`
+    /// that launch is `retired`, and `read` shows its actor with no boot.
     async fn start(
         &self,
         actor: &ateapi::ObjectRef,
         read: &ateapi::Actor,
+        seen: &Seen,
         launch: Launch,
         room: Duration,
     ) -> Result<(), Status> {
         let name = &actor.name;
-        let uid = read.metadata.as_ref().map_or("", |m| m.uid.as_str());
-        let start = self.tickets.put(name, uid, launch).ok_or_else(|| {
-            Status::aborted(format!("another start of actor {name} is under way"))
-        })?;
-        self.send(actor, read, lifecycle::start(state_of(read)), room)
-            .await
-            .map_err(|status| match self.tickets.failed(name, uid) {
+        let uid = uid_of(read);
+        let route = launch.route.clone();
+        let still = || self.launches.since(name, seen, read) != Since::Changed;
+        let start = self
+            .tickets
+            .put(name, uid, launch, still)
+            .map_err(|no| match no {
+                NoStart::Busy => {
+                    Status::aborted(format!("another start of actor {name} is under way"))
+                }
+                NoStart::Stale => launch_changed(name),
+            })?;
+        let state = state_of(read);
+        let calls = lifecycle::start(state);
+        let (before, resume) = calls.split_at(calls.len() - 1);
+        // A suspended actor has no boot. A resuming one goes on with its
+        // boot, and the launch of this start takes the place of its launch.
+        if !before.is_empty() || state == ateapi::ActorState::Suspended {
+            let stop = self.stopping(name, read, seen)?;
+            let ended = self.send_stop(&stop, actor, read, before).await;
+            self.stop_ended(stop, actor, ended, "a new start").await?;
+        }
+        start.arm();
+        let resumed = self.send(actor, read, resume, room).await;
+        if let Err(status) = resumed {
+            let after = self.read(actor).await;
+            self.launches
+                .start_failed(name, uid, &route, after.as_ref());
+            return Err(match self.tickets.failed(name, uid) {
                 Some(report) => Status::new(
                     status.code(),
                     format!("{}; an agent reported: {report}", status.message()),
                 ),
                 None => status,
-            })?;
-        if let Some(report) = self.tickets.failed(name, uid) {
-            return Err(Status::failed_precondition(
-                match self.revert(actor, uid).await {
-                    Ok(()) => format!(
-                        "actor {name} had no child in a container and is stopped again; an agent reported: {report}"
-                    ),
-                    Err(status) => format!(
-                        "actor {name} runs with no child in a container; an agent reported: {report}; RevertActor failed: {}",
-                        status.message()
-                    ),
-                },
-            ));
+            });
         }
-        // The resume was no boot, or the agents of the boot have the parts
+        if let Some(report) = self.tickets.failed(name, uid) {
+            let reverted = self.revert(actor, uid).await;
+            self.launches
+                .retire_launch(name, &route, "the start failed");
+            return Err(Status::failed_precondition(match reverted {
+                Ok(()) => format!(
+                    "actor {name} had no child in a container and is stopped again; an agent reported: {report}"
+                ),
+                Err(status) => format!(
+                    "actor {name} runs with no child in a container; an agent reported: {report}; RevertActor failed: {}",
+                    status.message()
+                ),
+            }));
+        }
+        // The resume was no boot, or the agent of the boot has the launch
         // of an earlier start.
         if !start.taken() {
             return Err(Status::unavailable(format!(
-                "actor {name} runs, and its agents did not take the launch of this start"
+                "actor {name} runs, and its agent did not take the launch of this start"
             )));
         }
         Ok(())
@@ -194,43 +236,137 @@ impl SubstrateComputeDriver {
             .await
     }
 
-    /// The calls of `lifecycle::stop`.
+    async fn read(&self, actor: &ateapi::ObjectRef) -> Result<ateapi::Actor, Status> {
+        self.control
+            .get_actor(ateapi::GetActorRequest {
+                actor: Some(actor.clone()),
+            })
+            .await
+    }
+
+    /// `Launches::stopping`, for a call that took `seen` before its read `read`
+    /// of the actor.
+    fn stopping(&self, actor: &str, read: &ateapi::Actor, seen: &Seen) -> Result<Stop, Status> {
+        let stop = self.launches.stopping(actor, read, seen);
+        stop.map_err(|e| registry_error(actor, &e))?
+            .ok_or_else(|| launch_changed(actor))
+    }
+
+    /// The calls of `lifecycle::stop` for the actor as `read` has it, for a
+    /// stop that took `seen` before its first read. No call for a suspended
+    /// actor whose boot is over (`Since::Over`): the actor is stopped, and
+    /// its launch is `retired`. That stop ends as stopped also when a start
+    /// of the actor is under way: a stop and a start that overlap need not
+    /// end `ABORTED`.
+    fn stop_calls(
+        &self,
+        actor: &str,
+        seen: &Seen,
+        read: &ateapi::Actor,
+    ) -> Result<&'static [lifecycle::Call], StopError> {
+        let state = state_of(read);
+        match self.launches.since(actor, seen, read) {
+            Since::Changed => Err(StopError::Changed),
+            Since::Over if state == ateapi::ActorState::Suspended => Ok(&[]),
+            Since::Over | Since::Same => Ok(lifecycle::stop(state)),
+        }
+    }
+
+    /// The calls of `stop_calls`, for the stop `stop` of the actor as
+    /// `read` has it. `seen` is the one of `stop`.
     ///
-    /// `ABORTED` means the actor is not the one the driver read, or another
-    /// operation holds it. The driver reads and decides one more time.
-    async fn checkpoint(&self, actor_name: String) -> Result<(), Status> {
-        let actor = ateapi::ObjectRef {
-            atespace: self.config.substrate.atespace.clone(),
-            name: actor_name,
-        };
-        match self.checkpoint_as_read(&actor).await {
-            Err(status) if status.code() == tonic::Code::Aborted => {
-                self.checkpoint_as_read(&actor).await
+    /// `ABORTED` from Substrate means the actor is not as the driver read
+    /// it, another operation holds it, or its checkpoint met a snapshot
+    /// conflict. The driver reads and decides one more time, for the boot
+    /// that the stop saw before its first read. No call goes to the actor
+    /// of the stop when that read shows a state in which Substrate stops
+    /// no actor: the actor can run again when the call comes.
+    async fn checkpoint(
+        &self,
+        actor: &ateapi::ObjectRef,
+        stop: &Stop,
+        read: &ateapi::Actor,
+        seen: &Seen,
+    ) -> Result<(), StopError> {
+        let calls = self.stop_calls(&actor.name, seen, read)?;
+        match self.send_stop(stop, actor, read, calls).await {
+            Err(StopError::Call(status)) if status.code() == tonic::Code::Aborted => {
+                let read = self.read(actor).await.map_err(StopError::Call)?;
+                let calls = self.stop_calls(&actor.name, seen, &read)?;
+                let state = state_of(&read);
+                if stop.actor_uid() == uid_of(&read) && lifecycle::stop_is_refused(state) {
+                    return Err(StopError::Refused(Box::new(read)));
+                }
+                self.send_stop(stop, actor, &read, calls).await
             }
             result => result,
         }
     }
 
-    async fn checkpoint_as_read(&self, actor: &ateapi::ObjectRef) -> Result<(), Status> {
-        let read = self
-            .control
-            .get_actor(ateapi::GetActorRequest {
-                actor: Some(actor.clone()),
-            })
-            .await?;
-        let state = state_of(&read);
-        if lifecycle::stop_is_refused(state) {
-            return Err(stop_refused(&actor.name, state));
+    /// Sends `calls`, which end the boot of `stop`, for the actor as `read`
+    /// has it. No call goes to another actor than the one of `stop`.
+    async fn send_stop(
+        &self,
+        stop: &Stop,
+        actor: &ateapi::ObjectRef,
+        read: &ateapi::Actor,
+        calls: &[lifecycle::Call],
+    ) -> Result<(), StopError> {
+        if !calls.is_empty() && stop.actor_uid() != uid_of(read) {
+            return Err(StopError::LaterActor);
         }
-        self.send(actor, &read, lifecycle::stop(state), Duration::ZERO)
-            .await
+        let sent = self.send(actor, read, calls, Duration::ZERO).await;
+        sent.map_err(StopError::Call)
+    }
+
+    /// The calls of `stop` ended with `ended`. The pool stops the instance
+    /// of a boot that is over: `why`, or the name has a later actor, which
+    /// a read showed. After a call or a read that failed, one more read of
+    /// the actor says what the launch of the boot is now: `Stop::failed`.
+    /// `StopError::Refused` has that read. `StopError::Changed` changes no
+    /// record.
+    async fn stop_ended(
+        &self,
+        stop: Stop,
+        actor: &ateapi::ObjectRef,
+        ended: Result<(), StopError>,
+        why: &str,
+    ) -> Result<(), Status> {
+        match ended {
+            Ok(()) => {
+                stop.stopped(why);
+                Ok(())
+            }
+            Err(StopError::LaterActor) => {
+                stop.stopped("the name has a later actor");
+                Err(Status::aborted(format!(
+                    "the name {} has a later actor",
+                    actor.name
+                )))
+            }
+            Err(StopError::Call(status)) => {
+                if stop.has_launch() {
+                    let read = self.read(actor).await;
+                    stop.failed(read.as_ref(), status.message());
+                }
+                Err(status)
+            }
+            Err(StopError::Refused(read)) => {
+                let status = stop_refused(&actor.name, state_of(&read));
+                stop.failed(Ok(read.as_ref()), status.message());
+                Err(status)
+            }
+            Err(StopError::Changed) => Err(launch_changed(&actor.name)),
+        }
     }
 
     /// Send `calls` for the actor as `read` has it. Each call names the uid
-    /// of the read, so it cannot reach a later actor of the name. A revert
-    /// names the version too: RevertActor on an actor that runs again
-    /// discards its state. A suspend ends with the snapshot in durable
-    /// storage. A resume waits `room` for a worker with room.
+    /// of the read, so it cannot reach a later actor of the name. A suspend
+    /// and a revert name the version too, and Substrate refuses one for an
+    /// actor that changed after the read: SuspendActor would end a later
+    /// boot, and RevertActor on an actor that runs again discards its
+    /// state. A suspend ends with the snapshot in durable storage. A resume
+    /// waits `room` for a worker with room.
     async fn send(
         &self,
         actor: &ateapi::ObjectRef,
@@ -248,8 +384,8 @@ impl SubstrateComputeDriver {
                             actor: Some(actor.clone()),
                             options: Some(ateapi::SuspendOptions {
                                 mode: ateapi::DurabilityMode::Synchronous as i32,
+                                version: metadata.version,
                                 uid: metadata.uid.clone(),
-                                ..Default::default()
                             }),
                         })
                         .await?;
@@ -380,7 +516,8 @@ impl SubstrateComputeDriver {
 
     /// Drop the registry entries of actors that no longer exist: a delete
     /// the driver did not see through, or a cluster rebuilt under the same
-    /// state directory. The number of actors dropped.
+    /// state directory. The pool stops the instance of each. The number of
+    /// actors dropped.
     pub async fn reap_orphans(&self) -> Result<usize, Status> {
         let live: HashSet<String> =
             watch::driver_actors(&*self.control, &self.config.substrate.atespace)
@@ -392,7 +529,33 @@ impl SubstrateComputeDriver {
             .registry
             .sweep(&live)
             .map_err(|e| Status::internal(format!("reaping registry entries: {e}")))?;
+        for (_, launch) in &orphans {
+            let live = launch
+                .as_ref()
+                .filter(|launch| launch.state != registry::LaunchState::Retired);
+            if let Some(launch) = live {
+                self.launches.withdraw(&launch.route, "the actor is gone");
+            }
+        }
         Ok(orphans.len())
+    }
+
+    /// What the driver does with its records when it starts. The pool gets
+    /// the withdrawal of each `retired` route before `reap_orphans` removes
+    /// a record, and `Launches::recover` is for the launches that stay.
+    pub async fn recover(&self) {
+        self.launches.withdraw_retired();
+        match self.reap_orphans().await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(
+                count = n,
+                "removed the state of actors that no longer exist"
+            ),
+            Err(status) => {
+                tracing::warn!(%status, "could not check the state directory against Substrate; keeping it");
+            }
+        }
+        self.launches.recover();
     }
 }
 
@@ -408,6 +571,34 @@ fn registry_error(actor: &str, e: &std::io::Error) -> Status {
 
 fn state_of(actor: &ateapi::Actor) -> ateapi::ActorState {
     actor.status.as_ref().map(|s| s.state()).unwrap_or_default()
+}
+
+fn uid_of(actor: &ateapi::Actor) -> &str {
+    actor.metadata.as_ref().map_or("", |m| m.uid.as_str())
+}
+
+/// Why the calls of a stop did not end the boot.
+enum StopError {
+    /// A read shows another actor under the name than the one of the
+    /// stop. No call went to it.
+    LaterActor,
+    /// A call or a read failed.
+    Call(Status),
+    /// The read after an `ABORTED` call shows the actor of the stop in a
+    /// state in which Substrate stops no actor. No call went to it.
+    Refused(Box<ateapi::Actor>),
+    /// A read shows that the boot is not the one that the stop saw
+    /// (`Since::Changed`). No call went to the actor after that read.
+    Changed,
+}
+
+/// The boot of `actor` is not the one that the call saw before its read
+/// (`Since::Changed`): from then on the call changes no record of the
+/// registry and sends no call.
+fn launch_changed(actor: &str) -> Status {
+    Status::aborted(format!(
+        "a launch of actor {actor} began or ended during this call"
+    ))
 }
 
 /// Substrate stops no actor in `state`: `lifecycle::stop_is_refused`.
@@ -462,16 +653,22 @@ impl ComputeDriver for SubstrateComputeDriver {
         request: Request<GetCapabilitiesRequest>,
     ) -> Result<Response<GetCapabilitiesResponse>, Status> {
         use openshell_core::extension_protocol::{
-            ExtensionFamily, extension_metadata, validate_gateway_metadata,
+            COMPUTE_LAUNCH_AUTHENTICATION, ExtensionFamily, extension_metadata,
+            validate_gateway_metadata,
         };
-        let extension = Some(extension_metadata(
+        let mut extension = extension_metadata(
             ExtensionFamily::Compute,
             "openshell-driver-substrate",
             env!("CARGO_PKG_VERSION"),
             // No suspend-resume: the gateway's resume starts a new
             // generation, which restarts the workload as a start does.
             [],
-        ));
+        );
+        // A create and a start need a launch that the gateway signed.
+        extension
+            .required_capabilities
+            .push(COMPUTE_LAUNCH_AUTHENTICATION.to_string());
+        let extension = Some(extension);
         validate_gateway_metadata(
             ExtensionFamily::Compute,
             "openshell-driver-substrate",
@@ -551,6 +748,7 @@ impl ComputeDriver for SubstrateComputeDriver {
                 &actor,
                 &self.registry.names(),
                 &self.tickets,
+                &self.registry,
             )),
         }))
     }
@@ -563,7 +761,7 @@ impl ComputeDriver for SubstrateComputeDriver {
         let names = self.registry.names();
         let sandboxes = actors
             .iter()
-            .map(|a| actor_to_driver_sandbox(a, &names, &self.tickets))
+            .map(|a| actor_to_driver_sandbox(a, &names, &self.tickets, &self.registry))
             .collect();
         Ok(Response::new(ListSandboxesResponse { sandboxes }))
     }
@@ -623,6 +821,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             Err(status) if status.code() == tonic::Code::AlreadyExists => {}
             Err(status) => return Err(status),
         }
+        let seen = self.launches.seen(&actor_name);
         // One read gives the template and the uid, so the resume is guarded
         // to the actor whose template was checked. An actor of another
         // template is somebody else's.
@@ -642,8 +841,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             )));
         }
         // Before the first resume: the egress caches a missing policy.
-        let of_sandbox = sandbox.spec.as_ref().and_then(|s| s.policy.as_ref());
-        let (rules, skipped) = shape::egress_rules(&self.config, of_sandbox);
+        let rules = shape::egress_rules(&self.config);
         let policy = |metadata| ateapi::EgressPolicy {
             metadata: Some(metadata),
             rules: rules.clone(),
@@ -678,19 +876,10 @@ impl ComputeDriver for SubstrateComputeDriver {
             }
             Err(status) => return Err(status),
         }
-        if !skipped.is_empty() {
-            let message = format!(
-                "the egress policy of the actor has no rule for: {}",
-                skipped.join(", ")
-            );
-            tracing::warn!(actor = actor_name, "{message}");
-            self.notices
-                .event(&actor_name, "Warning", "EgressSkipped", message);
-        }
         let launch = self.plan(&actor, &sandbox, &launch_authentication)?;
         // The gateway deletes a sandbox whose create failed, and a client
         // reads Substrate's text: no wait for room.
-        self.start(&actor_ref, &actor, launch, Duration::ZERO)
+        self.start(&actor_ref, &actor, &seen, launch, Duration::ZERO)
             .await?;
 
         Ok(Response::new(CreateSandboxResponse::default()))
@@ -702,8 +891,8 @@ impl ComputeDriver for SubstrateComputeDriver {
     ) -> Result<Response<StartSandboxResponse>, Status> {
         let req = request.into_inner();
         let actor_name = require_actor_name(&req.sandbox_id, &req.name)?;
-        // A start brings the credentials of a new generation, and the agents
-        // of the actor get them at its boot. Without the spec there is no
+        // A start brings the credentials of a new generation, and the
+        // instance of the boot gets them. Without the spec there is no
         // launch to plan.
         let sandbox = req.sandbox.as_ref().ok_or_else(|| {
             Status::failed_precondition("the gateway sent no sandbox with the start")
@@ -713,6 +902,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             atespace: self.config.substrate.atespace.clone(),
             name: actor_name.clone(),
         };
+        let seen = self.launches.seen(&actor_name);
         let read = self
             .control
             .get_actor(ateapi::GetActorRequest {
@@ -742,7 +932,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             .put(&actor_name, &sandbox.name)
             .map_err(|e| registry_error(&actor_name, &e))?;
         let launch = self.plan(&read, sandbox, &req.launch_authentication)?;
-        self.start(&actor_ref, &read, launch, START_ROOM_WAIT)
+        self.start(&actor_ref, &read, &seen, launch, START_ROOM_WAIT)
             .await?;
         Ok(Response::new(StartSandboxResponse::default()))
     }
@@ -753,7 +943,24 @@ impl ComputeDriver for SubstrateComputeDriver {
     ) -> Result<Response<StopSandboxResponse>, Status> {
         let req = request.into_inner();
         let actor_name = require_actor_name(&req.sandbox_id, &req.name)?;
-        self.checkpoint(actor_name).await?;
+        let actor = ateapi::ObjectRef {
+            atespace: self.config.substrate.atespace.clone(),
+            name: actor_name.clone(),
+        };
+        let seen = self.launches.seen(&actor_name);
+        // Before a record changes: a stop that Substrate refuses for the
+        // state of this read leaves the launch as it is.
+        let read = self.read(&actor).await?;
+        let state = state_of(&read);
+        if lifecycle::stop_is_refused(state) {
+            return Err(stop_refused(&actor_name, state));
+        }
+        // The front admits the route of the boot no more. The pool has the
+        // instance until the actor stopped: the sandbox ends with its
+        // supervisor there.
+        let stop = self.stopping(&actor_name, &read, &seen)?;
+        let ended = self.checkpoint(&actor, &stop, &read, &seen).await;
+        self.stop_ended(stop, &actor, ended, "stop").await?;
         Ok(Response::new(StopSandboxResponse {}))
     }
 
@@ -792,6 +999,9 @@ impl ComputeDriver for SubstrateComputeDriver {
             Err(status) if status.code() == tonic::Code::NotFound => false,
             Err(other) => return Err(other),
         };
+        // The record says which instance the pool stops, also with no
+        // start under way and for an actor that was gone already.
+        self.launches.retire(&actor_name, "delete");
         self.tickets.forget(&actor_name);
         self.registry
             .remove(&actor_name)
@@ -808,6 +1018,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             self.config.substrate.atespace.clone(),
             self.registry.clone(),
             self.tickets.clone(),
+            self.launches.clone(),
             // Here and not in the watch's task: a delete can end before the
             // task runs.
             self.notices.subscribe(),
@@ -870,6 +1081,7 @@ mod tests {
     use super::*;
     use crate::config::tests::example;
     use crate::fake;
+    use crate::launches::tests::pooled_with;
 
     /// A driver on an empty state directory and a fake Substrate; the
     /// directory lives as long as it.
@@ -877,6 +1089,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let registry = registry::Registry::open(dir.path().join("sandboxes")).unwrap();
         let control = Arc::new(fake::FakeControl::default());
+        let pooled = pooled_with(
+            Arc::new(registry),
+            Arc::default(),
+            watch::Notices::default(),
+        );
         (
             dir,
             SubstrateComputeDriver::new(
@@ -884,9 +1101,7 @@ mod tests {
                 plan::Gateway::default(),
                 shape::tests::key(),
                 control,
-                Arc::default(),
-                Arc::new(registry),
-                watch::Notices::default(),
+                pooled.launches,
             ),
         )
     }
@@ -909,7 +1124,9 @@ mod tests {
 
     #[tokio::test]
     async fn capabilities_name_the_driver_its_extension_and_the_default_image() {
-        use openshell_core::extension_protocol::{ExtensionFamily, gateway_metadata};
+        use openshell_core::extension_protocol::{
+            COMPUTE_LAUNCH_AUTHENTICATION, ExtensionFamily, gateway_metadata,
+        };
         let capabilities = async |config: Config| {
             let (_dir, driver) = driver(config);
             driver
@@ -923,9 +1140,12 @@ mod tests {
         let config = example();
         let caps = capabilities(config.clone()).await;
         assert_eq!(caps.driver_name, "substrate");
+        let contract = ExtensionFamily::Compute.contract_capability();
+        let extension = caps.extension.unwrap();
+        assert_eq!(extension.supported_capabilities, [contract.as_str()]);
         assert_eq!(
-            caps.extension.unwrap().supported_capabilities,
-            [ExtensionFamily::Compute.contract_capability()]
+            extension.required_capabilities,
+            [contract.as_str(), COMPUTE_LAUNCH_AUTHENTICATION]
         );
         assert!(caps.resource_capabilities.is_some());
         assert!(caps.resource_admission_policy.starts_with("v1:"));
@@ -934,5 +1154,19 @@ mod tests {
         let mut no_default = config;
         no_default.images.default = None;
         assert_eq!(capabilities(no_default).await.default_image, "");
+
+        // A gateway that signs no launch does not get the driver.
+        let mut gateway = gateway_metadata(ExtensionFamily::Compute);
+        gateway
+            .supported_capabilities
+            .retain(|capability| capability != COMPUTE_LAUNCH_AUTHENTICATION);
+        let (_dir, driver) = driver(example());
+        let refused = driver
+            .get_capabilities(Request::new(GetCapabilitiesRequest {
+                gateway: Some(gateway),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     }
 }

@@ -28,6 +28,36 @@ async fn delete_removes_the_actor_and_the_report() {
 }
 
 #[tokio::test]
+async fn delete_ends_the_instance_of_a_sandbox_that_runs_and_of_an_actor_that_is_gone() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.create("s2").await.unwrap();
+    let (first, second) = (f.launch("s1"), f.launch("s2"));
+    let withdrawn = |launch: &Launched| f.pooled.withdrawn(&launch.route);
+    assert!(!withdrawn(&first) && !withdrawn(&second));
+
+    // No start is under way, and the instance has its record only.
+    assert!(f.delete("s1").await.unwrap());
+    assert!(withdrawn(&first) && !withdrawn(&second));
+    assert!(!f.admits(&first));
+
+    // s2 goes away with no delete through the driver.
+    let request = ateapi::DeleteActorRequest {
+        actor: Some(ateapi::ObjectRef {
+            atespace: config().substrate.atespace,
+            name: "s2".to_string(),
+        }),
+        options: None,
+    };
+    substrate::ActorWriter::delete_actor(&*f.fake, request)
+        .await
+        .unwrap();
+    assert!(!f.delete("s2").await.unwrap());
+    assert!(withdrawn(&second));
+    assert!(!f.driver.registry.holds("s2"));
+}
+
+#[tokio::test]
 async fn a_failed_delete_names_the_sandbox_to_the_watch_loops_and_keeps_its_entry() {
     let f = fixture();
     f.create("s1").await.unwrap();
@@ -38,4 +68,7 @@ async fn a_failed_delete_names_the_sandbox_to_the_watch_loops_and_keeps_its_entr
     assert_eq!(err.code(), Code::Unavailable);
     assert!(matches!(notices.try_recv(), Ok(Notice::Deleting(id)) if id == "s1"));
     assert!(f.driver.registry.holds("s1"));
+    // The sandbox runs as before the delete.
+    let launch = f.launch("s1");
+    assert!(f.admits(&launch) && !f.pooled.withdrawn(&launch.route));
 }

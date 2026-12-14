@@ -3573,12 +3573,12 @@ name = "openshell-driver-substrate"
 version = "0.1.0"
 dependencies = [
  "axum",
- "clap",
  "jsonwebtoken",
  "openshell-core",
  "openshell-isolation-interface",
  "openshell-sandbox-backend",
  "openshell-substrate-wire",
+ "openshell-supervisor-control",
  "prost",
  "prost-types",
  "protoc-bin-vendored",
@@ -3596,9 +3596,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
- "tonic-reflection",
  "tracing",
- "tracing-subscriber",
  "x509-parser 0.18.1",
 ]
 

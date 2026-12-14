@@ -1,22 +1,22 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! What the driver holds for the agents of each actor: the launch of a
-//! start that is under way, and why a container has no child. All of it is
-//! in memory. A start has an end, so a ticket needs no clock: the driver
-//! puts it before the calls of the start, and it ends when they return or
-//! the start is cancelled. An actor has one start at a time.
+//! What the driver holds for the agent of each actor: the launch of a start
+//! that is under way, and why the container has no child. All of it is in
+//! memory. A start has an end, so a ticket needs no clock: the driver puts
+//! it before the calls of the start, and it ends when they return or the
+//! start is cancelled. An actor has one start at a time.
 //!
-//! The supervisor's part names the directory that the workload starts in.
-//! Only the sandbox container has it, so its agent says it with its
-//! question, and the supervisor's agent gets no part before that.
+//! The first question of a boot takes the launch of the ticket and names
+//! the directory that the workload starts in and the key of the agent's TLS
+//! client. The ticket keeps both, and each question of the boot gets the
+//! result of that one launch.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use tokio::sync::Notify;
-use tokio::sync::futures::Notified;
-use wire::{Manifest, Role};
+use tokio::sync::watch;
+use wire::Manifest;
 
 use crate::plan::Launch;
 
@@ -24,8 +24,6 @@ use crate::plan::Launch;
 pub struct Tickets {
     /// By actor name.
     actors: Mutex<HashMap<String, Actor>>,
-    /// An agent said something that changes the answer to `Answer::Wait`.
-    changed: Notify,
 }
 
 struct Actor {
@@ -38,12 +36,22 @@ struct Actor {
 
 struct Ticket {
     launch: Launch,
-    /// Where the workload starts, from the agent of the sandbox container.
-    workdir: Option<String>,
-    /// The driver handed the part of this container out.
-    supervisor: bool,
-    sandbox: bool,
+    /// The boot of the start is the next one of the actor: the calls of
+    /// the start that end the boot before it returned.
+    armed: bool,
+    boot: Option<Boot>,
 }
+
+/// What the first question of a boot named, and the launch that it began.
+struct Boot {
+    workdir: String,
+    tls_spki: String,
+    outcome: watch::Receiver<Outcome>,
+}
+
+/// The manifest of a boot, or why it has none. Nothing while the launch of
+/// the boot is under way.
+pub type Outcome = Option<Result<Manifest, String>>;
 
 /// A start under way. Its ticket ends at the drop.
 #[must_use]
@@ -54,12 +62,25 @@ pub struct Start<'a> {
 }
 
 impl Start<'_> {
-    /// The driver handed out both parts of the launch. An agent runs the
-    /// part that it got last.
+    /// The next boot of the actor is the one of this start: its agent gets
+    /// the launch from now on.
+    pub fn arm(&self) {
+        let mut actors = self.tickets.lock();
+        let ticket = actors.get_mut(&self.name).and_then(|a| a.ticket.as_mut());
+        if let Some(ticket) = ticket.filter(|t| t.launch.generation == self.generation) {
+            ticket.armed = true;
+        }
+    }
+
+    /// The agent of the boot asked, and the launch of this start has its
+    /// manifest.
     pub fn taken(&self) -> bool {
         let actors = self.tickets.lock();
         let ticket = actors.get(&self.name).and_then(|a| a.ticket.as_ref());
-        ticket.is_some_and(|t| t.launch.generation == self.generation && t.supervisor && t.sandbox)
+        ticket
+            .filter(|ticket| ticket.launch.generation == self.generation)
+            .and_then(|ticket| ticket.boot.as_ref())
+            .is_some_and(|boot| matches!(*boot.outcome.borrow(), Some(Ok(_))))
     }
 }
 
@@ -72,6 +93,16 @@ impl Drop for Start<'_> {
                 .take_if(|ticket| ticket.launch.generation == self.generation);
         }
     }
+}
+
+/// Why a start got no ticket.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NoStart {
+    /// Another start of the actor is under way: its agent would get the
+    /// launches of two starts.
+    Busy,
+    /// What the start read of the actor is true no more.
+    Stale,
 }
 
 /// What the driver did with a report of an agent.
@@ -87,23 +118,28 @@ pub enum Reported {
     OtherActor,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub enum Answer {
-    /// The part of the container.
-    Part(Manifest),
-    /// The part of the container, which went out before in this start: the
-    /// agent waits with it and asks again, the first reply did not come to
-    /// the agent, or another one asked for it.
-    Again(Manifest),
-    /// The agent of the sandbox container did not say yet where the
-    /// workload starts, and the supervisor's part names it.
-    Wait,
-    /// No start of the actor is under way.
+    /// The first question of the boot: the one that asks begins the launch
+    /// and sends its result.
+    First {
+        launch: Box<Launch>,
+        outcome: watch::Sender<Outcome>,
+    },
+    /// A later question of the boot, with the same directory and key: the
+    /// result of the launch of the first one comes here.
+    Known(watch::Receiver<Outcome>),
+    /// No start of the actor is under way, or the boot of the start did
+    /// not begin yet.
     NoTicket,
     /// The token is of another actor of the name.
     OtherActor,
     Refused(&'static str),
 }
+
+pub(crate) const NO_CHILD: &str = "a container of this start has no child";
+pub(crate) const OTHER_QUESTION: &str =
+    "the first question of this boot named another working directory or key";
 
 impl Tickets {
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Actor>> {
@@ -111,12 +147,23 @@ impl Tickets {
     }
 
     /// A start of the actor is under way with `launch`, until the drop of
-    /// what this returns. None while another start of the actor is under
-    /// way: its agents would get the parts of two launches.
-    pub fn put(&self, name: &str, uid: &str, launch: Launch) -> Option<Start<'_>> {
+    /// what this returns. `still` says that what the start read of the
+    /// actor is true still. It runs with the lock of the tickets, as the
+    /// change of `while_held`. A start that gets no ticket changes nothing
+    /// here: the report of the actor stays.
+    pub fn put(
+        &self,
+        name: &str,
+        uid: &str,
+        launch: Launch,
+        still: impl FnOnce() -> bool,
+    ) -> Result<Start<'_>, NoStart> {
         let mut actors = self.lock();
         if actors.get(name).is_some_and(|actor| actor.ticket.is_some()) {
-            return None;
+            return Err(NoStart::Busy);
+        }
+        if !still() {
+            return Err(NoStart::Stale);
         }
         let start = Start {
             tickets: self,
@@ -127,14 +174,13 @@ impl Tickets {
             uid: uid.to_string(),
             ticket: Some(Ticket {
                 launch,
-                workdir: None,
-                supervisor: false,
-                sandbox: false,
+                armed: false,
+                boot: None,
             }),
             failed: None,
         };
         actors.insert(name.to_string(), actor);
-        Some(start)
+        Ok(start)
     }
 
     /// The actor is deleted.
@@ -142,15 +188,10 @@ impl Tickets {
         self.lock().remove(name);
     }
 
-    /// Ends when an agent says something that changes the answer to
-    /// `Answer::Wait`, from the call on.
-    pub fn changed(&self) -> Notified<'_> {
-        self.changed.notified()
-    }
-
-    /// The answer to the agent of `role`, which asks for its part. The one
-    /// of the sandbox container says that the workload starts in `workdir`.
-    pub fn ask(&self, name: &str, uid: &str, role: Role, workdir: Option<&str>) -> Answer {
+    /// The answer to the agent of the actor, which asks for its manifest.
+    /// Its workload starts in `workdir`, and `tls_spki` names the key of its
+    /// TLS client.
+    pub fn ask(&self, name: &str, uid: &str, workdir: &str, tls_spki: &str) -> Answer {
         let mut actors = self.lock();
         let Some(actor) = actors.get_mut(name) else {
             return Answer::NoTicket;
@@ -158,34 +199,58 @@ impl Tickets {
         if actor.uid != uid {
             return Answer::OtherActor;
         }
-        let Some(ticket) = &mut actor.ticket else {
+        let Some(ticket) = actor.ticket.as_mut().filter(|ticket| ticket.armed) else {
             return Answer::NoTicket;
         };
         // One start is one try: its tokens are in a process that ended.
         if actor.failed.is_some() {
-            return Answer::Refused("a container of this start has no child");
+            return Answer::Refused(NO_CHILD);
         }
-        let (given, manifest) = match role {
-            Role::Supervisor => match &ticket.workdir {
-                Some(workdir) => (
-                    &mut ticket.supervisor,
-                    ticket.launch.supervisor_part(workdir),
-                ),
-                None => return Answer::Wait,
-            },
-            Role::Sandbox => {
-                if let Some(workdir) = workdir {
-                    // A boot has one such directory.
-                    ticket.workdir.get_or_insert_with(|| workdir.to_string());
-                    self.changed.notify_waiters();
-                }
-                (&mut ticket.sandbox, ticket.launch.sandbox.clone())
+        match &ticket.boot {
+            Some(boot) if boot.workdir == workdir && boot.tls_spki == tls_spki => {
+                Answer::Known(boot.outcome.clone())
             }
-        };
-        if std::mem::replace(given, true) {
-            return Answer::Again(manifest);
+            Some(_) => Answer::Refused(OTHER_QUESTION),
+            None => {
+                let (sender, outcome) = watch::channel(None);
+                ticket.boot = Some(Boot {
+                    workdir: workdir.to_string(),
+                    tls_spki: tls_spki.to_string(),
+                    outcome,
+                });
+                Answer::First {
+                    launch: Box::new(ticket.launch.clone()),
+                    outcome: sender,
+                }
+            }
         }
-        Answer::Part(manifest)
+    }
+
+    /// Runs `change` while the start of the actor `(name, uid)` with the
+    /// launch `generation` is under way, and no agent reported a container
+    /// with no child: no start of the actor begins or ends during it.
+    /// Nothing, and no run, at any other time.
+    ///
+    /// `change` runs with the lock of the tickets. `Launches::launch` writes
+    /// the registry in it, and withdraws a route, which takes the locks of
+    /// the controller of the supervisor pool. The lock of the tickets is
+    /// the first of them: no call of the registry or of that controller
+    /// asks the tickets.
+    pub fn while_held<T>(
+        &self,
+        name: &str,
+        uid: &str,
+        generation: &str,
+        change: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let actors = self.lock();
+        let held = actors.get(name).is_some_and(|actor| {
+            let ticket = actor.ticket.as_ref();
+            actor.uid == uid
+                && actor.failed.is_none()
+                && ticket.is_some_and(|ticket| ticket.launch.generation == generation)
+        });
+        held.then(change)
     }
 
     /// A container of the actor has no child: the one of generation `about`
@@ -210,7 +275,6 @@ impl Tickets {
             return Reported::Known;
         }
         actor.failed = Some(text);
-        self.changed.notify_waiters();
         Reported::First
     }
 
@@ -229,6 +293,7 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::plan::tests::launch_of;
 
     pub(crate) fn manifest(generation: &str, program: &str) -> Manifest {
         Manifest {
@@ -241,173 +306,195 @@ pub(crate) mod tests {
         }
     }
 
+    /// A launch of the sandbox `a` for the gateway's generation.
     pub(crate) fn launch(generation: &str) -> Launch {
-        Launch {
-            generation: generation.to_string(),
-            supervisor: manifest(generation, "supervisor"),
-            sandbox: manifest(generation, "sandbox"),
-        }
+        launch_of("a", generation)
     }
 
-    /// The part of a container of `launch(generation)`. The supervisor's
-    /// names the directory `/app`.
-    fn part_of(generation: &str, role: Role) -> Manifest {
-        match role {
-            Role::Supervisor => launch(generation).supervisor_part("/app"),
-            Role::Sandbox => manifest(generation, "sandbox"),
-        }
-    }
-
-    fn part(generation: &str, role: Role) -> Answer {
-        Answer::Part(part_of(generation, role))
-    }
-
-    fn again(generation: &str, role: Role) -> Answer {
-        Answer::Again(part_of(generation, role))
-    }
-
-    const SUPERVISOR: Role = Role::Supervisor;
-    const SANDBOX: Role = Role::Sandbox;
+    const SPKI: &str = "the key of a TLS client";
 
     impl Tickets {
-        /// The question of the agent of `role` in the actor `a` of uid
-        /// `uid`. The workload of the sandbox container starts in `/app`.
-        fn asks(&self, uid: &str, role: Role) -> Answer {
-            let workdir = (role == SANDBOX).then_some("/app");
-            self.ask("a", uid, role, workdir)
+        /// The question of the agent of the actor `a` of uid `uid`. Its
+        /// workload starts in `/app`.
+        fn asks(&self, uid: &str) -> Answer {
+            self.ask("a", uid, "/app", SPKI)
+        }
+
+        /// `while_held` runs a change for the start.
+        fn holds(&self, name: &str, uid: &str, generation: &str) -> bool {
+            self.while_held(name, uid, generation, || ()).is_some()
+        }
+    }
+
+    /// The generation of the launch of a first question, and where its
+    /// result goes.
+    fn first(answer: Answer) -> (String, watch::Sender<Outcome>) {
+        match answer {
+            Answer::First { launch, outcome } => (launch.generation, outcome),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn known(answer: Answer) -> Outcome {
+        match answer {
+            Answer::Known(outcome) => outcome.borrow().clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn refused(answer: Answer) -> &'static str {
+        match answer {
+            Answer::Refused(why) => why,
+            other => panic!("{other:?}"),
         }
     }
 
     #[test]
-    fn a_start_is_taken_when_both_parts_of_its_launch_went_out() {
+    fn a_start_is_taken_when_the_launch_of_its_boot_has_a_manifest() {
         let tickets = Tickets::default();
-        let start = tickets.put("a", "u1", launch("g2")).unwrap();
-        let ask = |role| tickets.asks("u1", role);
+        let launch = launch("g2");
+        let generation = launch.generation.clone();
+        let start = tickets.put("a", "u1", launch, || true).unwrap();
+        // The boot before the one of this start can ask still.
+        assert!(matches!(tickets.asks("u1"), Answer::NoTicket));
+        start.arm();
 
-        assert_eq!(ask(SANDBOX), part("g2", SANDBOX));
+        let (took, outcome) = first(tickets.asks("u1"));
+        assert_eq!(took, generation);
         assert!(!start.taken());
-        assert_eq!(ask(SUPERVISOR), part("g2", SUPERVISOR));
+        assert!(tickets.holds("a", "u1", &generation));
+        // The launch is under way: a question of the boot waits for it.
+        assert_eq!(known(tickets.asks("u1")), None);
+        let part = manifest(&generation, "sandbox");
+        outcome.send_replace(Some(Ok(part.clone())));
         assert!(start.taken());
-        // The first reply was lost.
-        assert_eq!(ask(SUPERVISOR), again("g2", SUPERVISOR));
-        assert_eq!(ask(SANDBOX), again("g2", SANDBOX));
+        // The first reply was lost: the same manifest again.
+        assert_eq!(known(tickets.asks("u1")), Some(Ok(part.clone())));
+        assert_eq!(known(tickets.asks("u1")), Some(Ok(part)));
 
         // No second start of the actor while this one is under way.
-        assert!(tickets.put("a", "u1", launch("g3")).is_none());
+        let second = tickets.put("a", "u1", self::launch("g3"), || true);
+        assert_eq!(second.err(), Some(NoStart::Busy));
         assert!(start.taken());
         drop(start);
-        // The next start of the actor: its own parts.
-        let later = tickets.put("a", "u1", launch("g3")).unwrap();
-        assert_eq!(ask(SANDBOX), part("g3", SANDBOX));
+        assert!(!tickets.holds("a", "u1", &generation));
+        // The next start of the actor: its own launch.
+        let later = tickets.put("a", "u1", self::launch("g3"), || true).unwrap();
+        later.arm();
+        let (took, _outcome) = first(tickets.asks("u1"));
+        assert!(took.starts_with("g3-"), "{took}");
         assert!(!later.taken());
-        assert_eq!(ask(SUPERVISOR), part("g3", SUPERVISOR));
-        assert!(later.taken());
     }
 
-    #[tokio::test]
-    async fn the_part_of_the_supervisor_waits_for_the_directory_of_the_sandbox_container() {
+    #[test]
+    fn a_boot_has_one_directory_and_one_key() {
         let tickets = Tickets::default();
-        let start = tickets.put("a", "u1", launch("g1")).unwrap();
-        let changed = tickets.changed();
-        assert_eq!(tickets.asks("u1", SUPERVISOR), Answer::Wait);
+        let start = tickets.put("a", "u1", launch("g1"), || true).unwrap();
+        start.arm();
+        let (_, outcome) = first(tickets.asks("u1"));
+        for (workdir, tls_spki) in [("/other", SPKI), ("/app", "another key")] {
+            let answer = tickets.ask("a", "u1", workdir, tls_spki);
+            assert_eq!(refused(answer), OTHER_QUESTION);
+        }
+        // The launch of the first question goes on.
+        assert_eq!(known(tickets.asks("u1")), None);
+        // A launch with no manifest is no taken start.
+        outcome.send_replace(Some(Err("no pool".to_string())));
         assert!(!start.taken());
+        assert_eq!(known(tickets.asks("u1")), Some(Err("no pool".to_string())));
 
-        assert_eq!(tickets.asks("u1", SANDBOX), part("g1", SANDBOX));
-        // The one that waits asks again now.
-        changed.await;
-        assert_eq!(tickets.asks("u1", SUPERVISOR), part("g1", SUPERVISOR));
-        assert!(start.taken());
-        // A boot has one directory: a later one changes nothing.
-        let other = tickets.ask("a", "u1", SANDBOX, Some("/other"));
-        assert_eq!(other, again("g1", SANDBOX));
-        assert_eq!(tickets.asks("u1", SUPERVISOR), again("g1", SUPERVISOR));
-
-        // The directory goes with its start.
+        // The directory and the key go with their start.
         drop(start);
-        let _later = tickets.put("a", "u1", launch("g2")).unwrap();
-        assert_eq!(tickets.asks("u1", SUPERVISOR), Answer::Wait);
-        // A report ends the wait too.
-        let changed = tickets.changed();
-        let reported = tickets.report("a", "u1", None, "not root".to_string());
-        assert_eq!(reported, Reported::First);
-        changed.await;
-        assert_eq!(
-            tickets.asks("u1", SUPERVISOR),
-            Answer::Refused("a container of this start has no child")
-        );
+        let later = tickets.put("a", "u1", launch("g2"), || true).unwrap();
+        later.arm();
+        first(tickets.ask("a", "u1", "/app", "another key"));
     }
 
     #[test]
     fn the_end_of_a_start_leaves_the_ticket_of_a_later_actor_of_the_name() {
         let tickets = Tickets::default();
-        let first = tickets.put("a", "u1", launch("g1")).unwrap();
+        let first_start = tickets.put("a", "u1", launch("g1"), || true).unwrap();
         tickets.forget("a");
-        let later = tickets.put("a", "u2", launch("g2")).unwrap();
-        drop(first);
+        let later = tickets.put("a", "u2", launch("g2"), || true).unwrap();
+        later.arm();
+        // The first start arms and ends: the ticket of the later actor stays.
+        first_start.arm();
+        drop(first_start);
         assert!(!later.taken());
-        assert_eq!(tickets.asks("u2", SANDBOX), part("g2", SANDBOX));
+        let (took, _outcome) = first(tickets.asks("u2"));
+        assert!(took.starts_with("g2-"), "{took}");
     }
 
     #[test]
-    fn a_start_with_a_failed_container_gives_no_part() {
+    fn a_start_with_a_failed_container_gives_no_launch() {
         let tickets = Tickets::default();
-        let first = tickets.put("a", "u1", launch("g1")).unwrap();
+        let start = tickets.put("a", "u1", launch("g1"), || true).unwrap();
+        start.arm();
         assert_eq!(tickets.failed("a", "u1"), None);
         let report = |about, text: &str| tickets.report("a", "u1", about, text.to_string());
-        let refused = Answer::Refused("a container of this start has no child");
-        assert_eq!(report(Some("g1"), "the child ended"), Reported::First);
-        assert_eq!(report(Some("g1"), "a later text"), Reported::Known);
+        assert_eq!(report(Some("g1"), "the child ended"), Reported::Known);
+        let (generation, _outcome) = first(tickets.asks("u1"));
+        assert_eq!(
+            report(Some(&generation), "the child ended"),
+            Reported::First
+        );
+        assert_eq!(report(Some(&generation), "a later text"), Reported::Known);
         assert_eq!(tickets.failed("a", "u1").unwrap(), "the child ended");
-        assert_eq!(tickets.asks("u1", SANDBOX), refused);
+        assert_eq!(refused(tickets.asks("u1")), NO_CHILD);
+        assert!(!tickets.holds("a", "u1", &generation));
 
-        drop(first);
-        let _second = tickets.put("a", "u1", launch("g2")).unwrap();
+        drop(start);
+        let second = tickets.put("a", "u1", launch("g2"), || true).unwrap();
+        second.arm();
         assert_eq!(tickets.failed("a", "u1"), None);
         // The agent of the boot of g1 says again that its child ended.
-        assert_eq!(report(Some("g1"), "the child ended"), Reported::Known);
+        assert_eq!(
+            report(Some(&generation), "the child ended"),
+            Reported::Known
+        );
         assert_eq!(tickets.failed("a", "u1"), None);
-        assert_eq!(tickets.asks("u1", SANDBOX), part("g2", SANDBOX));
         // A container that can start no child.
         assert_eq!(report(None, "not root"), Reported::First);
         assert_eq!(tickets.failed("a", "u1").unwrap(), "not root");
-        assert_eq!(tickets.asks("u1", SANDBOX), refused);
+        assert_eq!(refused(tickets.asks("u1")), NO_CHILD);
     }
 
     #[test]
     fn a_token_of_another_actor_of_the_name_gets_nothing() {
         let tickets = Tickets::default();
-        let start = tickets.put("a", "u2", launch("g1")).unwrap();
-        assert_eq!(tickets.asks("u1", SANDBOX), Answer::OtherActor);
-        // Its directory is not the one of this actor.
-        assert_eq!(tickets.asks("u2", SUPERVISOR), Answer::Wait);
+        let launch = launch("g1");
+        let generation = launch.generation.clone();
+        let start = tickets.put("a", "u2", launch, || true).unwrap();
+        start.arm();
+        assert!(matches!(tickets.asks("u1"), Answer::OtherActor));
+        assert!(!tickets.holds("a", "u1", &generation));
+        assert!(tickets.holds("a", "u2", &generation));
         let report = |uid, text: &str| tickets.report("a", uid, None, text.to_string());
         assert_eq!(report("u1", "the child ended"), Reported::OtherActor);
         assert_eq!(tickets.failed("a", "u2"), None);
         assert_eq!(tickets.failed("a", "u1"), None);
+        // The question of the other actor took nothing.
+        first(tickets.asks("u2"));
         assert_eq!(report("u2", "no child"), Reported::First);
         assert_eq!(tickets.failed("a", "u1"), None);
-        drop(start);
-        let _again = tickets.put("a", "u2", launch("g1")).unwrap();
-        // A new start: the actor of the token gets its part.
-        assert_eq!(tickets.asks("u2", SANDBOX), part("g1", SANDBOX));
     }
 
     #[test]
     fn a_ticket_is_there_from_the_put_to_the_end_of_its_start() {
         let tickets = Tickets::default();
-        let ask = || tickets.asks("u1", SANDBOX);
-        assert_eq!(ask(), Answer::NoTicket);
+        assert!(matches!(tickets.asks("u1"), Answer::NoTicket));
 
-        let start = tickets.put("a", "u1", launch("g2")).unwrap();
-        assert_eq!(ask(), part("g2", SANDBOX));
+        let start = tickets.put("a", "u1", launch("g2"), || true).unwrap();
+        start.arm();
+        first(tickets.asks("u1"));
         drop(start);
-        assert_eq!(ask(), Answer::NoTicket);
+        assert!(matches!(tickets.asks("u1"), Answer::NoTicket));
     }
 
     #[test]
     fn a_report_stays_after_the_start_and_goes_with_the_actor() {
         let tickets = Tickets::default();
-        drop(tickets.put("a", "u1", launch("g1")).unwrap());
+        drop(tickets.put("a", "u1", launch("g1"), || true).unwrap());
         let report =
             |name, uid, about, text: &str| tickets.report(name, uid, about, text.to_string());
         assert_eq!(

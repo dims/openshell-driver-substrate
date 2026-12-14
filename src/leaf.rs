@@ -39,12 +39,12 @@ const BEFORE: Duration = Duration::from_secs(5 * 60);
 /// the CA ends.
 const MARGIN: Duration = Duration::from_secs(24 * 60 * 60);
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Random bytes, from the random source of the wire crate.
-fn random<const N: usize>() -> [u8; N] {
+pub(crate) fn random<const N: usize>() -> [u8; N] {
     let digits = SecretKey::generate().hex();
     let mut bytes = [0; N];
     for (byte, pair) in bytes.iter_mut().zip(digits.as_bytes().chunks(2)) {
@@ -205,7 +205,7 @@ impl Issuer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use rcgen::{BasicConstraints, CustomExtension, IsCa};
@@ -252,7 +252,7 @@ mod tests {
 
     /// A CA of the name: its certificate and its key, in PEM. It ends in the
     /// year 4096.
-    fn ca(name: &str) -> (String, String) {
+    pub(crate) fn ca(name: &str) -> (String, String) {
         signed(ca_params(name))
     }
 
@@ -265,14 +265,14 @@ mod tests {
 
     /// The key of a TLS client, as an agent makes it: the key in PEM and
     /// the `tls_spki` of its questions.
-    fn client_key() -> (String, String) {
+    pub(crate) fn client_key() -> (String, String) {
         let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         (key.serialize_pem(), hex(&key.subject_public_key_info()))
     }
 
     /// The result of the check of a client certificate against `roots`, as
     /// the front and the driver make it.
-    fn verify_client(roots: &str, leaf: &str) -> Result<(), String> {
+    pub(crate) fn verify_client(roots: &str, leaf: &str) -> Result<(), String> {
         verify_client_at(roots, leaf, UnixTime::now())
     }
 

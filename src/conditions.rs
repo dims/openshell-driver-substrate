@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use openshell_core::proto::compute::v1::{DriverCondition, DriverSandbox, DriverSandboxStatus};
 
 use crate::ateapi;
+use crate::registry::Registry;
 use crate::tickets::Tickets;
 
 /// `Ready` reasons the gateway treats as transient. Any reason not on its
@@ -23,14 +24,20 @@ const REASON_STARTING: &str = "ContainerStarting";
 /// name from every snapshot, so an actor with no recorded name shows under
 /// its id. `spec` is `None`: the gateway already has the spec it gave us at
 /// create time. `tickets` has what an agent of the actor reported since
-/// the last start.
+/// the last start, and `registry` has the failure of the instance of its
+/// last launch in the supervisor pool.
 pub(crate) fn actor_to_driver_sandbox(
     actor: &ateapi::Actor,
     names: &HashMap<String, String>,
     tickets: &Tickets,
+    registry: &Registry,
 ) -> DriverSandbox {
     let meta = actor.metadata.clone().unwrap_or_default();
     let failed = tickets.failed(&meta.name, &meta.uid);
+    let verdict = registry
+        .launch(&meta.name)
+        .filter(|launch| launch.actor_uid == meta.uid)
+        .and_then(|launch| launch.failure);
     DriverSandbox {
         id: meta.name.clone(),
         name: names
@@ -42,12 +49,17 @@ pub(crate) fn actor_to_driver_sandbox(
         status: Some(actor_to_driver_status(
             actor,
             failed.as_deref().unwrap_or_default(),
+            verdict.as_deref().unwrap_or_default(),
         )),
         workspace: meta.atespace,
     }
 }
 
-fn actor_to_driver_status(actor: &ateapi::Actor, failed: &str) -> DriverSandboxStatus {
+fn actor_to_driver_status(
+    actor: &ateapi::Actor,
+    failed: &str,
+    verdict: &str,
+) -> DriverSandboxStatus {
     let name = actor
         .metadata
         .as_ref()
@@ -70,6 +82,7 @@ fn actor_to_driver_status(actor: &ateapi::Actor, failed: &str) -> DriverSandboxS
             !status.snapshots.is_empty(),
             status.crash.as_ref().map_or("", |c| c.message.as_str()),
             failed,
+            verdict,
         ),
         deleting: state == ateapi::ActorState::Deleting,
         resolved_identity: None,
@@ -97,9 +110,13 @@ fn condition(r#type: &str, status: &str, reason: &str, message: &str) -> DriverC
 ///
 /// `failed` is the report of an agent: a container of the actor has no
 /// child. The actor still runs, so Substrate's state does not show it. It
-/// is an Error too, and the next start runs a new child. For a running
-/// actor, the report of a supervisor that refused the working directory has
-/// OpenShell's reason.
+/// is an Error too, and the next start runs a new child.
+///
+/// `verdict` is the fixed text for the instance of the last launch, which
+/// failed in the supervisor pool. It is an Error of a running actor, with
+/// OpenShell's reason for a working directory that the sandbox refused. A
+/// stopped or crashed actor keeps the text: the next launch has a new
+/// instance.
 ///
 /// A suspended actor that has a snapshot is Stopped, whoever suspended it:
 /// its next resume is a boot, and the agents get a launch from a start of
@@ -111,6 +128,7 @@ fn actor_state_conditions(
     snapshot: bool,
     crash: &str,
     failed: &str,
+    verdict: &str,
 ) -> Vec<DriverCondition> {
     use ateapi::ActorState::{
         Crashed, Deleting, Resuming, Reverting, Running, Suspended, Suspending, Unspecified,
@@ -119,13 +137,15 @@ fn actor_state_conditions(
         CONDITION_EXITED, CONDITION_STOPPED, CONDITION_WORKSPACE_VALIDATION_FAILED,
         WORKSPACE_VALIDATION_FAILED_MESSAGE,
     };
+    let verdict_reason = if verdict == WORKSPACE_VALIDATION_FAILED_MESSAGE {
+        CONDITION_WORKSPACE_VALIDATION_FAILED
+    } else {
+        CONDITION_EXITED
+    };
     match state {
-        Running if failed == WORKSPACE_VALIDATION_FAILED_MESSAGE => vec![condition(
-            "Ready",
-            "False",
-            CONDITION_WORKSPACE_VALIDATION_FAILED,
-            failed,
-        )],
+        Running if !verdict.is_empty() => {
+            vec![condition("Ready", "False", verdict_reason, verdict)]
+        }
         Running if !failed.is_empty() => vec![condition(
             "Ready",
             "False",
@@ -152,7 +172,11 @@ fn actor_state_conditions(
                 "Suspended",
                 "actor is stopped; start it to boot it from its snapshot",
             ),
-            condition("Ready", "False", CONDITION_STOPPED, "actor is stopped"),
+            if verdict.is_empty() {
+                condition("Ready", "False", CONDITION_STOPPED, "actor is stopped")
+            } else {
+                condition("Ready", "False", verdict_reason, verdict)
+            },
         ],
         Suspended => vec![condition(
             "Ready",
@@ -177,13 +201,14 @@ fn actor_state_conditions(
             "False",
             CONDITION_EXITED,
             &format!(
-                "actor crashed{}{crash}{}{failed}; it needs RevertActor before it can start",
+                "actor crashed{}{crash}{}{failed}{}{verdict}; it needs RevertActor before it can start",
                 if crash.is_empty() { "" } else { ": " },
                 if failed.is_empty() {
                     ""
                 } else {
                     "; an agent reported: "
-                }
+                },
+                if verdict.is_empty() { "" } else { "; " }
             ),
         )],
         Deleting => vec![condition(
@@ -204,6 +229,7 @@ fn actor_state_conditions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launches::{NOT_HOSTED, SUPERVISOR_FAILED};
 
     // The gateway derives SandboxPhase from these (openshell-server
     // compute/mod.rs: derive_phase, is_terminal_failure_reason).
@@ -237,23 +263,34 @@ mod tests {
             "a new ActorState needs a row in the match below"
         );
 
-        for (state, snapshot, failed) in states.iter().flat_map(|s| {
+        let refused = WORKSPACE_VALIDATION_FAILED_MESSAGE;
+        for (state, snapshot, failed, verdict) in states.iter().flat_map(|s| {
             [
-                (*s, true, ""),
-                (*s, false, ""),
-                (*s, true, "no child"),
-                (*s, false, "no child"),
+                (*s, true, "", ""),
+                (*s, false, "", ""),
+                (*s, true, "no child", ""),
+                (*s, false, "no child", ""),
+                (*s, true, "", refused),
+                (*s, false, "no child", SUPERVISOR_FAILED),
+                (*s, true, "", NOT_HOSTED),
             ]
         }) {
-            let conds = actor_state_conditions(state, snapshot, "", failed);
+            let conds = actor_state_conditions(state, snapshot, "", failed, verdict);
             let has = |t: &str, s: &str| conds.iter().any(|c| c.r#type == t && c.status == s);
             let reason = |r: &str| conds.iter().any(|c| c.r#type == "Ready" && c.reason == r);
+            let of_verdict = if verdict == refused {
+                CONDITION_WORKSPACE_VALIDATION_FAILED
+            } else {
+                CONDITION_EXITED
+            };
             for c in conds
                 .iter()
                 .filter(|c| c.r#type == "Ready" && c.status == "False")
             {
                 let transient = TRANSIENT.contains(&c.reason.to_ascii_lowercase().as_str());
-                let meant_as_error = c.reason == CONDITION_EXITED || c.reason == CONDITION_STOPPED;
+                let meant_as_error = c.reason == CONDITION_EXITED
+                    || c.reason == CONDITION_STOPPED
+                    || (c.reason == of_verdict && !verdict.is_empty());
                 assert!(
                     transient || meant_as_error,
                     "{state:?}: Ready=False/{} would be a sticky Error",
@@ -261,6 +298,15 @@ mod tests {
                 );
             }
             match state {
+                // The instance of the launch failed: the fixed text, with
+                // OpenShell's reason for a refused working directory.
+                Running if !verdict.is_empty() => {
+                    assert_eq!(
+                        conds,
+                        [condition("Ready", "False", of_verdict, verdict)],
+                        "{failed}"
+                    );
+                }
                 // The actor runs and a container of it does not.
                 Running if !failed.is_empty() => {
                     assert!(reason(CONDITION_EXITED) && conds.len() == 1);
@@ -277,12 +323,19 @@ mod tests {
                     );
                     assert_eq!(conds.len(), 1, "{state:?}");
                 }
-                // Stopped: the gateway ends the sessions of the sandbox.
+                // Stopped: the gateway ends the sessions of the sandbox. The
+                // failure of the instance stays there to read.
                 Suspended if snapshot => {
-                    assert!(
-                        has("Suspended", "True") && reason(CONDITION_STOPPED),
-                        "{state:?}"
-                    );
+                    assert!(has("Suspended", "True") && conds.len() == 2, "{state:?}");
+                    let ready = &conds[1];
+                    if verdict.is_empty() {
+                        assert_eq!(ready.reason, CONDITION_STOPPED);
+                    } else {
+                        assert_eq!(
+                            (ready.reason.as_str(), ready.message.as_str()),
+                            (of_verdict, verdict)
+                        );
+                    }
                 }
                 // The gateway waits for the first boot.
                 Suspended => {
@@ -297,9 +350,15 @@ mod tests {
                 }
                 Crashed => {
                     assert!(reason(CONDITION_EXITED));
+                    let message = &conds[0].message;
                     assert_eq!(
-                        conds[0].message.contains("an agent reported: no child"),
+                        message.contains("an agent reported: no child"),
                         !failed.is_empty(),
+                        "{conds:?}"
+                    );
+                    assert_eq!(
+                        message.contains(&format!("; {verdict}; it needs")),
+                        !verdict.is_empty(),
                         "{conds:?}"
                     );
                 }
@@ -311,15 +370,52 @@ mod tests {
                 }
             }
         }
-
-        // A supervisor that refused the working directory: a sticky Error
-        // with OpenShell's reason and text.
-        let refused = WORKSPACE_VALIDATION_FAILED_MESSAGE;
-        let reason = CONDITION_WORKSPACE_VALIDATION_FAILED;
-        assert_eq!(
-            actor_state_conditions(Running, true, "", refused),
-            [condition("Ready", "False", reason, refused)]
+        assert!(
+            !TRANSIENT.contains(
+                &CONDITION_WORKSPACE_VALIDATION_FAILED
+                    .to_ascii_lowercase()
+                    .as_str()
+            )
         );
-        assert!(!TRANSIENT.contains(&reason.to_ascii_lowercase().as_str()));
+    }
+
+    #[test]
+    fn the_failure_of_a_launch_is_of_the_actor_that_it_launched() {
+        use crate::registry::tests::launched;
+        use openshell_core::driver_utils::WORKSPACE_VALIDATION_FAILED_MESSAGE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::open(dir.path().to_path_buf()).unwrap();
+        registry.put("a", "name-of-a").unwrap();
+        let mut launch = launched("a", "rt-0000000000000001");
+        launch.failure = Some(WORKSPACE_VALIDATION_FAILED_MESSAGE.to_string());
+        registry.put_launch("a", launch).unwrap();
+        let ready = |uid: &str| {
+            let actor = ateapi::Actor {
+                metadata: Some(ateapi::ResourceMetadata {
+                    name: "a".to_string(),
+                    uid: uid.to_string(),
+                    ..Default::default()
+                }),
+                status: Some(ateapi::ActorStatus {
+                    state: ateapi::ActorState::Running as i32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let tickets = Tickets::default();
+            let sandbox = actor_to_driver_sandbox(&actor, &registry.names(), &tickets, &registry);
+            let condition = sandbox.status.unwrap().conditions.remove(0);
+            (condition.status, condition.message)
+        };
+        assert_eq!(
+            ready("u1"),
+            (
+                "False".to_string(),
+                WORKSPACE_VALIDATION_FAILED_MESSAGE.to_string()
+            )
+        );
+        // A later actor of the name.
+        assert_eq!(ready("u2").0, "True");
     }
 }

@@ -265,8 +265,13 @@ async fn watch_reports_what_substrate_does_with_an_actor_and_sends_no_call() {
         .await
         .unwrap();
     f.fake.take_calls();
+    let launch = f.launch("s1");
+    assert_eq!(launch.state, LaunchState::Launched);
     let stopped = next_sandbox(&mut events).await;
     assert!(has(&stopped, "Suspended", "True") && !has(&stopped, "Ready", "True"));
+    // The poll that saw it ended the instance of the boot.
+    assert_eq!(f.launch("s1").state, LaunchState::Retired);
+    assert!(f.pooled.withdrawn(&launch.route));
 
     // An operator's resume: no agent gets a launch, and Substrate's probe
     // ends the resume.

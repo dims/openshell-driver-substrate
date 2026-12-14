@@ -60,7 +60,8 @@ impl ComputeDriverFactory for Factory {
             filled(table.supervisor_token_secret),
             "supervisor_token_secret",
         )?;
-        let (driver, endpoint_server) = startup::start(&config_file)
+        // Each launch of the driver puts an instance into the gateway's pool.
+        let (driver, endpoint_server) = startup::start(&config_file, context.shared_supervision())
             .await
             .map_err(|e| Error::execution(e.to_string()))?;
         // This client makes aws-lc-rs the TLS provider of the process when it has none.
