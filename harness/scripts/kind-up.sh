@@ -26,6 +26,8 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${WORK:-$HOME/openshell-substrate}
 # shellcheck source=harness/scripts/pins.sh
 . "$REPO/harness/scripts/pins.sh"
+# shellcheck source=harness/scripts/pki-lib.sh
+. "$REPO/harness/scripts/pki-lib.sh"
 SUBSTRATE_RELEASE=${SUBSTRATE_RELEASE:-}
 SUBSTRATE_REF=${SUBSTRATE_REF:-${SUBSTRATE_RELEASE:-$SUBSTRATE_REV}}
 RELEASE_REPO=ghcr.io/agent-substrate/substrate
@@ -51,6 +53,7 @@ wait_for() {  # seconds what command...
 step "host"
 [ -e /dev/kvm ] || fail "no /dev/kvm: the micro-VM class needs KVM"
 for t in docker kind kubectl go jq curl envsubst openssl; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
+need_openssl3
 echo "arch $(uname -m), page size $(getconf PAGESIZE), $(nproc) cpus, $(free -g | awk '/^Mem/ {print $2}') GiB"
 
 step "substrate at $SUBSTRATE_REF"
@@ -88,6 +91,7 @@ if [ ! -f "$ROOTS/ca.crt" ] || [ ! -f "$ROOTS/ca.key" ]; then
       -keyout "$ROOTS/ca.key" -out "$ROOTS/ca.crt" 2>&1
   ) || fail "openssl made no launch CA: $err"
 fi
+ca_lasts "$ROOTS/ca.crt" "launch CA"
 echo "$ROOTS/ca.crt"
 bundle() {  # file: the ConfigMap of the egress, with the certificates of the file
   # A client-side apply copies the file into an annotation, which holds 256 KiB.

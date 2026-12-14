@@ -45,6 +45,8 @@ REGISTRY=${REGISTRY:-localhost:5001}
 export ATESPACE=${ATESPACE:-ate-openshell-microvm}
 # shellcheck source=harness/scripts/pins.sh
 . "$REPO/harness/scripts/pins.sh"
+# shellcheck source=harness/scripts/pki-lib.sh
+. "$REPO/harness/scripts/pki-lib.sh"
 OPENSHELL_VERSION=${OPENSHELL_VERSION:-$OPENSHELL_REV}
 OPENSHELL_REGISTRY=${OPENSHELL_REGISTRY:-quay.io/ai-openshell}
 export GATEWAY_PORT=17670 GATEWAY_HEALTH_PORT=17671 LAUNCH_PORT=17790 LAUNCH_AUDIENCE=openshell-driver-substrate
@@ -66,12 +68,7 @@ fail() { echo "FAILED: $*" >&2; exit 1; }
 
 step "tools"
 for t in docker kubectl kubectl-ate cargo go git openssl curl python3; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
-# The CAs get basicConstraints from -addext of req. Before OpenSSL 3.0, and in
-# LibreSSL, that adds to the extensions of the configuration file, and a CA
-# with two basicConstraints is not valid.
-ssl_version=$(openssl version) || fail "openssl did not print its version"
-[[ $ssl_version =~ ^OpenSSL\ ([0-9]+)\. && ${BASH_REMATCH[1]} -ge 3 ]] ||
-  fail "openssl must be OpenSSL 3.0 or later, and it is: $ssl_version"
+need_openssl3
 # The network has an IPv6 gateway too.
 HOST_GATEWAY_IP=${HOST_GATEWAY_IP:-$(docker network inspect kind -f '{{range .IPAM.Config}}{{println .Gateway}}{{end}}' | grep -m1 -E '^[0-9.]+$' || true)}
 [ -n "$HOST_GATEWAY_IP" ] || fail "the Docker network kind has no IPv4 gateway: set HOST_GATEWAY_IP"
@@ -175,6 +172,12 @@ echo "$OPENSHELL_SUPERVISOR_IMAGE"
 echo "$OPENSHELL_SANDBOX_IMAGE"
 
 step "gateway TLS and JWT keys, the driver's key and certificate"
+# Before a secret changes: each CA of an earlier run lasts.
+[ -f "$ROOTS/ca.key" ] || fail "no launch CA in $ROOTS: run kind-up.sh"
+ca_lasts "$ROOTS/ca.crt" "launch CA"
+for ca in "ca:harness CA" "front-ca:openshell front CA" "agent-client-ca:openshell agent client CA"; do
+  [ ! -f "$DIR/pki/${ca%%:*}.crt" ] || ca_lasts "$DIR/pki/${ca%%:*}.crt" "${ca#*:}"
+done
 if [ ! -f "$DIR/pki/tls.key" ]; then
   (
     cd "$DIR/pki"
@@ -192,7 +195,6 @@ fi
 # The agents of each actor take a reply from this key only.
 [ -f "$DIR/pki/launch.key" ] || (umask 077; openssl rand -hex 32 > "$DIR/pki/launch.key")
 # Substrate's egress verifies the endpoint of the agents against the launch CA.
-[ -f "$ROOTS/ca.key" ] || fail "no launch CA in $ROOTS: run kind-up.sh"
 err=$(
   cd "$DIR/pki" && umask 077 &&
     openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=openshell-driver" -keyout driver.key -out driver.csr 2>&1 &&
