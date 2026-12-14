@@ -144,6 +144,23 @@ async fn a_start_of_an_actor_that_runs_ends_the_instance_of_the_boot_before_it()
 }
 
 #[tokio::test]
+async fn a_question_during_the_stop_of_a_start_gets_no_launch() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.take_took();
+    // The agent of the boot that the start ends asks again.
+    let (tickets, got) = (f.tickets.clone(), Arc::new(Mutex::new(None)));
+    f.fake.before("SuspendActor", {
+        let got = got.clone();
+        move |_| *got.lock().unwrap() = Some(generation_of(&tickets, "s1"))
+    });
+    f.start("s1", "generation-2").await.unwrap();
+    assert_eq!(*got.lock().unwrap(), Some(None));
+    // The agent of the boot of the start took the launch.
+    f.took_one("generation-2");
+}
+
+#[tokio::test]
 async fn a_start_sends_no_call_of_its_stop_to_a_later_actor_of_the_name() {
     let f = fixture();
     f.create("s1").await.unwrap();
@@ -701,30 +718,99 @@ async fn a_start_that_the_gateway_cancels_ends_its_ticket() {
     assert_eq!(generation_of(&f.tickets, "s1"), None);
 }
 
+type Call<'a> = std::pin::Pin<Box<dyn Future<Output = Result<(), Status>> + 'a>>;
+
 #[tokio::test(start_paused = true)]
-async fn a_second_start_of_an_actor_fails_while_the_first_is_under_way() {
+async fn the_calls_of_a_sandbox_have_their_turn_in_the_order_in_which_they_began_to_wait() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    f.take_took();
+    let mut notices = f.driver.notices.subscribe();
+    f.fake.hang_next_resume();
+    let mut first: Call = Box::pin(f.start("s1", "generation-2"));
+    // The first start waits in its resume.
+    let wait = Duration::from_secs(5);
+    tokio::time::timeout(wait, &mut first).await.unwrap_err();
+    f.fake.take_calls();
+
+    // Each call of the sandbox waits for its turn, and sends nothing.
+    let mut waiters: Vec<Call> = vec![
+        Box::pin(f.create("s1")),
+        Box::pin(f.start("s1", "generation-3")),
+        Box::pin(f.stop("s1")),
+        Box::pin(f.start("s1", "generation-4")),
+        Box::pin(async { f.delete("s1").await.map(drop) }),
+    ];
+    for waiter in &mut waiters {
+        tokio::time::timeout(wait, waiter).await.unwrap_err();
+    }
+    assert!(f.fake.take_calls().is_empty());
+    assert!(notices.try_recv().is_err());
+    // The agent of the boot gets the launch of the first start.
+    let generation = generation_of(&f.tickets, "s1").unwrap();
+    assert!(generation.starts_with("generation-2-"), "{generation}");
+
+    // The gateway gives up the second start, and then the first one. The
+    // other calls go on in their order, whichever of them the test polls
+    // first. Each one acts on the sandbox as the call before it left it.
+    drop(waiters.remove(1));
+    drop(first);
+    let [create, stop, start, delete] = waiters.try_into().ok().unwrap();
+    let ended = async { tokio::join!(delete, start, stop, create) };
+    let ended = tokio::time::timeout(Duration::from_secs(60), ended).await;
+    let ended = ended.expect("each call gets its turn");
+    assert!(
+        matches!(ended, (Ok(()), Ok(()), Ok(()), Ok(()))),
+        "{ended:?}"
+    );
+    let t = template_name();
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            format!("CreateActorTemplate {t}").as_str(),
+            "CreateActor s1",
+            "GetActor s1",
+            "CreateActorEgressPolicy s1",
+            "GetActorEgressPolicy s1",
+            "UpdateActorEgressPolicy s1",
+            "ResumeActor s1",
+            "GetActor s1",
+            "SuspendActor s1",
+            "GetActor s1",
+            "GetActorEgressPolicy s1",
+            "ResumeActor s1",
+            "DeleteActor s1"
+        ]
+    );
+    let took = f.take_took();
+    let [again, later] = took.as_slice() else {
+        panic!("not two launches: {took:?}");
+    };
+    assert!(again.starts_with("s1 generation-1-"), "{again}");
+    assert!(later.starts_with("s1 generation-4-"), "{later}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_in_its_resume_holds_no_other_sandbox_and_no_question_of_its_agent() {
     let f = fixture();
     f.create("s1").await.unwrap();
     f.stop("s1").await.unwrap();
     f.fake.hang_next_resume();
     let first = f.start("s1", "generation-2");
     tokio::pin!(first);
-    // The first start waits in its resume.
-    tokio::time::timeout(Duration::from_secs(5), &mut first)
-        .await
-        .unwrap_err();
-    f.fake.take_calls();
+    let wait = Duration::from_secs(5);
+    tokio::time::timeout(wait, &mut first).await.unwrap_err();
 
-    let err = f.start("s1", "generation-3").await.unwrap_err();
-    assert_eq!(err.code(), Code::Aborted);
-    assert_eq!(err.message(), "another start of actor s1 is under way");
-    assert_eq!(
-        f.fake.take_calls(),
-        ["GetActor s1", "GetActorEgressPolicy s1"]
-    );
-    // The agent of the boot gets the launch of the first start.
-    let generation = generation_of(&f.tickets, "s1").unwrap();
+    // Another sandbox has its own turn.
+    let other = tokio::time::timeout(wait, f.create("s2")).await;
+    other.unwrap().unwrap();
+    // The agent of the boot asks during the resume, and the pool gets the
+    // launch of the start.
+    let asked = agent(&f.pooled.launches, &f.tickets, "s1", "uid-1");
+    let generation = tokio::time::timeout(wait, asked).await.unwrap().unwrap();
     assert!(generation.starts_with("generation-2-"), "{generation}");
+    assert_eq!(f.launch("s1").state, LaunchState::Launched);
 }
 
 #[tokio::test]

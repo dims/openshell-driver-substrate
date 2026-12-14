@@ -661,6 +661,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             .map(|s| s.launch_authentication.clone())
             .unwrap_or_default();
         require_launch_authentication(&launch_authentication)?;
+        let _turn = self.launches.order.take(&actor_name).await;
         let atespace = self.config.substrate.atespace.clone();
 
         let template = shape::template(&self.config, &self.key, &request.image, request.size);
@@ -781,6 +782,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             atespace: self.config.substrate.atespace.clone(),
             name: actor_name.clone(),
         };
+        let _turn = self.launches.order.take(&actor_name).await;
         let seen = self.launches.seen(&actor_name);
         let read = self
             .control
@@ -826,6 +828,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             atespace: self.config.substrate.atespace.clone(),
             name: actor_name.clone(),
         };
+        let _turn = self.launches.order.take(&actor_name).await;
         let seen = self.launches.seen(&actor_name);
         // Before a record changes: a stop that Substrate refuses for the
         // state of this read leaves the launch as it is.
@@ -858,6 +861,7 @@ impl ComputeDriver for SubstrateComputeDriver {
     ) -> Result<Response<DeleteSandboxResponse>, Status> {
         let req = request.into_inner();
         let actor_name = require_actor_name(&req.sandbox_id, &req.name)?;
+        let _turn = self.launches.order.take(&actor_name).await;
         // Before the delete, so the poll that finds the actor gone already
         // knows the sandbox.
         self.notices.deleting(&actor_name);

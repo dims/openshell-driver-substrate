@@ -24,6 +24,7 @@ use wire::{Manifest, Relay};
 use crate::ateapi::{self, ActorState};
 use crate::layout::CONTROL_ADDRESS;
 use crate::leaf::{self, Issuer};
+use crate::order::Order;
 use crate::plan::Launch;
 use crate::registry::{LaunchState, Launched, Registry};
 use crate::supervision::reading;
@@ -50,6 +51,8 @@ pub struct Launches {
     pub(crate) registry: Arc<Registry>,
     pub(crate) tickets: Arc<Tickets>,
     pub(crate) notices: Notices,
+    /// The turn of each call that changes an actor.
+    pub(crate) order: Order,
     issuer: Issuer,
     front: Front,
     pub(crate) boot: String,
@@ -104,12 +107,13 @@ fn listed<'a>(
 /// then reverts a crashed actor and sends no call for a suspended one, and
 /// a start resumes the actor, after a revert of a crashed one.
 ///
+/// The call has its turn of the actor (`order`) from before it takes this
+/// to its end: no other call of the order and no `reconcile` changes the
+/// boot of the actor meanwhile. A launch that comes back after its start
+/// ended takes no turn: `Launches::launch` then retires its own route
+/// only.
+///
 /// Limits:
-/// - A delete and a create of the name remove the record of the launch.
-///   For a call that saw no launch, a launch that began and went with its
-///   actor in between does not show. `Registry::put` of a start runs
-///   before the check: a start that the check refuses can make the entry
-///   of a deleted name again.
 /// - The check and the call that follows it are two steps. A suspend and
 ///   a revert name the version of the read, so Substrate refuses one for
 ///   an actor that changed in between. A resume names the uid only, and
@@ -119,9 +123,8 @@ fn listed<'a>(
 ///   ticket. A start arms its ticket before ResumeActor, so a question of
 ///   an earlier boot that comes then takes the ticket, and `Launches::launch`
 ///   writes a `launching` record before the guest of the new boot exists.
-/// - A stop that finds the launch `launching` leaves no mark. The end of
-///   `Launches::launch` makes the launch `launched`, and the front gets its
-///   route, while that stop is under way.
+/// - A stop that finds the launch `launching` leaves no mark. The start of
+///   that launch ended, so the end of `Launches::launch` retires it.
 /// - A start gets its ticket before `Launches::stopping`, and the ticket takes
 ///   the place of the report of an agent. When `Launches::stopping` then
 ///   refuses the start, the registry and the launch are as before, and
@@ -281,6 +284,7 @@ impl Launches {
             registry,
             tickets,
             notices,
+            order: Order::default(),
             issuer,
             front,
             boot: leaf::hex(&leaf::random::<8>()),
@@ -599,6 +603,17 @@ impl Launches {
     /// Ends the launches whose boot Substrate ended with no call of the
     /// driver. `before` has the launches of the registry from before the
     /// list of `actors`: a boot that began after the list is not in it.
+    ///
+    /// The launch of an actor whose call has its turn stays for this pass,
+    /// and nothing does the pass again for that actor. Only a later list
+    /// that shows the end of the boot still ends the launch. A launch
+    /// stays for good when no later list shows it: for example an actor
+    /// that was suspended at this list and runs again, with the same uid,
+    /// at each later one.
+    ///
+    /// Only the poll of a watch stream runs this. So it runs only while a
+    /// watch stream is polled, and a subscriber that does not read stalls
+    /// it: a full channel blocks the next poll.
     pub fn reconcile(&self, before: &[(String, Launched)], actors: &[ateapi::Actor]) {
         let live = [LaunchState::Launched, LaunchState::Stopping];
         for (actor, launch) in before.iter().filter(|(_, l)| live.contains(&l.state)) {
@@ -607,6 +622,9 @@ impl Launches {
                 metadata.is_some_and(|metadata| metadata.name == *actor)
             });
             let Boot::Over(why) = boot(&launch.actor_uid, listed.map(uid_and_state)) else {
+                continue;
+            };
+            let Some(_turn) = self.order.try_take(actor) else {
                 continue;
             };
             match self
@@ -889,9 +907,11 @@ pub(crate) mod tests {
         assert_eq!(no_pool.state("s2"), LaunchState::Retired);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_launch_that_comes_back_after_its_boot_withdraws_the_route_again() {
         let pooled = pooled();
+        // No first report of the instance would come.
+        pooled.placement.reports.store(false, Ordering::Relaxed);
         // The stop of the sandbox comes while the pool places the launch.
         let stopped = Arc::new(Mutex::new(None));
         *pooled.placement.hook.lock().unwrap() = Some(Box::new({
@@ -905,8 +925,10 @@ pub(crate) mod tests {
                 *stopped.lock().unwrap() = registry.launch("s1");
             }
         }));
+        let began = tokio::time::Instant::now();
         let refused = pooled.launch("s1", &client_key().1).await.unwrap_err();
         assert_eq!(refused, OVER);
+        assert_eq!(began.elapsed(), Duration::ZERO);
         let record = stopped.lock().unwrap().clone().unwrap();
         assert_eq!(record.state, LaunchState::Retired);
         assert_eq!(pooled.registry.launch("s1"), Some(record.clone()));
@@ -1306,10 +1328,13 @@ pub(crate) mod tests {
             ("s6", Stopping, Some(("u1", ActorState::Crashed)), Retired),
             ("s7", Live, Some(("u1", ActorState::Suspending)), Live),
             ("s8", Live, Some(("u1", ActorState::Resuming)), Live),
+            // A call of the sandbox has its turn.
+            ("s0", Live, Some(("u1", ActorState::Suspended)), Live),
         ];
         for (id, state, _, _) in rows {
             record(id, state);
         }
+        let turn = pooled.launches.order.try_take("s0").unwrap();
         let before = registry.launches();
         // A boot that began after the driver read its launches.
         record("s9", Live);
@@ -1325,5 +1350,12 @@ pub(crate) mod tests {
             assert_eq!(pooled.withdrawn(&launch.route), after == Retired, "{id}");
         }
         assert_eq!(pooled.state("s9"), Live);
+
+        // The next list, after that call.
+        drop(turn);
+        pooled.launches.reconcile(&before, &actors);
+        let launch = registry.launch("s0").unwrap();
+        assert_eq!(launch.state, Retired);
+        assert!(pooled.withdrawn(&launch.route));
     }
 }

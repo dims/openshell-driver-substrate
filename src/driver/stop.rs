@@ -15,9 +15,7 @@ impl SubstrateComputeDriver {
     /// The calls of `lifecycle::stop` for the actor as `read` has it, for a
     /// stop that took `seen` before its first read. No call for a suspended
     /// actor whose boot is over (`Since::Over`): the actor is stopped, and
-    /// its launch is `retired`. That stop ends as stopped also when a start
-    /// of the actor is under way: a stop and a start that overlap need not
-    /// end `ABORTED`.
+    /// its launch is `retired`.
     fn stop_calls(
         &self,
         actor: &str,

@@ -184,6 +184,8 @@ const UNDER_WAY: Refusal = (
     "the launch of this boot is under way",
 );
 
+const NO_START: Refusal = (StatusCode::NOT_FOUND, "no start of the actor is under way");
+
 const NO_KEY: &str = "the question names no working directory or no key of a TLS client";
 
 /// The agent asks again.
@@ -278,9 +280,7 @@ impl Endpoint {
                         result
                     }
                     Answer::Known(outcome) => outcome,
-                    Answer::NoTicket => {
-                        return Err((StatusCode::NOT_FOUND, "no start of the actor is under way"));
-                    }
+                    Answer::NoTicket => return Err(NO_START),
                     Answer::OtherActor => return Err(OTHER_ACTOR),
                     Answer::Refused(tickets::OTHER_QUESTION) => {
                         return Err(refuse(tickets::OTHER_QUESTION, tickets::OTHER_QUESTION));
@@ -303,7 +303,12 @@ impl Endpoint {
                         Ok(manifest.seal(&uid, Role::Sandbox, &key, &self.key))
                     }
                     // The report is in the log already.
-                    _ => Err((StatusCode::CONFLICT, tickets::NO_CHILD)),
+                    Some(Err(Reported::First | Reported::Known)) => {
+                        Err((StatusCode::CONFLICT, tickets::NO_CHILD))
+                    }
+                    // The start of the launch ended, and the driver has no
+                    // report: the agent asks again.
+                    _ => Err(NO_START),
                 }
             }
             Ok(Request::Failed {
@@ -351,8 +356,9 @@ impl Endpoint {
     }
 
     /// The launch of the boot of the actor `(name, uid)`, whose agent asked
-    /// first. `outcome` gets its result. A launch that the pool does not
-    /// take is the report of the start.
+    /// first. A launch with no manifest is the report of its start, while
+    /// that start is under way. `outcome` gets the manifest, or what the
+    /// tickets did with that report.
     fn boot(
         self: &Arc<Self>,
         name: &str,
@@ -366,9 +372,12 @@ impl Endpoint {
         tokio::spawn(async move {
             let launches = &endpoint.launches;
             let result = launches.launch(&name, &uid, &launch, &workdir, &key).await;
-            if let Err(text) = &result {
-                endpoint.report(&name, &uid, Some(&launch.generation), text);
-            }
+            let result = result.map_err(|text| {
+                let tickets = &endpoint.tickets;
+                endpoint.no_child(&name, &text, |text| {
+                    tickets.launch_failed(&name, &uid, &launch, text)
+                })
+            });
             outcome.send_replace(Some(result));
         });
     }
@@ -391,9 +400,28 @@ impl Endpoint {
     }
 
     fn report(&self, name: &str, uid: &str, about: Option<&str>, text: &str) -> Reported {
+        self.no_child(name, text, |text| {
+            self.tickets.report(name, uid, about, text)
+        })
+    }
+
+    /// A container of the actor `name` has no child, and `text` says why.
+    /// `keep` gives it to the tickets. The watch loops get the first one
+    /// that the tickets keep.
+    fn no_child(&self, name: &str, text: &str, keep: impl FnOnce(String) -> Reported) -> Reported {
         let text: String = text.chars().take(TEXT_LIMIT).collect();
-        tracing::warn!(actor = name, text, "a container has no child");
-        let reported = self.tickets.report(name, uid, about, text.clone());
+        let reported = keep(text.clone());
+        match reported {
+            Reported::First | Reported::Known => {
+                tracing::warn!(actor = name, text, "a container has no child");
+            }
+            _ => tracing::warn!(
+                actor = name,
+                text,
+                why = ?reported,
+                "a report of no child that the driver does not keep"
+            ),
+        }
         if reported == Reported::First {
             self.notices.event(name, "Warning", NO_CHILD, text);
         }
@@ -954,6 +982,106 @@ pub(crate) mod tests {
         let record = fixture.registry.launch("alice").unwrap();
         assert_eq!(record.state, LaunchState::Retired);
         assert!(fixture.pooled.withdrawn(&record.route));
+    }
+
+    /// A start of `alice` ends while the pool has the launch of its boot.
+    /// The clock of the test stands from then on. The result of that launch
+    /// comes to what this returns.
+    async fn a_start_that_ends_before_its_launch(fixture: &Fixture) -> watch::Receiver<Outcome> {
+        // The keys of the IdP are there after it: the clock stops then.
+        fixture.ask().await.unwrap_err();
+        tokio::time::pause();
+        let delay = &fixture.pooled.placement.delay_ms;
+        delay.store(10_000, Ordering::Relaxed);
+        let start = fixture.start("g1");
+        let first = tokio::time::timeout(Duration::from_secs(1), fixture.ask()).await;
+        assert!(first.is_err(), "{first:?}");
+        delay.store(0, Ordering::Relaxed);
+        let asked = fixture.tickets.ask("alice", "u1", "/app", &fixture.spki);
+        let Answer::Known(outcome) = asked else {
+            panic!("{asked:?}");
+        };
+        drop(start);
+        outcome
+    }
+
+    /// The launch of `a_start_that_ends_before_its_launch` came back with
+    /// no manifest, and the tickets kept no report: its task ended.
+    async fn came_back(mut outcome: watch::Receiver<Outcome>) {
+        let result = outcome.wait_for(Option::is_some);
+        let result = tokio::time::timeout(Duration::from_secs(60), result).await;
+        let result = result.expect("the launch came back").unwrap();
+        assert_eq!(*result, Some(Err(Reported::NoBoot)));
+    }
+
+    #[tokio::test]
+    async fn a_question_that_waits_for_a_launch_whose_start_ended_asks_again() {
+        let fixture = fixture().await;
+        let mut notices = fixture.notices.subscribe();
+        // The keys of the IdP are there after it: the clock stops then.
+        fixture.ask().await.unwrap_err();
+        tokio::time::pause();
+        let delay = &fixture.pooled.placement.delay_ms;
+        delay.store(2_000, Ordering::Relaxed);
+        let start = fixture.start("g1");
+        // The question waits for the launch, and the start ends.
+        let ask = fixture.ask();
+        tokio::pin!(ask);
+        let held = tokio::time::timeout(Duration::from_secs(1), &mut ask).await;
+        assert!(held.is_err(), "{held:?}");
+        drop(start);
+        // No 409: the agent would ask no more, and its probe would pass
+        // with no child.
+        let no_start = refused(StatusCode::NOT_FOUND, "no start of the actor is under way");
+        assert_eq!(ask.await, no_start);
+        assert_eq!(fixture.tickets.failed("alice", "u1"), None);
+        assert!(notices.try_recv().is_err());
+
+        // The next start of the actor.
+        delay.store(0, Ordering::Relaxed);
+        let later = fixture.start("g2");
+        fixture.ask().await.unwrap();
+        assert!(later.taken());
+    }
+
+    #[tokio::test]
+    async fn a_launch_that_comes_back_after_its_start_is_no_report_of_a_later_start() {
+        // A later start of the actor is under way still, or it ended and
+        // its sandbox runs.
+        for under_way in [true, false] {
+            let fixture = fixture().await;
+            let mut notices = fixture.notices.subscribe();
+            let first = a_start_that_ends_before_its_launch(&fixture).await;
+            let start = fixture.start("g2");
+            fixture.ask().await.unwrap();
+            let start = under_way.then_some(start);
+            let live = fixture.registry.launch("alice");
+
+            came_back(first).await;
+            assert_eq!(fixture.tickets.failed("alice", "u1"), None, "{under_way}");
+            assert!(notices.try_recv().is_err(), "{under_way}");
+            assert_eq!(fixture.registry.launch("alice"), live, "{under_way}");
+            assert_eq!(start.is_some_and(|start| start.taken()), under_way);
+            tokio::time::resume();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_launch_that_comes_back_after_a_delete_makes_no_entry_and_no_event() {
+        let fixture = fixture().await;
+        let mut notices = fixture.notices.subscribe();
+        let launch = a_start_that_ends_before_its_launch(&fixture).await;
+        // The delete of the sandbox.
+        fixture.pooled.launches.retire("alice", "delete");
+        fixture.tickets.forget("alice");
+        fixture.registry.remove("alice").unwrap();
+
+        came_back(launch).await;
+        assert!(notices.try_recv().is_err());
+        // The tickets have no entry of the name: a later actor of it is
+        // no other actor.
+        let answer = fixture.tickets.ask("alice", "u2", "/app", &fixture.spki);
+        assert!(matches!(answer, Answer::NoTicket), "{answer:?}");
     }
 
     #[tokio::test]

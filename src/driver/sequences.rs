@@ -108,10 +108,8 @@ async fn agent(
         return None;
     };
     let launched = launches.launch(name, uid, &launch, "/sandbox", &key).await;
-    if let Err(text) = &launched {
-        tickets.report(name, uid, Some(&launch.generation), text.clone());
-    }
     let generation = launched.as_ref().ok().map(|m| m.generation.clone());
+    let launched = launched.map_err(|text| tickets.launch_failed(name, uid, &launch, text));
     outcome.send_replace(Some(launched));
     generation
 }

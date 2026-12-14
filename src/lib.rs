@@ -42,6 +42,7 @@ pub mod layout;
 pub mod leaf;
 mod lifecycle;
 pub mod limits;
+mod order;
 pub mod plan;
 pub mod registry;
 pub mod shape;

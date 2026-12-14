@@ -49,9 +49,10 @@ struct Boot {
     outcome: watch::Receiver<Outcome>,
 }
 
-/// The manifest of a boot, or why it has none. Nothing while the launch of
-/// the boot is under way.
-pub type Outcome = Option<Result<Manifest, String>>;
+/// The manifest of a boot, or what `Tickets::launch_failed` did with the
+/// reason that it has none. Nothing while the launch of the boot is under
+/// way.
+pub type Outcome = Option<Result<Manifest, Reported>>;
 
 /// A start under way. Its ticket ends at the drop.
 #[must_use]
@@ -106,7 +107,7 @@ pub enum NoStart {
 }
 
 /// What the driver did with a report of an agent.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reported {
     /// It is the first since the last start: the reason that the driver
     /// shows for the sandbox.
@@ -114,6 +115,8 @@ pub enum Reported {
     /// The driver has a report of this start, or the report is of the boot
     /// before it.
     Known,
+    /// The report is of no start that is under way.
+    NoBoot,
     /// The token is of another actor of the name.
     OtherActor,
 }
@@ -278,6 +281,29 @@ impl Tickets {
         Reported::First
     }
 
+    /// The launch `launch` of a boot of the actor `(name, uid)` gave no
+    /// manifest: the report of its start, while that start is under way.
+    /// A launch that comes back after its start is no report of a later
+    /// start of the actor, and makes no entry for a name that the driver
+    /// forgot.
+    pub fn launch_failed(&self, name: &str, uid: &str, launch: &Launch, text: String) -> Reported {
+        let mut actors = self.lock();
+        let own = |ticket: &Ticket| {
+            ticket.launch.generation == launch.generation && ticket.launch.route == launch.route
+        };
+        let actor = actors
+            .get_mut(name)
+            .filter(|actor| actor.uid == uid && actor.ticket.as_ref().is_some_and(own));
+        let Some(actor) = actor else {
+            return Reported::NoBoot;
+        };
+        if actor.failed.is_some() {
+            return Reported::Known;
+        }
+        actor.failed = Some(text);
+        Reported::First
+    }
+
     /// Why a container of the actor has no child, when an agent said so
     /// after the last start began.
     #[must_use]
@@ -399,9 +425,9 @@ pub(crate) mod tests {
         // The launch of the first question goes on.
         assert_eq!(known(tickets.asks("u1")), None);
         // A launch with no manifest is no taken start.
-        outcome.send_replace(Some(Err("no pool".to_string())));
+        outcome.send_replace(Some(Err(Reported::First)));
         assert!(!start.taken());
-        assert_eq!(known(tickets.asks("u1")), Some(Err("no pool".to_string())));
+        assert_eq!(known(tickets.asks("u1")), Some(Err(Reported::First)));
 
         // The directory and the key go with their start.
         drop(start);
@@ -477,6 +503,40 @@ pub(crate) mod tests {
         first(tickets.asks("u2"));
         assert_eq!(report("u2", "no child"), Reported::First);
         assert_eq!(tickets.failed("a", "u1"), None);
+    }
+
+    #[test]
+    fn a_launch_with_no_manifest_is_the_report_of_its_own_start_only() {
+        let tickets = Tickets::default();
+        let launch = launch("g1");
+        let failed =
+            |uid, launch: &Launch| tickets.launch_failed("a", uid, launch, "no room".to_string());
+        let start = tickets.put("a", "u1", launch.clone(), || true).unwrap();
+        start.arm();
+        // Another launch has the generation or the route of this one.
+        let (mut generation, mut route) = (launch.clone(), launch.clone());
+        generation.route = "another-route".to_string();
+        route.generation = "another-generation".to_string();
+        for other in [&generation, &route] {
+            assert_eq!(failed("u1", other), Reported::NoBoot);
+        }
+        assert_eq!(failed("u2", &launch), Reported::NoBoot);
+        assert_eq!(tickets.failed("a", "u1"), None);
+        assert_eq!(failed("u1", &launch), Reported::First);
+        assert_eq!(failed("u1", &launch), Reported::Known);
+        assert_eq!(tickets.failed("a", "u1").unwrap(), "no room");
+
+        // The start ended, and a later one has no report.
+        drop(start);
+        let later = tickets.put("a", "u1", self::launch("g2"), || true).unwrap();
+        assert_eq!(failed("u1", &launch), Reported::NoBoot);
+        drop(later);
+        assert_eq!(failed("u1", &launch), Reported::NoBoot);
+        assert_eq!(tickets.failed("a", "u1"), None);
+        // The driver forgot the name: no entry of it again.
+        tickets.forget("a");
+        assert_eq!(failed("u1", &launch), Reported::NoBoot);
+        assert!(matches!(tickets.asks("u2"), Answer::NoTicket));
     }
 
     #[test]
