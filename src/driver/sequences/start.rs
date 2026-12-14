@@ -427,6 +427,54 @@ async fn a_start_whose_resume_fails_leaves_a_launch_with_another_route() {
 }
 
 #[tokio::test]
+async fn a_start_with_a_ca_that_signs_nothing_sends_no_call_and_changes_no_record() {
+    for state in [ActorState::Suspended, ActorState::Running] {
+        let f = fixture_of_a_ca_that_ends();
+        f.fake.add_actor("s1", &template_name(), state);
+        assert!(no_ca(f.start("s1", "generation-2").await), "{state:?}");
+        // No read, and no suspend of the actor that runs.
+        assert!(f.fake.take_calls().is_empty(), "{state:?}");
+        assert_eq!(f.state("s1"), Some(state));
+        assert!(f.driver.registry.names().is_empty(), "{state:?}");
+        assert_eq!(generation_of(&f.tickets, "s1"), None, "{state:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_start_ends_no_boot_for_a_ca_that_signs_nothing_since_the_check_of_the_call() {
+    // The CA ends in a day and an hour.
+    let now = SystemTime::now();
+    let clock = Arc::new(Mutex::new(now));
+    let f = fixture_of(ca_until(now + 25 * HOUR), {
+        let clock = clock.clone();
+        move || *clock.lock().unwrap()
+    });
+    f.create("s1").await.unwrap();
+    let launch = f.launch("s1");
+    // The agent of the boot that runs reported: the driver has its text.
+    let text = "the sandbox container: the child ended";
+    let first = reported(&f.pooled.launches, Some(&launch.generation), text);
+    assert_eq!(first, Reported::First);
+    f.fake.take_calls();
+
+    // Two hours go by in the first read of the start.
+    f.fake.before("GetActor", move |_| {
+        *clock.lock().unwrap() += 2 * HOUR;
+    });
+    assert!(no_ca(f.start("s1", "generation-2").await));
+    assert_eq!(
+        f.fake.take_calls(),
+        ["GetActor s1", "GetActorEgressPolicy s1"]
+    );
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
+    assert_eq!(f.launch("s1"), launch);
+    assert!(f.admits(&launch));
+    // The start made no ticket: the report of the boot is there still.
+    assert_eq!(f.tickets.failed("s1", "uid-1").as_deref(), Some(text));
+    assert_eq!(generation_of(&f.tickets, "s1"), None);
+}
+
+#[tokio::test]
 async fn a_start_binds_the_activation_of_its_resume_to_its_launch() {
     let f = fixture();
     f.create("s1").await.unwrap();

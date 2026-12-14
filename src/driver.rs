@@ -153,6 +153,10 @@ impl SubstrateComputeDriver {
     /// for `Since::Changed`. For `Since::Same`, `read` is no older than the
     /// launch that the start ends or takes the place of. For `Since::Over`
     /// that launch is `retired`, and `read` shows its actor with no boot.
+    ///
+    /// The call asked the CA of the agents before its reads
+    /// (`Launches::can_launch`). The start asks again, and ends no boot for
+    /// a CA that signs nothing since then.
     async fn start(
         &self,
         actor: &ateapi::ObjectRef,
@@ -164,6 +168,7 @@ impl SubstrateComputeDriver {
         let name = &actor.name;
         let uid = uid_of(read);
         let (route, generation) = (launch.route.clone(), launch.generation.clone());
+        self.launches.can_launch()?;
         let still = || self.launches.since(name, seen, read) != Since::Changed;
         let start = self
             .tickets
@@ -735,6 +740,8 @@ impl ComputeDriver for SubstrateComputeDriver {
             .unwrap_or_default();
         require_launch_authentication(&launch_authentication)?;
         let _turn = self.launches.order.take(&actor_name).await;
+        // Before the first call: the actor of a create would get no launch.
+        self.launches.can_launch()?;
         let atespace = self.config.substrate.atespace.clone();
 
         let template = shape::template(&self.config, &self.key, &request.image, request.size);
@@ -856,6 +863,9 @@ impl ComputeDriver for SubstrateComputeDriver {
             name: actor_name.clone(),
         };
         let _turn = self.launches.order.take(&actor_name).await;
+        // Before the first call: the start would end the boot that runs for
+        // a boot that gets no launch.
+        self.launches.can_launch()?;
         let seen = self.launches.seen(&actor_name);
         let read = self
             .control

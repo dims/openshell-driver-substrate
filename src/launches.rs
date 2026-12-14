@@ -292,6 +292,13 @@ impl Launches {
         })
     }
 
+    /// `FAILED_PRECONDITION` while the CA of the agents signs no
+    /// certificate (`Issuer::check`): the agent of a boot would get no
+    /// launch.
+    pub fn can_launch(&self) -> Result<(), Status> {
+        self.issuer.check().map_err(Status::failed_precondition)
+    }
+
     /// The pool stops the instance of `route`.
     pub fn withdraw(&self, route: &str, why: &str) {
         tracing::info!(route = %route, why = %why, "withdraw");
@@ -693,6 +700,18 @@ pub(crate) mod tests {
         tickets: Arc<Tickets>,
         notices: Notices,
     ) -> Pooled {
+        let now = std::time::SystemTime::now;
+        pooled_of(registry, tickets, notices, ca("agents"), now)
+    }
+
+    /// With `agents_ca` as the CA of the agents, and `now` as its clock.
+    pub(crate) fn pooled_of(
+        registry: Arc<Registry>,
+        tickets: Arc<Tickets>,
+        notices: Notices,
+        agents_ca: (String, String),
+        now: impl Fn() -> std::time::SystemTime + Send + Sync + 'static,
+    ) -> Pooled {
         let supervision = SharedSupervision::new();
         let placement = Arc::new(Placement {
             controller: supervision.controller().clone(),
@@ -704,13 +723,12 @@ pub(crate) mod tests {
         supervision
             .controller()
             .install_placement(placement.clone());
-        let agents_ca = ca("agents");
         let launches = Launches::new(
             supervision.clone(),
             registry.clone(),
             tickets.clone(),
             notices.clone(),
-            Issuer::new(&agents_ca.0, &agents_ca.1).unwrap(),
+            Issuer::new_with_clock(&agents_ca.0, &agents_ca.1, now).unwrap(),
             Front {
                 host: "front.test".to_string(),
                 port: 8443,

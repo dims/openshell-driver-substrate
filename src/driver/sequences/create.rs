@@ -48,6 +48,16 @@ async fn create_makes_the_template_the_actor_and_the_policy_and_resumes_with_a_t
 }
 
 #[tokio::test]
+async fn a_create_with_a_ca_that_signs_nothing_sends_no_call_and_makes_no_record() {
+    let f = fixture_of_a_ca_that_ends();
+    assert!(no_ca(f.create("s1").await));
+    assert!(f.fake.take_calls().is_empty());
+    assert_eq!(f.state("s1"), None);
+    assert!(f.driver.registry.names().is_empty());
+    assert_eq!(generation_of(&f.tickets, "s1"), None);
+}
+
+#[tokio::test]
 async fn create_records_the_name_before_the_actor_exists() {
     let f = fixture();
     // The create ends at CreateActor: the name is on the disk before it.

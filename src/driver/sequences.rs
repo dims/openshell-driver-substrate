@@ -5,7 +5,7 @@
 //! request makes, their order, and what the driver keeps.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use openshell_core::driver_utils::{
     CONDITION_WORKSPACE_VALIDATION_FAILED, WORKSPACE_VALIDATION_FAILED_MESSAGE,
@@ -24,9 +24,9 @@ use crate::ateapi::{self, ActorState};
 use crate::config::{self, Config};
 use crate::fake::{CRASH_MESSAGE, FakeControl};
 use crate::frontapi::Term;
-use crate::launches::tests::{Pooled, pooled_with};
+use crate::launches::tests::{Pooled, pooled_of, pooled_with};
 use crate::launches::{Launches, Since};
-use crate::leaf::tests::client_key;
+use crate::leaf::tests::{ca, ca_until, client_key};
 use crate::plan::tests::{launch_authentication, launch_of};
 use crate::registry::{LaunchState, Launched, Registry};
 use crate::tickets::{Answer, Reported, Tickets};
@@ -57,13 +57,43 @@ fn config() -> Config {
     config::tests::example()
 }
 
+const HOUR: Duration = Duration::from_secs(60 * 60);
+
 fn fixture() -> Fixture {
+    fixture_of(ca("agents"), SystemTime::now)
+}
+
+/// A driver whose CA of the agents is in its last day: it signs nothing.
+fn fixture_of_a_ca_that_ends() -> Fixture {
+    fixture_of(ca_until(SystemTime::now() + 23 * HOUR), SystemTime::now)
+}
+
+/// What a create and a start answer for a CA that signs nothing.
+fn no_ca(result: Result<(), Status>) -> bool {
+    let err = result.unwrap_err();
+    let text = err.message();
+    err.code() == Code::FailedPrecondition
+        && text.starts_with("the certificate of the CA is valid until ")
+        && text.ends_with(", and that is less than 24 h from now")
+}
+
+/// With `agents_ca` as the CA of the agents, and `now` as its clock.
+fn fixture_of(
+    agents_ca: (String, String),
+    now: impl Fn() -> SystemTime + Send + Sync + 'static,
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let tickets = Arc::new(Tickets::default());
     let registry = Arc::new(Registry::open(dir.path().join("sandboxes")).unwrap());
     let fake = Arc::new(FakeControl::default());
     let took = Arc::new(Mutex::new(Vec::new()));
-    let pooled = pooled_with(registry.clone(), tickets.clone(), Notices::default());
+    let pooled = pooled_of(
+        registry.clone(),
+        tickets.clone(),
+        Notices::default(),
+        agents_ca,
+        now,
+    );
     fake.at_wakeup({
         let (launches, tickets, took) = (pooled.launches.clone(), tickets.clone(), took.clone());
         move |name, uid| {

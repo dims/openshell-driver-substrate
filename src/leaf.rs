@@ -152,6 +152,8 @@ pub struct Issuer {
     issuer: rcgen::Issuer<'static, KeyPair>,
     /// The end of the certificate of the CA.
     not_after: OffsetDateTime,
+    /// The time of each check and each signature.
+    now: Box<dyn Fn() -> SystemTime + Send + Sync>,
 }
 
 impl Issuer {
@@ -168,6 +170,16 @@ impl Issuer {
     /// the clock and the dates of the CA are no reason to refuse a CA here:
     /// [`Issuer::check`] reads them.
     pub fn new(certificate: &str, key: &str) -> Result<Self, String> {
+        Self::new_with_clock(certificate, key, SystemTime::now)
+    }
+
+    /// [`Issuer::new`] with `now` as the clock of each check and each
+    /// signature, in the place of the clock of the system.
+    pub(crate) fn new_with_clock(
+        certificate: &str,
+        key: &str,
+        now: impl Fn() -> SystemTime + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         let key = KeyPair::from_pem(key).map_err(|_| NO_KEY.to_string())?;
         let certificate = CertificateDer::from_pem_slice(certificate.as_bytes())
             .map_err(|e| format!("the certificate: {e}"))?;
@@ -204,7 +216,11 @@ impl Issuer {
         let not_after = parsed.validity().not_after.to_datetime();
         let issuer = rcgen::Issuer::from_ca_cert_der(&certificate, key)
             .map_err(|e| format!("the certificate: {e}"))?;
-        let issuer = Self { issuer, not_after };
+        let issuer = Self {
+            issuer,
+            not_after,
+            now: Box::new(now),
+        };
         issuer.prove(certificate).map_err(|e| {
             format!(
                 "the certificate: a certificate that it signs does not pass the check of a \
@@ -239,7 +255,7 @@ impl Issuer {
     /// An error when the CA ends in less than [`MARGIN`] from now. The dates
     /// of a certificate have whole seconds, and the check has that precision.
     pub fn check(&self) -> Result<(), String> {
-        self.check_at(SystemTime::now())
+        self.check_at((self.now)())
     }
 
     fn check_at(&self, now: SystemTime) -> Result<(), String> {
@@ -263,7 +279,7 @@ impl Issuer {
     /// A client certificate for the key. It ends when the CA ends. A CA
     /// that ends in less than [`MARGIN`] signs nothing.
     pub fn sign(&self, key: &ClientKey) -> Result<Leaf, String> {
-        self.sign_at(key, SystemTime::now())
+        self.sign_at(key, (self.now)())
     }
 
     fn sign_at(&self, key: &ClientKey, now: SystemTime) -> Result<Leaf, String> {
@@ -430,7 +446,7 @@ pub(crate) mod tests {
     }
 
     /// The CA of the agents with a certificate that ends at `end`.
-    fn ca_until(end: SystemTime) -> (String, String) {
+    pub(crate) fn ca_until(end: SystemTime) -> (String, String) {
         let mut params = ca_params("agents");
         params.not_after = date(end).unwrap();
         signed(params)
@@ -876,6 +892,23 @@ pub(crate) mod tests {
             assert_eq!(issuer.check_at(now), Err(refusal(END_TEXT)));
             assert_eq!(issuer.sign_at(&key, now), Err(refusal(END_TEXT)));
         }
+    }
+
+    #[test]
+    fn an_issuer_checks_and_signs_at_the_time_of_its_clock() {
+        let (certificate, key) = ca_until(end());
+        let now = Arc::new(std::sync::Mutex::new(end() - 30 * DAY));
+        let clock = now.clone();
+        let issuer =
+            Issuer::new_with_clock(&certificate, &key, move || *clock.lock().unwrap()).unwrap();
+        let key = spki_der(&client_key().1).unwrap();
+        assert_eq!(issuer.check(), Ok(()));
+        let leaf = issuer.sign(&key).unwrap();
+        assert_eq!(validity(&leaf.pem).0, seconds(end() - 30 * DAY) - 300);
+
+        *now.lock().unwrap() = end() - DAY + SECOND;
+        assert_eq!(issuer.check(), Err(refusal(END_TEXT)));
+        assert_eq!(issuer.sign(&key), Err(refusal(END_TEXT)));
     }
 
     #[test]
