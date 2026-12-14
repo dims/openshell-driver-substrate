@@ -29,6 +29,9 @@ struct Listeners {
     /// The answers to the front of the supervisor pool. A client shows a
     /// certificate of the CA of `relay.front_ca_file`.
     api: endpoint::Listener,
+    /// The text of `relay.front_ca_file`, from the one read that gave `api`
+    /// its roots.
+    front_ca: String,
 }
 
 /// The listeners that `config` names. Both have the certificate of the
@@ -47,28 +50,32 @@ async fn listeners(config: &config::Config) -> Result<Listeners, Error> {
     };
     let endpoint_tls = endpoint::tls(chain.as_bytes(), chain_key.as_bytes(), &network.launch_host)
         .map_err(of_files)?;
+    let front_ca = read(&relay.front_ca_file)?;
     let api_tls = frontapi::tls(
         chain.as_bytes(),
         chain_key.as_bytes(),
         &network.launch_host,
-        read(&relay.front_ca_file)?.as_bytes(),
+        front_ca.as_bytes(),
     )
     .map_err(|e| format!("{}: {}", relay.front_ca_file.display(), of_files(e)))?;
-    let endpoint = endpoint::Listener::new(
-        tokio::net::TcpListener::bind(&network.launch_listen)
-            .await
-            .map_err(|e| format!("{}: {e}", network.launch_listen))?,
-        endpoint_tls,
-    )?;
+    // Both binds come first: the task of a `Listener` keeps its port.
+    let bind = async |listen: &str| {
+        let bound = tokio::net::TcpListener::bind(listen).await;
+        bound.map_err(|e| format!("{listen}: {e}"))
+    };
+    let (endpoint, api) = (
+        bind(&network.launch_listen).await?,
+        bind(&relay.api_listen).await?,
+    );
+    let endpoint = endpoint::Listener::new(endpoint, endpoint_tls)?;
     tracing::info!(listen = %network.launch_listen, "serving the endpoint of the agents");
-    let api = endpoint::Listener::new(
-        tokio::net::TcpListener::bind(&relay.api_listen)
-            .await
-            .map_err(|e| format!("{}: {e}", relay.api_listen))?,
-        api_tls,
-    )?;
+    let api = endpoint::Listener::new(api, api_tls)?;
     tracing::info!(listen = %relay.api_listen, "serving the front of the supervisor pool");
-    Ok(Listeners { endpoint, api })
+    Ok(Listeners {
+        endpoint,
+        api,
+        front_ca,
+    })
 }
 
 /// The driver and the server of its two listeners: the endpoint of the
@@ -109,7 +116,6 @@ pub async fn start(
         read(&config.tokens.jwks_ca_file)?.as_bytes(),
     )?;
     let relay = &config.relay;
-    let front_ca = read(&relay.front_ca_file)?;
     let issuer = leaf::Issuer::new(
         &read(&relay.client_ca_cert_file)?,
         &read(&relay.client_ca_key_file)?,
@@ -126,6 +132,7 @@ pub async fn start(
     if let Err(err) = issuer.check() {
         tracing::warn!(%err, "no sandbox starts: the CA of the agents signs no certificate");
     }
+    let listeners = listeners(&config).await?;
     let launches = Launches::new(
         supervision,
         registry.clone(),
@@ -135,7 +142,7 @@ pub async fn start(
         Front {
             host: relay.front_host.clone(),
             port: relay.front_port,
-            ca_pem: front_ca,
+            ca_pem: listeners.front_ca,
         },
     );
     let endpoint = Arc::new(endpoint::Endpoint {
@@ -147,7 +154,6 @@ pub async fn start(
         notices: notices.clone(),
         key: key.clone(),
     });
-    let listeners = listeners(&config).await?;
 
     let control = ApiControl::new(&config.control)?;
     let driver =
@@ -182,16 +188,24 @@ mod tests {
         send(super::start(std::path::Path::new(""), supervision));
     }
 
-    #[tokio::test]
-    async fn the_front_reaches_the_api_and_an_agent_reaches_the_endpoint_only() {
+    /// The files of a deployment and the configuration that names them.
+    struct Deployment {
+        config: config::Config,
+        /// The certificate of the endpoint, which names `driver.test`.
+        certificate: String,
+        front_ca: (String, String),
+        agents_ca: (String, String),
+        _dir: tempfile::TempDir,
+    }
+
+    /// A deployment whose two listeners take a free port each.
+    fn deployment() -> Deployment {
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str, text: &str| {
             let path = dir.path().join(name);
             std::fs::write(&path, text).unwrap();
             path
         };
-        // The files of a deployment: the certificate of the endpoint, and
-        // the CA of the front and the one of the agents.
         let (front_ca, agents_ca) = (ca("front"), ca("agents"));
         let (certificate, key) = endpoint::tests::certificate("driver.test");
         let mut config = config::tests::example();
@@ -204,9 +218,29 @@ mod tests {
         relay.front_ca_file = file("front-ca.crt", &front_ca.0);
         relay.client_ca_cert_file = file("agents-ca.crt", &agents_ca.0);
         relay.client_ca_key_file = file("agents-ca.key", &agents_ca.1);
+        Deployment {
+            config,
+            certificate,
+            front_ca,
+            agents_ca,
+            _dir: dir,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_front_reaches_the_api_and_an_agent_reaches_the_endpoint_only() {
+        let Deployment {
+            config,
+            certificate,
+            front_ca,
+            agents_ca,
+            _dir,
+        } = deployment();
+        let listeners = listeners(&config).await.unwrap();
+        // The relay of an agent verifies the front with this text.
+        assert_eq!(listeners.front_ca, front_ca.0);
 
         // Each listener serves one page. Its port.
-        let listeners = listeners(&config).await.unwrap();
         let app = || Router::new().route("/", get(async || "an answer"));
         let serve = |listener: endpoint::Listener| {
             let port = axum::serve::Listener::local_addr(&listener).unwrap().port();
@@ -238,7 +272,30 @@ mod tests {
             let refused = ask(api, identity).await;
             assert!(refused.is_err(), "{refused:?}");
         }
+        // The listener goes on after a client that it refused.
+        assert_eq!(ask(api, Some(client(&front_ca))).await, Ok(StatusCode::OK));
         // An agent shows no certificate to the endpoint.
         assert_eq!(ask(endpoint, None).await, Ok(StatusCode::OK));
+    }
+
+    #[tokio::test]
+    async fn a_start_with_no_port_for_the_api_keeps_no_port_of_the_endpoint() {
+        let mut deployment = deployment();
+        let config = &mut deployment.config;
+        // Another listener has the port of the API.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // The port of the endpoint is free: the listener that had it ends
+        // with its statement.
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr();
+        let free = free.unwrap().to_string();
+        config.network.launch_listen = free.clone();
+        config.relay.api_listen = taken.local_addr().unwrap().to_string();
+
+        let err = listeners(config).await.err().unwrap().to_string();
+        assert!(err.starts_with(&config.relay.api_listen), "{err}");
+        // A later start takes the port of the endpoint.
+        std::net::TcpListener::bind(&free).unwrap();
     }
 }
