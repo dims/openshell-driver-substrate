@@ -44,6 +44,7 @@ pub mod limits;
 pub mod plan;
 pub mod registry;
 pub mod shape;
+pub mod startup;
 pub mod substrate;
 pub mod tickets;
 mod watch;
