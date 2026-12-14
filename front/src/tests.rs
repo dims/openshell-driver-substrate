@@ -1257,10 +1257,6 @@ async fn the_calls_for_the_terms_that_fail_are_counted_and_close_no_pair() {
     for (index, line) in failed.iter().enumerate() {
         assert_eq!(field(line, "misses="), index as u64 + 1, "{line}");
     }
-    let stale: Vec<u64> = failed.iter().map(|line| field(line, "stale_ms=")).collect();
-    // The time is from the last good call: the third miss is two intervals
-    // of 20 ms after the first one.
-    assert!(stale.is_sorted() && stale[2] >= 40, "{stale:?}");
     echo(&mut client, &mut member).await;
     // The answer of before the failures: it changes nothing, and the line
     // comes all the same.
@@ -1276,6 +1272,26 @@ async fn the_calls_for_the_terms_that_fail_are_counted_and_close_no_pair() {
     world.driver.terms_applied().await;
     assert_eq!(world.lines(&["recovered_after="]).len(), 1);
     echo(&mut client, &mut member).await;
+}
+
+#[tokio::test]
+async fn the_stale_time_of_a_call_that_fails_is_from_the_last_good_call() {
+    let world = World::start(|_| {}).await;
+    let _pair = world.pair(ROUTE).await;
+    // The driver answers no call from here on, and the clock of the test
+    // goes on only while each task waits: each call ends at its limit.
+    world.driver.hold_terms.send_replace(true);
+    tokio::time::pause();
+    let timeout = ["event=terms", "result=timeout"];
+    let first = world.line(&[timeout[0], timeout[1], "misses=1 "]).await;
+    let began = tokio::time::Instant::now();
+    let third = world.line(&[timeout[0], timeout[1], "misses=3 "]).await;
+    let between = began.elapsed().as_millis();
+    let (first, third) = (field(&first, "stale_ms="), field(&third, "stale_ms="));
+    assert!(
+        between > 0 && u128::from(third) >= u128::from(first) + between,
+        "{first} {third} {between}"
+    );
 }
 
 #[tokio::test]

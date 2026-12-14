@@ -34,5 +34,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 [dev-dependencies]
 # The certificates of the tests.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# The clock of a test that stands.
+tokio = { version = "1.53", features = ["test-util"] }
 # The peers of the tests that have TLS 1.2 only. The front has no TLS 1.2.
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
