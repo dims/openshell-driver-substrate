@@ -95,8 +95,10 @@ flowchart TB
 
 Colors: green is stock OpenShell, blue is this repository, orange is
 Substrate, purple is inside the guest, light green is Substrate's network edge.
+The diagram leaves out the supervisor pod of the linked gateway, and that
+gateway's call to the Kubernetes API.
 
-Three trust domains meet here:
+Four trust domains meet here:
 
 | Domain | Runs | Trusts |
 |---|---|---|

@@ -178,10 +178,13 @@ OpenShell's gateway with the driver registered as `substrate`, as OpenShell's
 own gateway binary links its Kubernetes driver. The gateway's configuration
 selects it with `compute_driver = "substrate"` and names the driver's file in
 `[openshell.drivers.substrate] config_file`. In this form the gateway also
-hosts OpenShell's pool of shared supervisors, and the driver writes the
-gateway's supervisor token to the Secret that `supervisor_namespace` and
-`supervisor_token_secret` of that table name. No sandbox runs on the pool
-yet: each sandbox has its own supervisor. The harness runs this form. The
+hosts OpenShell's pool of shared supervisors, and writes its supervisor
+token (`gateway/src/token.rs`) to the Secret that `supervisor_namespace` and
+`supervisor_token_secret` of that table name. Both keys are required. This
+gateway starts only in a pod, and patches the Secret with the pod's
+ServiceAccount token. The Secret must exist, and a Role must let that
+ServiceAccount patch it. No sandbox runs on the pool yet: each sandbox has
+its own supervisor. The harness runs this form. The
 binary `openshell-driver-substrate` serves the same driver out of process
 over a Unix socket, as OpenShell's in-tree `openshell-driver-podman` /
 `-docker` / `-vm` binaries do. A stock gateway picks it up with
@@ -211,12 +214,12 @@ agent/                the agent: the first process of both containers of an acto
 docs/                 architecture, shortcomings
 examples/helpdesk/    the example workload: a Python agent on a stock Python image, and the optional model endpoint
 harness/
-  gateway/            the gateway pod: Deployment, image, gateway.toml, driver.toml, access policy
+  gateway/            the gateway pod and the supervisor pod: Deployments, image, gateway.toml, driver.toml, access policy
   conformance/        the image and the list of unsupported tests for OpenShell's conformance tests
   manifests/          the WorkerPool
   scripts/prep-host.sh  packages, Docker, Go, kind, kubectl and Rust on Ubuntu 24.04
   scripts/kind-up.sh    Substrate on kind, the roots of its egress, the pool and the atespace
-  scripts/gateway-up.sh the gateway with this driver in the cluster, the images of an actor, the openshell CLI
+  scripts/gateway-up.sh the gateway with this driver and one shared supervisor in the cluster, the images of an actor, the openshell CLI
   scripts/client-config.sh a configuration home for a client that verifies the gateway's certificate
   scripts/gateway-test.sh two sandboxes through the gateway, start to finish
   scripts/soak.sh       gateway-test.sh N times in a row
