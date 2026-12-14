@@ -3579,6 +3579,7 @@ dependencies = [
  "openshell-sandbox-backend",
  "openshell-substrate-wire",
  "openshell-supervisor-control",
+ "pem 4.0.0",
  "prost",
  "prost-types",
  "protoc-bin-vendored",

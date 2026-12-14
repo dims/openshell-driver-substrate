@@ -44,9 +44,11 @@ pub struct Relay {
     pub front_port: u16,
     /// The CA of the front. An agent verifies the front with it, and it
     /// signs the client certificate that the front shows to the driver.
+    /// The file holds certificates only: each agent gets them.
     pub front_ca_file: PathBuf,
     /// The only name in the subjectAltName of that client certificate, a
-    /// DNS name in lower case. The driver takes a question from a
+    /// DNS name in lower case. It is no address: its last label does not
+    /// have digits only. The driver takes a question from a
     /// certificate with this name only. The driver cannot check that the
     /// CA gives the name to the front only.
     pub front_client_name: String,
@@ -273,6 +275,17 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "relay.front_client_name {name:?} is not a DNS name in lower case"
         ));
     }
+    // A tool that makes a certificate can write a name with digits only in
+    // its last label as an address, and the driver compares a DNS name only.
+    if name
+        .rsplit('.')
+        .next()
+        .is_some_and(|last| last.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(format!(
+            "relay.front_client_name {name:?} must have a non-digit in its last label"
+        ));
+    }
     if let Some(ip) = network
         .host_gateway_ip
         .filter(|ip| ip.octets()[0] == 0 || ip.is_loopback() || ip.is_link_local())
@@ -402,6 +415,11 @@ pub(crate) mod tests {
         assert_eq!(longest.len(), 253);
         let named = example_text().replace("openshell-front-client.internal", &longest);
         assert_eq!(parse(&named).unwrap().relay.front_client_name, longest);
+        // Digits only in a label that is not the last one.
+        for name in ["1.example", "10.front.internal"] {
+            let named = example_text().replace("openshell-front-client.internal", name);
+            assert_eq!(parse(&named).unwrap().relay.front_client_name, name);
+        }
         assert_eq!(config.relay.api_listen, "0.0.0.0:8444");
         assert_eq!(
             config.relay.client_ca_key_file,
@@ -686,6 +704,25 @@ pub(crate) mod tests {
                 "-client.internal\"",
                 "-client-.internal\"",
                 "relay.front_client_name \"openshell-front-client-.internal\"",
+            ),
+            (
+                "a name of the front that is the text of an address",
+                "\"openshell-front-client.internal\"",
+                "\"10.0.0.5\"",
+                "relay.front_client_name \"10.0.0.5\" must have a non-digit in its last label",
+            ),
+            (
+                "a name of the front with digits only in its last label",
+                "-client.internal\"",
+                "-client.internal.7\"",
+                "relay.front_client_name \"openshell-front-client.internal.7\" must have a \
+                 non-digit in its last label",
+            ),
+            (
+                "a name of the front that is one label of digits",
+                "\"openshell-front-client.internal\"",
+                "\"17790\"",
+                "relay.front_client_name \"17790\" must have a non-digit in its last label",
             ),
             (
                 "no address for the front",

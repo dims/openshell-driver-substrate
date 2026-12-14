@@ -9,6 +9,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use openshell_supervisor_control::SharedSupervision;
+use tokio_rustls::rustls::pki_types::CertificateDer;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
 
 use crate::launches::{Front, Launches};
 use crate::{
@@ -22,6 +24,42 @@ fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The certificates of `text` in DER. `text` is the content of
+/// `relay.front_ca_file`: CERTIFICATE blocks and white space only, with one
+/// block or more. An error is the fault, with no byte of `text`: such a file
+/// can hold a key.
+fn certificates(text: &str) -> Result<Vec<CertificateDer<'static>>, &'static str> {
+    let base64 = |line: &str| {
+        line.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    };
+    let mut in_block = false;
+    for line in text.lines().map(str::trim_end) {
+        match (in_block, line) {
+            (false, "-----BEGIN CERTIFICATE-----") => in_block = true,
+            (true, "-----END CERTIFICATE-----") => in_block = false,
+            (false, "") => {}
+            (true, line) if base64(line) => {}
+            (false, line) if line.starts_with("-----BEGIN ") => {
+                return Err("a block that is no CERTIFICATE block");
+            }
+            (false, _) => return Err("text outside a CERTIFICATE block"),
+            (true, _) => return Err("a CERTIFICATE block with a line that is not base64"),
+        }
+    }
+    if in_block {
+        return Err("a CERTIFICATE block with no end");
+    }
+    // The text of a PEM error can have a byte of `text`.
+    let certificates = CertificateDer::pem_slice_iter(text.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "a CERTIFICATE block that does not decode")?;
+    if certificates.is_empty() {
+        return Err("no certificate");
+    }
+    Ok(certificates)
+}
+
 /// The two listeners of the driver, each one bound and with its TLS.
 struct Listeners {
     /// The endpoint of the agents. A client shows no certificate.
@@ -30,8 +68,9 @@ struct Listeners {
     /// certificate of the front: one of the CA of `relay.front_ca_file`
     /// whose only name is `relay.front_client_name`.
     api: endpoint::Listener,
-    /// The text of `relay.front_ca_file`, from the one read that gave `api`
-    /// its roots.
+    /// The certificates of `relay.front_ca_file` in PEM, from the one read
+    /// of the file: the roots of `api`, and the text for the agents. It
+    /// holds no other text of the file.
     front_ca: String,
 }
 
@@ -51,7 +90,20 @@ async fn listeners(config: &config::Config) -> Result<Listeners, Error> {
     };
     let endpoint_tls = endpoint::tls(chain.as_bytes(), chain_key.as_bytes(), &network.launch_host)
         .map_err(of_files)?;
-    let front_ca = read(&relay.front_ca_file)?;
+    let front_ca = certificates(&read(&relay.front_ca_file)?).map_err(|fault| {
+        format!(
+            "{}: the file holds certificates only, and it has {fault}",
+            relay.front_ca_file.display()
+        )
+    })?;
+    // The text for the agents: each certificate in PEM again.
+    let lines = pem::EncodeConfig::new().set_line_ending(pem::LineEnding::LF);
+    let front_ca: String = front_ca
+        .iter()
+        .map(|certificate| {
+            pem::encode_config(&pem::Pem::new("CERTIFICATE", &certificate[..]), lines)
+        })
+        .collect();
     let api_tls = frontapi::tls(
         chain.as_bytes(),
         chain_key.as_bytes(),
@@ -174,15 +226,18 @@ pub async fn start(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use axum::Router;
     use axum::http::StatusCode;
     use axum::routing::get;
     use rcgen::{CustomExtension, DnType, SanType};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
     use tokio_rustls::rustls::crypto::aws_lc_rs;
-    use tokio_rustls::rustls::pki_types::pem::PemObject;
-    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use tokio_rustls::rustls::pki_types::{PrivateKeyDer, ServerName};
     use tokio_rustls::rustls::sign::{CertifiedKey, SingleCertAndKey};
-    use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+    use tokio_rustls::rustls::{ClientConfig, HandshakeKind, RootCertStore};
 
     use super::*;
     use crate::frontapi::tests::{FRONT, agent_of, for_client, front_of, identity, signed};
@@ -460,6 +515,171 @@ mod tests {
         assert_eq!(ask(&key).await, Ok(StatusCode::OK));
         let refused = ask(&another_key).await;
         assert!(refused.is_err(), "{refused:?}");
+    }
+
+    #[tokio::test]
+    async fn each_connection_of_the_front_to_the_api_is_a_full_handshake() {
+        let Deployment {
+            config,
+            certificate,
+            front_ca,
+            _dir,
+            ..
+        } = deployment();
+        let api = serve(listeners(&config).await.unwrap().api);
+        let der = |pem: &str| CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+        let (front, key) = front_of(&front_ca);
+        let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(der(&certificate)).unwrap();
+        // One configuration for both connections. It keeps the sessions of
+        // a server, and rustls offers a session only with the verifier and
+        // the client certificate of the configuration that got it.
+        let tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![der(&front)], key)
+            .unwrap();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+        // A step that does not end fails the test.
+        let limit = Duration::from_secs(10);
+        for connection in ["the first connection", "the second connection"] {
+            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", api));
+            let tcp = timeout(limit, tcp).await.expect(connection).unwrap();
+            let name = ServerName::try_from("driver.test").unwrap();
+            let stream = timeout(limit, connector.connect(name, tcp)).await;
+            let mut stream = stream.expect(connection).unwrap();
+            let request = b"GET / HTTP/1.1\r\nHost: driver.test\r\nConnection: close\r\n\r\n";
+            stream.write_all(request).await.unwrap();
+            // To the end of the connection: the client then read each
+            // ticket that the server sent.
+            let mut answer = String::new();
+            let read = timeout(limit, stream.read_to_string(&mut answer)).await;
+            read.expect(connection).unwrap();
+            assert!(
+                answer.starts_with("HTTP/1.1 200 OK\r\n"),
+                "{connection}: {answer}"
+            );
+            let kind = stream.get_ref().1.handshake_kind();
+            assert_eq!(kind, Some(HandshakeKind::Full), "{connection}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_start_refuses_a_file_of_the_ca_of_the_front_with_more_than_certificates() {
+        let Deployment {
+            config,
+            front_ca: (certificate, key),
+            _dir,
+            ..
+        } = deployment();
+        let file = &config.relay.front_ca_file;
+        let encrypted = key.replace("PRIVATE KEY", "ENCRYPTED PRIVATE KEY");
+        let unknown = certificate.replace("CERTIFICATE", "TRUSTED CERTIFICATE");
+        let no_end = certificate.replace("-----END CERTIFICATE-----\n", "");
+        let other_block = "a block that is no CERTIFICATE block";
+        for (what, text, fault) in [
+            (
+                "a key before the certificate",
+                format!("{key}{certificate}"),
+                other_block,
+            ),
+            (
+                "a key after the certificate",
+                format!("{certificate}{key}"),
+                other_block,
+            ),
+            (
+                "an encrypted key",
+                format!("{encrypted}{certificate}"),
+                other_block,
+            ),
+            (
+                "a block with an unknown label",
+                format!("{certificate}{unknown}"),
+                other_block,
+            ),
+            (
+                "text between two blocks",
+                format!("{certificate}the next root\n{certificate}"),
+                "text outside a CERTIFICATE block",
+            ),
+            (
+                "a block in a block",
+                format!("{no_end}{key}-----END CERTIFICATE-----\n"),
+                "a CERTIFICATE block with a line that is not base64",
+            ),
+            (
+                "a block with no end",
+                no_end.clone(),
+                "a CERTIFICATE block with no end",
+            ),
+            (
+                "a block whose first line ends with a tab, after a certificate",
+                format!(
+                    "{certificate}{}",
+                    certificate.replacen("-----\n", "-----\t\n", 1)
+                ),
+                "a CERTIFICATE block that does not decode",
+            ),
+            (
+                "a block of one base64 digit",
+                "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n".to_string(),
+                "a CERTIFICATE block that does not decode",
+            ),
+            ("an empty file", String::new(), "no certificate"),
+            (
+                "white space only",
+                " \n\t\r\n".to_string(),
+                "no certificate",
+            ),
+        ] {
+            std::fs::write(file, text).unwrap();
+            let err = listeners(&config).await.err().expect(what).to_string();
+            // The name of the file and the fault: no byte of the file.
+            let fault = format!("the file holds certificates only, and it has {fault}");
+            assert_eq!(err, format!("{}: {fault}", file.display()), "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agents_get_the_certificates_of_the_ca_of_the_front_and_no_other_text() {
+        let Deployment {
+            config,
+            certificate,
+            front_ca,
+            _dir,
+            ..
+        } = deployment();
+        // A rotation: the file has two roots. The lines of the first one
+        // end with CR LF, and white space is around each block.
+        let next_ca = ca("front");
+        let file = format!(
+            "\n{} \r\n\n{}\t\n",
+            front_ca.0.replace('\n', "\r\n"),
+            next_ca.0
+        );
+        std::fs::write(&config.relay.front_ca_file, file).unwrap();
+        let listeners = listeners(&config).await.unwrap();
+        // The two certificates, as rcgen writes them.
+        let for_agents = &listeners.front_ca;
+        assert_eq!(*for_agents, format!("{}{}", front_ca.0, next_ca.0));
+        // An agent reads the roots of its relay with these calls.
+        let mut roots = RootCertStore::empty();
+        let mut read = Vec::new();
+        for certificate in CertificateDer::pem_slice_iter(for_agents.as_bytes()) {
+            read.push(certificate.unwrap());
+            roots.add(read.last().unwrap().clone()).unwrap();
+        }
+        let der = |pem: &str| CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+        assert_eq!(read, [der(&front_ca.0), der(&next_ca.0)]);
+        // The front of each root reaches the API.
+        let api = serve(listeners.api);
+        for ca in [&front_ca, &next_ca] {
+            let front = Some(identity(&front_of(ca)));
+            assert_eq!(ask(&certificate, api, front).await, Ok(StatusCode::OK));
+        }
     }
 
     #[tokio::test]

@@ -24,8 +24,8 @@ use tokio_rustls::rustls::client::danger::HandshakeSignatureValid;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, UnixTime};
-use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use tokio_rustls::rustls::server::{NoServerSessionStorage, WebPkiClientVerifier};
 use tokio_rustls::rustls::version::TLS13;
 use tokio_rustls::rustls::{
     self, CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
@@ -320,7 +320,8 @@ impl ClientCertVerifier for FrontOnly {
 /// The TLS of the listener, which is TLS 1.3: the certificate chain and the
 /// key of the endpoint of the agents, which name `host`, and the client
 /// certificate of the front: one of `client_roots` signed it, and its only
-/// name is `client_name`, byte for byte. No connection goes on without it.
+/// name is `client_name`, byte for byte. No connection goes on without it:
+/// each handshake is a full one.
 /// `client_name` is a DNS name in lower case: [`crate::config::parse`]
 /// checks its form, and this function does not.
 pub fn tls(
@@ -353,6 +354,10 @@ pub fn tls(
         .with_client_cert_verifier(Arc::new(verifier))
         .with_single_cert(chain, key)
         .map_err(|e| format!("the certificate and the key: {e}"))?;
+    // A resumed session runs no check of the client certificate, so the
+    // listener keeps no session and sends no ticket.
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
     // `axum::serve` speaks HTTP/1 here.
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))
