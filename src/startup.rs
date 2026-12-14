@@ -77,7 +77,9 @@ pub async fn start(
         )
     })?;
     let endpoint_listener = endpoint::Listener::new(
-        tokio::net::TcpListener::bind(&network.launch_listen).await?,
+        tokio::net::TcpListener::bind(&network.launch_listen)
+            .await
+            .map_err(|e| format!("{}: {e}", network.launch_listen))?,
         endpoint_tls,
     )?;
     tracing::info!(listen = %network.launch_listen, "serving the endpoint of the agents");

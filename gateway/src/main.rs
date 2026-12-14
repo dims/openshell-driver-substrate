@@ -49,7 +49,7 @@ impl ComputeDriverFactory for Factory {
         // The driver refuses a create or start that the gateway did not sign.
         if !context.gateway_launch_signing_enabled() {
             return Err(Error::config(
-                "the substrate driver needs [openshell.gateway.gateway_jwt]: it runs a sandbox only on a launch the gateway signs",
+                "the substrate driver runs a sandbox only on a launch the gateway signs: configure openshell.gateway.gateway_jwt or the package-managed local signing keys",
             ));
         }
         let table: Table = context.driver_config()?;
@@ -58,7 +58,7 @@ impl ComputeDriverFactory for Factory {
         let secret = required(table.supervisor_token_secret, "supervisor_token_secret")?;
         let (driver, endpoint_server) = startup::start(&config_file)
             .await
-            .map_err(|e| Error::config(e.to_string()))?;
+            .map_err(|e| Error::execution(e.to_string()))?;
         // After the driver's clients: this one sets the TLS provider of the process.
         let secrets = token::secrets(&namespace).map_err(Error::config)?;
         // The gateway hosts the supervisor pool from this call on.
@@ -73,7 +73,9 @@ impl ComputeDriverFactory for Factory {
         ));
         self.endpoint_server
             .try_send(tokio::spawn(endpoint_server))
-            .map_err(|_| Error::config("the gateway built the substrate driver two times"))?;
+            .map_err(|_| {
+                Error::execution("nothing takes the server of the endpoint of the agents")
+            })?;
         Ok(ComputeDriverInstance::InProcess(Arc::new(driver)))
     }
 
