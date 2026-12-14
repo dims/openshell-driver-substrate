@@ -43,6 +43,8 @@ jwks_ca_file = "/etc/ate/ctb.crt"
 front_host = "${FRONT_HOST}"
 front_port = ${FRONT_PORT}
 front_ca_file = "/etc/openshell-front-ca/ca.crt"
+# The name in the client certificate of the front.
+front_client_name = "${FRONT_CLIENT_NAME}"
 client_ca_cert_file = "/etc/openshell-relay-client-ca/tls.crt"
 client_ca_key_file = "/etc/openshell-relay-client-ca/tls.key"
 api_listen = "0.0.0.0:${FRONT_API_PORT}"

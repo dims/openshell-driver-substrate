@@ -42,10 +42,14 @@ pub struct Relay {
     /// egress.
     pub front_host: String,
     pub front_port: u16,
-    /// The CA of the front. An agent verifies the front with it, and the
-    /// driver takes a question of the front from a client certificate of
-    /// it only.
+    /// The CA of the front. An agent verifies the front with it, and it
+    /// signs the client certificate that the front shows to the driver.
     pub front_ca_file: PathBuf,
+    /// The only name in the subjectAltName of that client certificate, a
+    /// DNS name in lower case. The driver takes a question from a
+    /// certificate with this name only. The driver cannot check that the
+    /// CA gives the name to the front only.
+    pub front_client_name: String,
     /// The CA that signs the client certificate of each agent, and its key.
     /// The front verifies an agent with the certificate.
     pub client_ca_cert_file: PathBuf,
@@ -253,6 +257,22 @@ pub fn parse(text: &str) -> Result<Config, String> {
             return Err(format!("the port of {key} {host:?} is 0"));
         }
     }
+    // The driver compares the name with the one of a certificate byte for
+    // byte.
+    let name = &relay.front_client_name;
+    let label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+    };
+    if name.len() > 253 || !name.split('.').all(label) {
+        return Err(format!(
+            "relay.front_client_name {name:?} is not a DNS name in lower case"
+        ));
+    }
     if let Some(ip) = network
         .host_gateway_ip
         .filter(|ip| ip.octets()[0] == 0 || ip.is_loopback() || ip.is_link_local())
@@ -327,6 +347,7 @@ pub(crate) mod tests {
                 "openshell-front.openshell-supervisor.svc.cluster.local",
             ),
             ("FRONT_PORT", "8443"),
+            ("FRONT_CLIENT_NAME", "openshell-front-client.internal"),
             ("FRONT_API_PORT", "8444"),
             ("WORKLOAD_UID", "1000"),
             ("WORKLOAD_GID", "1001"),
@@ -339,6 +360,12 @@ pub(crate) mod tests {
 
     pub(crate) fn example() -> Config {
         parse(&example_text()).unwrap()
+    }
+
+    /// The longest name of the front that the configuration takes: 253
+    /// bytes, in labels of 63 bytes or less.
+    pub(crate) fn longest_name() -> String {
+        [63, 63, 63, 61].map(|length| "a".repeat(length)).join(".")
     }
 
     #[test]
@@ -367,6 +394,14 @@ pub(crate) mod tests {
                 8443
             )
         );
+        assert_eq!(
+            config.relay.front_client_name,
+            "openshell-front-client.internal"
+        );
+        let longest = longest_name();
+        assert_eq!(longest.len(), 253);
+        let named = example_text().replace("openshell-front-client.internal", &longest);
+        assert_eq!(parse(&named).unwrap().relay.front_client_name, longest);
         assert_eq!(config.relay.api_listen, "0.0.0.0:8444");
         assert_eq!(
             config.relay.client_ca_key_file,
@@ -402,6 +437,9 @@ pub(crate) mod tests {
     #[test]
     fn refuses_a_file_with_a_wrong_value() {
         let text = example_text();
+        // One byte more than the longest label, and than the longest name.
+        let long_label = format!("\"{}.", "a".repeat(64));
+        let long_name = format!("\"{}a\"", longest_name());
         for (what, from, to, error) in [
             (
                 "a key with a wrong name",
@@ -588,6 +626,66 @@ pub(crate) mod tests {
                 "front_port = 8443",
                 "front_port = 0",
                 "the port of relay.front_host",
+            ),
+            (
+                "a front with no name",
+                "front_client_name = \"openshell-front-client.internal\"\n",
+                "",
+                "missing field `front_client_name`",
+            ),
+            (
+                "an empty name of the front",
+                "\"openshell-front-client.internal\"",
+                "\"\"",
+                "relay.front_client_name \"\" is not a DNS name in lower case",
+            ),
+            (
+                "a name of the front with a wildcard",
+                "\"openshell-front-client.",
+                "\"*.",
+                "relay.front_client_name \"*.internal\"",
+            ),
+            (
+                "a name of the front in upper case",
+                "\"openshell-front-client.",
+                "\"Openshell-front-client.",
+                "relay.front_client_name \"Openshell-front-client.internal\"",
+            ),
+            (
+                "a name of the front with an underscore",
+                "\"openshell-front-client.",
+                "\"openshell_front-client.",
+                "relay.front_client_name \"openshell_front-client.internal\"",
+            ),
+            (
+                "a name of the front with an empty label",
+                "-client.internal\"",
+                "-client.internal.\"",
+                "relay.front_client_name \"openshell-front-client.internal.\"",
+            ),
+            (
+                "a name of the front with a label of 64 bytes",
+                "\"openshell-front-client.",
+                long_label.as_str(),
+                "internal\" is not a DNS name in lower case",
+            ),
+            (
+                "a name of the front of 254 bytes",
+                "\"openshell-front-client.internal\"",
+                long_name.as_str(),
+                "a\" is not a DNS name in lower case",
+            ),
+            (
+                "a name of the front with a hyphen at the start of a label",
+                "\"openshell-front-client.",
+                "\"-openshell-front-client.",
+                "relay.front_client_name \"-openshell-front-client.internal\"",
+            ),
+            (
+                "a name of the front with a hyphen at the end of a label",
+                "-client.internal\"",
+                "-client-.internal\"",
+                "relay.front_client_name \"openshell-front-client-.internal\"",
             ),
             (
                 "no address for the front",

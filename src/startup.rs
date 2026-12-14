@@ -26,8 +26,9 @@ fn read(path: &Path) -> Result<String, String> {
 struct Listeners {
     /// The endpoint of the agents. A client shows no certificate.
     endpoint: endpoint::Listener,
-    /// The answers to the front of the supervisor pool. A client shows a
-    /// certificate of the CA of `relay.front_ca_file`.
+    /// The answers to the front of the supervisor pool. A client shows the
+    /// certificate of the front: one of the CA of `relay.front_ca_file`
+    /// whose only name is `relay.front_client_name`.
     api: endpoint::Listener,
     /// The text of `relay.front_ca_file`, from the one read that gave `api`
     /// its roots.
@@ -56,6 +57,7 @@ async fn listeners(config: &config::Config) -> Result<Listeners, Error> {
         chain_key.as_bytes(),
         &network.launch_host,
         front_ca.as_bytes(),
+        &relay.front_client_name,
     )
     .map_err(|e| format!("{}: {}", relay.front_ca_file.display(), of_files(e)))?;
     // Both binds come first: the task of a `Listener` keeps its port.
@@ -175,9 +177,15 @@ mod tests {
     use axum::Router;
     use axum::http::StatusCode;
     use axum::routing::get;
+    use rcgen::{CustomExtension, DnType, SanType};
+    use tokio_rustls::rustls::crypto::aws_lc_rs;
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use tokio_rustls::rustls::sign::{CertifiedKey, SingleCertAndKey};
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
     use super::*;
-    use crate::frontapi::tests::client;
+    use crate::frontapi::tests::{FRONT, agent_of, for_client, front_of, identity, signed};
     use crate::leaf::tests::ca;
 
     // A linked gateway builds its driver in a future that must be Send.
@@ -198,7 +206,8 @@ mod tests {
         _dir: tempfile::TempDir,
     }
 
-    /// A deployment whose two listeners take a free port each.
+    /// A deployment whose two listeners take a free port each. The name of
+    /// its front is `FRONT`.
     fn deployment() -> Deployment {
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str, text: &str| {
@@ -216,6 +225,7 @@ mod tests {
         network.launch_tls_key_file = file("tls.key", &key);
         relay.api_listen = "127.0.0.1:0".to_string();
         relay.front_ca_file = file("front-ca.crt", &front_ca.0);
+        relay.front_client_name = FRONT.to_string();
         relay.client_ca_cert_file = file("agents-ca.crt", &agents_ca.0);
         relay.client_ca_key_file = file("agents-ca.key", &agents_ca.1);
         Deployment {
@@ -225,6 +235,37 @@ mod tests {
             agents_ca,
             _dir: dir,
         }
+    }
+
+    /// `listener` serves one page. Its port.
+    fn serve(listener: endpoint::Listener) -> u16 {
+        let port = axum::serve::Listener::local_addr(&listener).unwrap().port();
+        let app = Router::new().route("/", get(async || "an answer"));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        port
+    }
+
+    /// The status of the page of the listener of `port`, which has
+    /// `certificate`, for a client with `identity`. An error when the client
+    /// got no answer.
+    async fn ask(
+        certificate: &str,
+        port: u16,
+        identity: Option<reqwest::Identity>,
+    ) -> Result<StatusCode, String> {
+        let root = reqwest::Certificate::from_pem(certificate.as_bytes()).unwrap();
+        let mut client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .add_root_certificate(root)
+            .resolve("driver.test", ([127, 0, 0, 1], port).into());
+        if let Some(identity) = identity {
+            client = client.identity(identity);
+        }
+        let url = format!("https://driver.test:{port}/");
+        let answer = client.build().unwrap().get(url).send().await;
+        answer
+            .map(|answer| answer.status())
+            .map_err(|e| e.to_string())
     }
 
     #[tokio::test]
@@ -239,43 +280,186 @@ mod tests {
         let listeners = listeners(&config).await.unwrap();
         // The relay of an agent verifies the front with this text.
         assert_eq!(listeners.front_ca, front_ca.0);
-
-        // Each listener serves one page. Its port.
-        let app = || Router::new().route("/", get(async || "an answer"));
-        let serve = |listener: endpoint::Listener| {
-            let port = axum::serve::Listener::local_addr(&listener).unwrap().port();
-            tokio::spawn(async move { axum::serve(listener, app()).await.unwrap() });
-            port
-        };
         let (endpoint, api) = (serve(listeners.endpoint), serve(listeners.api));
-        let ask = async |port: u16, identity: Option<reqwest::Identity>| {
-            let root = reqwest::Certificate::from_pem(certificate.as_bytes()).unwrap();
-            let mut client = reqwest::Client::builder()
-                .use_rustls_tls()
-                .add_root_certificate(root)
-                .resolve("driver.test", ([127, 0, 0, 1], port).into());
-            if let Some(identity) = identity {
-                client = client.identity(identity);
-            }
-            let url = format!("https://driver.test:{port}/");
+        let ask = async |port, identity| ask(&certificate, port, identity).await;
+
+        // The front: the certificate of its CA whose only name is its name.
+        let front = identity(&front_of(&front_ca));
+        assert_eq!(ask(api, Some(front.clone())).await, Ok(StatusCode::OK));
+        let of_front_ca = |params| Some(identity(&signed(&front_ca, params)));
+        // A certificate whose subjectAltName is the bytes `names`.
+        let with_names = |names: &[u8]| {
+            let mut params = for_client(&[]);
+            let names = CustomExtension::from_oid_content(&[2, 5, 29, 17], names.to_vec());
+            params.custom_extensions = vec![names];
+            params
+        };
+        // The name of the front after `header`. `30 11 82 0f` is the header
+        // of its DER, and the front can have it in a critical extension.
+        let name_after = |header: &[u8]| with_names(&[header, FRONT.as_bytes()].concat());
+        let mut critical = name_after(&[0x30, 0x11, 0x82, 0x0f]);
+        critical.custom_extensions[0].set_criticality(true);
+        assert_eq!(ask(api, of_front_ca(critical)).await, Ok(StatusCode::OK));
+
+        // No TLS handshake of these clients ends. After the third one, each
+        // has a certificate of the CA of the front.
+        let (longer, start) = (format!("{FRONT}.example"), FRONT.replace(".test", ""));
+        let mut uri = for_client(&[]);
+        uri.subject_alt_names = vec![SanType::URI(FRONT.try_into().unwrap())];
+        let mut subject = for_client(&[]);
+        subject.distinguished_name.push(DnType::CommonName, FRONT);
+        let refused = [
+            (
+                "an agent, with the certificate that the driver signed for it",
+                Some(identity(&agent_of(&agents_ca))),
+            ),
+            ("no certificate", None),
+            (
+                "the name of the front from the CA of the agents",
+                Some(identity(&front_of(&agents_ca))),
+            ),
+            (
+                "a longer name that starts with the name",
+                of_front_ca(for_client(&[&longer])),
+            ),
+            ("the start of the name", of_front_ca(for_client(&[&start]))),
+            (
+                "a wildcard that matches the name",
+                of_front_ca(for_client(&[&FRONT.replace("front.", "*.")])),
+            ),
+            (
+                "the name in upper case",
+                of_front_ca(for_client(&[&FRONT.to_uppercase()])),
+            ),
+            (
+                "the name and a second DNS name",
+                of_front_ca(for_client(&[FRONT, "other.test"])),
+            ),
+            (
+                "the name and an address",
+                of_front_ca(for_client(&[FRONT, "127.0.0.1"])),
+            ),
+            ("the name as a URI", of_front_ca(uri)),
+            (
+                "a subjectAltName that is no list of names",
+                of_front_ca(with_names(&[0x30, 1, 0xff])),
+            ),
+            (
+                "the name as a constructed element",
+                of_front_ca(name_after(&[0x30, 0x11, 0xa2, 0x0f])),
+            ),
+            (
+                "the name with a length in the long form",
+                of_front_ca(name_after(&[0x30, 0x12, 0x82, 0x81, 0x0f])),
+            ),
+            (
+                "the name with a tag number in the long form",
+                of_front_ca(name_after(&[0x30, 0x12, 0x9f, 0x02, 0x0f])),
+            ),
+            (
+                "no subjectAltName, and the name as the subject",
+                of_front_ca(subject),
+            ),
+        ];
+        for (client, identity) in refused {
+            let refused = ask(api, identity).await;
+            assert!(refused.is_err(), "{client}: {refused:?}");
+        }
+        // The listener goes on after a client that it refused.
+        assert_eq!(ask(api, Some(front)).await, Ok(StatusCode::OK));
+        // An agent shows no certificate to the endpoint.
+        assert_eq!(ask(endpoint, None).await, Ok(StatusCode::OK));
+    }
+
+    #[tokio::test]
+    async fn an_agent_does_not_reach_the_api_when_one_ca_signs_for_the_front_too() {
+        let Deployment {
+            mut config,
+            certificate,
+            agents_ca: one_ca,
+            _dir,
+            ..
+        } = deployment();
+        // The CA of the agents is the CA of the front too.
+        config.relay.front_ca_file = config.relay.client_ca_cert_file.clone();
+        let api = serve(listeners(&config).await.unwrap().api);
+        let ask =
+            async |client: &(String, String)| ask(&certificate, api, Some(identity(client))).await;
+
+        let (front, agent) = (front_of(&one_ca), agent_of(&one_ca));
+        assert_eq!(ask(&front).await, Ok(StatusCode::OK));
+        // A certificate is no secret: the agent can send the one of the
+        // front behind its own.
+        let with_front = (format!("{}{}", agent.0, front.0), agent.1.clone());
+        for (client, identity) in [
+            ("the agent", &agent),
+            ("the agent, and the certificate of the front", &with_front),
+        ] {
+            let refused = ask(identity).await;
+            assert!(refused.is_err(), "{client}: {refused:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_front_with_a_name_of_253_bytes_reaches_the_api() {
+        let Deployment {
+            mut config,
+            certificate,
+            front_ca,
+            _dir,
+            ..
+        } = deployment();
+        // The length of the subjectAltName of this name has two bytes.
+        let name = config::tests::longest_name();
+        config.relay.front_client_name = name.clone();
+        let api = serve(listeners(&config).await.unwrap().api);
+        let front = identity(&signed(&front_ca, for_client(&[&name])));
+        assert_eq!(
+            ask(&certificate, api, Some(front)).await,
+            Ok(StatusCode::OK)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_certificate_of_the_front_with_another_key_does_not_reach_the_api() {
+        let Deployment {
+            config,
+            certificate,
+            front_ca,
+            _dir,
+            ..
+        } = deployment();
+        let api = serve(listeners(&config).await.unwrap().api);
+        let (front, key) = front_of(&front_ca);
+        let (_, another_key) = front_of(&front_ca);
+        // A client that shows the certificate of the front and signs its
+        // handshake with `key`.
+        let ask = async |key: &str| {
+            let der = |pem: &str| CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+            let provider = Arc::new(aws_lc_rs::default_provider());
+            let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+            let key = provider.key_provider.load_private_key(key).unwrap();
+            let shown = SingleCertAndKey::from(CertifiedKey::new(vec![der(&front)], key));
+            let mut roots = RootCertStore::empty();
+            roots.add(der(&certificate)).unwrap();
+            let tls = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_client_cert_resolver(Arc::new(shown));
+            let client = reqwest::Client::builder()
+                .use_preconfigured_tls(tls)
+                .resolve("driver.test", ([127, 0, 0, 1], api).into());
+            let url = format!("https://driver.test:{api}/");
             let answer = client.build().unwrap().get(url).send().await;
             answer
                 .map(|answer| answer.status())
                 .map_err(|e| e.to_string())
         };
 
-        // The front, with a certificate of its CA.
-        assert_eq!(ask(api, Some(client(&front_ca))).await, Ok(StatusCode::OK));
-        // An agent, with the certificate that the driver signed for it, and
-        // a client with no certificate: no TLS handshake ends.
-        for identity in [Some(client(&agents_ca)), None] {
-            let refused = ask(api, identity).await;
-            assert!(refused.is_err(), "{refused:?}");
-        }
-        // The listener goes on after a client that it refused.
-        assert_eq!(ask(api, Some(client(&front_ca))).await, Ok(StatusCode::OK));
-        // An agent shows no certificate to the endpoint.
-        assert_eq!(ask(endpoint, None).await, Ok(StatusCode::OK));
+        assert_eq!(ask(&key).await, Ok(StatusCode::OK));
+        let refused = ask(&another_key).await;
+        assert!(refused.is_err(), "{refused:?}");
     }
 
     #[tokio::test]

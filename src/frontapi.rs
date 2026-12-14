@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! What the front of the supervisor pool asks the driver, over TLS with a
-//! client certificate of the CA of the front. The front has the connection
+//! What the front of the supervisor pool asks the driver, over TLS with the
+//! client certificate of the front. The front has the connection
 //! of a sandbox, which names a route and shows a client certificate, and
 //! the driver says which member of the pool gets it (`/v1/admit`). The
 //! front then asks, for the routes that it has in use (an open in progress
@@ -20,12 +20,19 @@ use axum::routing::post;
 use axum::{Json, Router};
 use openshell_sandbox_backend::runtime_routed::validate_route_handle;
 use serde::{Deserialize, Serialize};
+use tokio_rustls::rustls::client::danger::HandshakeSignatureValid;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
-use tokio_rustls::rustls::pki_types::CertificateDer;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, UnixTime};
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
+use tokio_rustls::rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use tokio_rustls::rustls::version::TLS13;
-use tokio_rustls::rustls::{RootCertStore, ServerConfig};
+use tokio_rustls::rustls::{
+    self, CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
+    SignatureScheme,
+};
+use x509_parser::oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME;
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::endpoint;
 use crate::launches::Launches;
@@ -206,15 +213,122 @@ impl Launches {
     }
 }
 
+/// The DER of the element with the identifier `tag` and `content`, which
+/// is shorter than 65536 bytes.
+fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+    let [.., high, low] = content.len().to_be_bytes();
+    let mut der = match content.len() {
+        ..0x80 => vec![tag, low],
+        0x80..0x100 => vec![tag, 0x81, low],
+        _ => vec![tag, 0x82, high, low],
+    };
+    der.extend_from_slice(content);
+    der
+}
+
+/// The DER of a subjectAltName that holds one name only, the DNS name
+/// `name`.
+fn subject_alt_name(name: &str) -> Vec<u8> {
+    // GeneralNames is a SEQUENCE, and a dNSName has the tag [2].
+    der(0x30, &der(0x82, name.as_bytes()))
+}
+
+/// Whether the subjectAltName of `certificate` is `only_name`, byte for
+/// byte. `only_name` is the DER of one name ([`subject_alt_name`]), so the
+/// certificate holds that name only. Nothing reads a wildcard: a `*` is a
+/// byte of the name. The same name in another encoding does not pass, and
+/// the subject is no name.
+fn has_only_name(certificate: &[u8], only_name: &[u8]) -> bool {
+    let Ok((_, certificate)) = X509Certificate::from_der(certificate) else {
+        return false;
+    };
+    let names = certificate.get_extension_unique(&OID_X509_EXT_SUBJECT_ALT_NAME);
+    matches!(names, Ok(Some(names)) if names.value == only_name)
+}
+
+/// The check of a client of the API: `chain` verifies the certificate, and
+/// then the certificate has the name of the front. A root of `chain` can
+/// sign for an agent too: the driver signs no name into the certificate of
+/// an agent.
+#[derive(Debug)]
+struct FrontOnly {
+    chain: Arc<dyn ClientCertVerifier>,
+    /// The subjectAltName of the certificate of the front, in DER: it holds
+    /// one name only.
+    only_name: Vec<u8>,
+}
+
+impl ClientCertVerifier for FrontOnly {
+    fn offer_client_auth(&self) -> bool {
+        self.chain.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.chain.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.chain.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let verified = self
+            .chain
+            .verify_client_cert(end_entity, intermediates, now)?;
+        // The client proves the key of `end_entity` only, and `intermediates`
+        // can hold a certificate that no path to a root uses: a name of
+        // `intermediates` is no name of the client.
+        if !has_only_name(end_entity, &self.only_name) {
+            // The alert `access_denied`: the certificate is valid.
+            return Err(CertificateError::ApplicationVerificationFailure.into());
+        }
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.chain.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.chain.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.chain.supported_verify_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        self.chain.requires_raw_public_keys()
+    }
+}
+
 /// The TLS of the listener, which is TLS 1.3: the certificate chain and the
-/// key of the endpoint of the agents, which name `host`, and a client
-/// certificate that one of `client_roots` signed. No connection goes on
-/// without one.
+/// key of the endpoint of the agents, which name `host`, and the client
+/// certificate of the front: one of `client_roots` signed it, and its only
+/// name is `client_name`, byte for byte. No connection goes on without it.
+/// `client_name` is a DNS name in lower case: [`crate::config::parse`]
+/// checks its form, and this function does not.
 pub fn tls(
     chain: &[u8],
     key: &[u8],
     host: &str,
     client_roots: &[u8],
+    client_name: &str,
 ) -> Result<Arc<ServerConfig>, String> {
     let (chain, key) = endpoint::identity(chain, key, host)?;
     let mut roots = RootCertStore::empty();
@@ -225,13 +339,18 @@ pub fn tls(
             .map_err(|e| format!("the CA of the clients: {e}"))?;
     }
     let provider = Arc::new(aws_lc_rs::default_provider());
-    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .build()
-        .map_err(|e| format!("the CA of the clients: {e}"))?;
+    let chain_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .map_err(|e| format!("the CA of the clients: {e}"))?;
+    let verifier = FrontOnly {
+        chain: chain_verifier,
+        only_name: subject_alt_name(client_name),
+    };
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
         .map_err(|e| e.to_string())?
-        .with_client_cert_verifier(verifier)
+        .with_client_cert_verifier(Arc::new(verifier))
         .with_single_cert(chain, key)
         .map_err(|e| format!("the certificate and the key: {e}"))?;
     // `axum::serve` speaks HTTP/1 here.
@@ -244,7 +363,7 @@ pub(crate) mod tests {
     use axum::body::Body;
     use axum::http::{Request, header};
     use openshell_supervisor_control::PoolView;
-    use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
+    use rcgen::{CertificateParams, CustomExtension, ExtendedKeyUsagePurpose, KeyPair};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use tower::ServiceExt;
@@ -524,26 +643,47 @@ pub(crate) mod tests {
         assert_eq!(admit().unwrap_err(), "the driver cannot read its records");
     }
 
-    /// The identity of a TLS client with a certificate of the CA
-    /// `(certificate, key)`.
-    pub(crate) fn client(ca: &(String, String)) -> reqwest::Identity {
-        let (key, spki) = client_key();
-        let issuer = Issuer::new(&ca.0, &ca.1).unwrap();
-        let leaf = issuer.sign(&leaf::spki_der(&spki).unwrap()).unwrap();
-        reqwest::Identity::from_pem(format!("{}{key}", leaf.pem).as_bytes()).unwrap()
+    /// The name of the front in its client certificate. It has three
+    /// labels: a wildcard of webpki matches no shorter name.
+    pub(crate) const FRONT: &str = "front.pool.test";
+
+    /// A certificate for a TLS client with `names` in its subjectAltName:
+    /// each one is a DNS name or an address.
+    pub(crate) fn for_client(names: &[&str]) -> CertificateParams {
+        let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+        let mut params = CertificateParams::new(names).unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        params
     }
 
-    /// The identity of a TLS client with a certificate of the CA
-    /// `(certificate, key)` whose only use is the one of a TLS server.
-    fn server_only(ca: &(String, String)) -> reqwest::Identity {
+    /// `params` as a certificate of the CA `(certificate, key)`, and a new
+    /// key of the certificate, both in PEM.
+    pub(crate) fn signed(ca: &(String, String), params: CertificateParams) -> (String, String) {
         let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let ca_key = KeyPair::from_pem(&ca.1).unwrap();
         let issuer = rcgen::Issuer::from_ca_cert_pem(&ca.0, ca_key).unwrap();
-        let mut params = CertificateParams::default();
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let leaf = params.signed_by(&key, &issuer).unwrap();
-        let pem = format!("{}{}", leaf.pem(), key.serialize_pem());
-        reqwest::Identity::from_pem(pem.as_bytes()).unwrap()
+        let certificate = params.signed_by(&key, &issuer).unwrap();
+        (certificate.pem(), key.serialize_pem())
+    }
+
+    /// The client certificate of the front, of the CA `ca`, and its key.
+    pub(crate) fn front_of(ca: &(String, String)) -> (String, String) {
+        signed(ca, for_client(&[FRONT]))
+    }
+
+    /// The client certificate that the driver signs for an agent with the
+    /// CA `ca`, and the key of the agent.
+    pub(crate) fn agent_of(ca: &(String, String)) -> (String, String) {
+        let (key, spki) = client_key();
+        let issuer = Issuer::new(&ca.0, &ca.1).unwrap();
+        let leaf = issuer.sign(&leaf::spki_der(&spki).unwrap()).unwrap();
+        (leaf.pem, key)
+    }
+
+    /// The identity of a TLS client that shows `certificates` and has
+    /// `key`, both in PEM.
+    pub(crate) fn identity((certificates, key): &(String, String)) -> reqwest::Identity {
+        reqwest::Identity::from_pem(format!("{certificates}{key}").as_bytes()).unwrap()
     }
 
     #[tokio::test]
@@ -557,6 +697,7 @@ pub(crate) mod tests {
             key.as_bytes(),
             "driver.test",
             front_ca.0.as_bytes(),
+            FRONT,
         )
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -585,27 +726,102 @@ pub(crate) mod tests {
             }
         };
         let ask = async |identity| ask_with(identity, true).await;
+        let front = identity(&front_of(&front_ca));
         assert_eq!(
-            ask(Some(client(&front_ca))).await,
+            ask(Some(front.clone())).await,
             Ok((
                 StatusCode::FORBIDDEN,
                 r#"{"reason":"unknown route"}"#.to_string()
             ))
         );
         // The certificate of an agent, which the driver itself signed, and
-        // one of a CA with the name of the front's.
-        for other in [agents_ca, ca("front")] {
-            let refused = ask(Some(client(&other))).await;
+        // the name of the front from a CA with the name of the front's.
+        for other in [agent_of(&agents_ca), front_of(&ca("front"))] {
+            let refused = ask(Some(identity(&other))).await;
             assert!(refused.is_err(), "{refused:?}");
         }
         let refused = ask(None).await;
         assert!(refused.is_err(), "{refused:?}");
-        // A certificate of the CA of the front for a server only.
-        let refused = ask(Some(server_only(&front_ca))).await;
+        // A certificate of the CA of the front for a server only, with the
+        // name of the front.
+        let mut server = for_client(&[FRONT]);
+        server.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let refused = ask(Some(identity(&signed(&front_ca, server)))).await;
         assert!(refused.is_err(), "{refused:?}");
         // The listener speaks TLS 1.3 only.
-        let refused = ask_with(Some(client(&front_ca)), false).await;
+        let refused = ask_with(Some(front), false).await;
         assert!(refused.is_err(), "{refused:?}");
+    }
+
+    #[test]
+    fn the_certificate_of_an_agent_has_no_name() {
+        let (certificate, _) = agent_of(&ca("agents"));
+        let certificate = CertificateDer::from_pem_slice(certificate.as_bytes()).unwrap();
+        let (_, parsed) = X509Certificate::from_der(&certificate).unwrap();
+        assert!(parsed.subject_alternative_name().unwrap().is_none());
+        // Its subject is no name, and bytes that are no certificate have
+        // none.
+        let subject = subject_alt_name("openshell-substrate-agent");
+        assert!(!has_only_name(&certificate, &subject));
+        assert!(!has_only_name(b"no certificate", &subject_alt_name(FRONT)));
+    }
+
+    #[test]
+    fn a_certificate_with_two_lists_of_names_has_no_name() {
+        let only_name = subject_alt_name(FRONT);
+        // The name of the front, and then one more extension of its bytes.
+        let mut twice = for_client(&[FRONT]);
+        let second = CustomExtension::from_oid_content(&[2, 5, 29, 17], only_name.clone());
+        twice.custom_extensions = vec![second];
+        let (certificate, _) = signed(&ca("front"), twice);
+        let certificate = CertificateDer::from_pem_slice(certificate.as_bytes()).unwrap();
+        assert!(!has_only_name(&certificate, &only_name));
+    }
+
+    #[test]
+    fn the_subject_alt_name_of_a_name_is_the_one_that_rcgen_writes() {
+        let ca = ca("front");
+        // A name on each side of each length where the header of the name
+        // or of the list of names gets one more byte.
+        for length in [125, 126, 127, 128, 252, 253] {
+            let name = "a".repeat(length);
+            let (certificate, _) = signed(&ca, for_client(&[&name]));
+            let certificate = CertificateDer::from_pem_slice(certificate.as_bytes()).unwrap();
+            let (_, parsed) = X509Certificate::from_der(&certificate).unwrap();
+            let names = parsed.get_extension_unique(&OID_X509_EXT_SUBJECT_ALT_NAME);
+            let names = names.unwrap().unwrap().value;
+            assert_eq!(names, subject_alt_name(&name), "{length}");
+        }
+    }
+
+    #[test]
+    fn the_name_refuses_a_certificate_after_the_chain_took_it() {
+        let (front_ca, agents_ca) = (ca("front"), ca("agents"));
+        let der = |pem: &str| CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(der(&front_ca.0)).unwrap();
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let chain = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+        let front_only = FrontOnly {
+            chain: chain.build().unwrap(),
+            only_name: subject_alt_name(FRONT),
+        };
+        let verify = |(certificate, _): &(String, String)| {
+            let verified = front_only.verify_client_cert(&der(certificate), &[], UnixTime::now());
+            verified.map(|_| ())
+        };
+        assert_eq!(verify(&front_of(&front_ca)), Ok(()));
+        // A valid certificate with another name: rustls sends the alert
+        // `access_denied`.
+        let other = signed(&front_ca, for_client(&["other.test"]));
+        let no_access = CertificateError::ApplicationVerificationFailure;
+        assert_eq!(verify(&other), Err(no_access.into()));
+        // A certificate that the chain does not take keeps the error of the
+        // chain, with the name of the front or with no name.
+        let unknown: rustls::Error = CertificateError::UnknownIssuer.into();
+        for client in [front_of(&agents_ca), agent_of(&agents_ca)] {
+            assert_eq!(verify(&client), Err(unknown.clone()));
+        }
     }
 
     #[test]
@@ -617,6 +833,7 @@ pub(crate) mod tests {
                 key.as_bytes(),
                 "driver.test",
                 roots.as_bytes(),
+                FRONT,
             )
         };
         assert!(tls(&ca("front").0).is_ok());

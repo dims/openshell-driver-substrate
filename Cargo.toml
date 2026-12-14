@@ -57,7 +57,8 @@ sha2 = "0.10"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 # Already in the graph through rcgen: the dates of that certificate.
 time = { version = "0.3", default-features = false }
-# Already in the graph through openshell-core: the end of the CA that signs.
+# Already in the graph through openshell-core: the end of the CA that signs,
+# and the name in the client certificate of the front.
 x509-parser = "0.18"
 # The messages to and from the agent.
 wire = { package = "openshell-substrate-wire", path = "wire" }

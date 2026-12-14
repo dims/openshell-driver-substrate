@@ -51,6 +51,9 @@ export GATEWAY_PORT=17670 GATEWAY_HEALTH_PORT=17671 LAUNCH_PORT=17790 LAUNCH_AUD
 export GATEWAY_HOST=openshell-gateway.${ATESPACE}.svc.cluster.local LAUNCH_HOST=openshell-driver.${ATESPACE}.svc.cluster.local
 # The front as an actor dials it, and the port where the driver answers the front.
 export FRONT_HOST=openshell-front.openshell-supervisor.svc.cluster.local FRONT_PORT=8443 FRONT_API_PORT=8444
+# The name of the front in its client certificate: the driver answers a
+# client with this name only. The driver never resolves this name.
+export FRONT_CLIENT_NAME=openshell-front-client.internal
 export LARGEST_MEMORY=${LARGEST_MEMORY:-1Gi}
 export WORKLOAD_UID=${WORKLOAD_UID:-1000}
 export WORKLOAD_GID=${WORKLOAD_GID:-$WORKLOAD_UID}
@@ -233,7 +236,7 @@ front_leaf() {  # stem subject extension...: a certificate of the front CA in $D
 new_ca front-ca "openshell front CA"
 new_ca agent-client-ca "openshell agent client CA"
 front_leaf front openshell-front "subjectAltName=DNS:$FRONT_HOST" extendedKeyUsage=serverAuth
-front_leaf front-client openshell-front-client extendedKeyUsage=clientAuth
+front_leaf front-client openshell-front-client "subjectAltName=DNS:$FRONT_CLIENT_NAME" extendedKeyUsage=clientAuth
 kubectl -n "$ATESPACE" create configmap openshell-front-ca --from-file=ca.crt="$DIR/pki/front-ca.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n "$ATESPACE" create secret tls openshell-relay-client-ca --cert="$DIR/pki/agent-client-ca.crt" --key="$DIR/pki/agent-client-ca.key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n openshell-supervisor create secret tls openshell-front-tls --cert="$DIR/pki/front.crt" --key="$DIR/pki/front.key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
