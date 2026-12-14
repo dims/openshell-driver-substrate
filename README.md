@@ -211,6 +211,7 @@ src/                  the driver
 gateway/              OpenShell's gateway with the driver linked in
 wire/                 the messages between the driver and the agent
 agent/                the agent: the first process of both containers of an actor
+front/                the front of the supervisor pool: the TLS server between an actor and the member that has its route
 docs/                 architecture, shortcomings
 examples/helpdesk/    the example workload: a Python agent on a stock Python image, and the optional model endpoint
 harness/

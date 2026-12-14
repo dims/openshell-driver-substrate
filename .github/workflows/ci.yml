@@ -34,6 +34,12 @@ jobs:
       # The gateway that links the driver is its own workspace. No Z3 build: a check links nothing.
       - run: cargo fmt --manifest-path gateway/Cargo.toml --all -- --check
       - run: cargo clippy --manifest-path gateway/Cargo.toml --all-targets -- -D warnings
+      # The front is its own workspace. The feature is the control of a test build.
+      - run: cargo fmt --manifest-path front/Cargo.toml --all -- --check
+      - run: cargo clippy --manifest-path front/Cargo.toml --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path front/Cargo.toml --all-targets --features test-control -- -D warnings
+      - run: cargo test --manifest-path front/Cargo.toml
+      - run: cargo test --manifest-path front/Cargo.toml --features test-control
   scripts:
     runs-on: ubuntu-latest
     timeout-minutes: 5

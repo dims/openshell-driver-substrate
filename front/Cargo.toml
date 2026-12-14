@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "openshell-front"
+description = "The TLS front between the relay of an actor and the members of OpenShell's supervisor pool"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/dims/openshell-driver-substrate"
+publish = false
+
+# Its own workspace: the image holds this binary only. The lock file has the
+# versions of gateway/Cargo.lock for each crate that is in both.
+[workspace]
+
+[features]
+# The control `--keep-older-pairs`, for a test on a cluster. A build with
+# no feature has no such control and refuses the setting of one.
+test-control = []
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The hash of a client certificate.
+sha2 = "0.10"
+# The TCP keepalive of both sockets of a pair.
+socket2 = "0.6"
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
+
+[dev-dependencies]
+# The certificates of the tests.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# The peers of the tests that have TLS 1.2 only. The front has no TLS 1.2.
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
