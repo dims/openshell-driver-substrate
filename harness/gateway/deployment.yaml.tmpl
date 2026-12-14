@@ -75,7 +75,8 @@ spec:
         app: openshell-gateway
     spec:
       serviceAccountName: openshell-driver
-      automountServiceAccountToken: false
+      # The driver patches one Secret: the token of the supervisor pods.
+      automountServiceAccountToken: true
       securityContext:
         fsGroup: 1000
         runAsNonRoot: true

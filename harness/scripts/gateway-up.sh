@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # The OpenShell gateway with this driver linked in, as a pod in the harness cluster,
+# one member of its supervisor pool in the namespace openshell-supervisor,
 # the Services the actors dial, the access policy the driver needs, the images
 # the driver puts into each actor, the certificate of the driver's endpoint
 # from the launch CA of kind-up.sh, the name host.openshell.internal in
@@ -50,6 +51,7 @@ OPENSHELL_VERSION=${OPENSHELL_VERSION:-$OPENSHELL_REV}
 OPENSHELL_REGISTRY=${OPENSHELL_REGISTRY:-quay.io/ai-openshell}
 export GATEWAY_PORT=17670 GATEWAY_HEALTH_PORT=17671 LAUNCH_PORT=17790 LAUNCH_AUDIENCE=openshell-driver-substrate
 export GATEWAY_HOST=openshell-gateway.${ATESPACE}.svc.cluster.local LAUNCH_HOST=openshell-driver.${ATESPACE}.svc.cluster.local
+export SUPERVISOR_MAX_INSTANCES=128
 export MODEL_HOST=${MODEL_HOST:-ollama.${ATESPACE}.svc.cluster.local} MODEL_PORT=${MODEL_PORT:-11434}
 export LARGEST_MEMORY=${LARGEST_MEMORY:-1Gi}
 export EGRESS_FROM_POLICY=${EGRESS_FROM_POLICY:-false}
@@ -199,6 +201,8 @@ kubectl -n "$ATESPACE" create secret generic openshell-gateway-jwt --from-file=s
 kubectl -n "$ATESPACE" create secret generic openshell-driver-key --from-file=launch.key="$DIR/pki/launch.key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n "$ATESPACE" create secret tls openshell-driver-tls --cert="$DIR/pki/driver.crt" --key="$DIR/pki/driver.key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n "$ATESPACE" create configmap openshell-gateway-ca --from-file=ca.crt="$DIR/pki/ca.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl create namespace openshell-supervisor --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl -n openshell-supervisor create configmap openshell-gateway-ca --from-file=ca.crt="$DIR/pki/ca.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl get clustertrustbundle servicedns.podcert.ate.dev:identity:primary-bundle -o jsonpath='{.spec.trustBundle}' > "$DIR/ctb.crt"
 kubectl -n "$ATESPACE" create configmap ate-ca --from-file=ctb.crt="$DIR/ctb.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
@@ -239,10 +243,13 @@ render "$REPO/harness/gateway/gateway.toml.tmpl" > "$DIR/gateway.toml"
 EGRESS="$egress" render "$REPO/harness/gateway/driver.toml.tmpl" > "$DIR/driver.toml"
 kubectl -n "$ATESPACE" create configmap openshell-gateway-config --from-file=gateway.toml="$DIR/gateway.toml" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n "$ATESPACE" create configmap openshell-driver-config --from-file=driver.toml="$DIR/driver.toml" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+render "$REPO/harness/gateway/supervisor.yaml.tmpl" | kubectl apply -f - >/dev/null
 render "$REPO/harness/gateway/deployment.yaml.tmpl" | kubectl apply -f - >/dev/null
 kubectl -n "$ATESPACE" rollout restart deploy/openshell-gateway >/dev/null
 kubectl -n "$ATESPACE" rollout status deploy/openshell-gateway --timeout=300s >/dev/null ||
   { kubectl -n "$ATESPACE" logs deploy/openshell-gateway --all-containers --tail=40; fail "the gateway pod did not come up"; }
+kubectl -n openshell-supervisor rollout status deploy/openshell-supervisor --timeout=300s >/dev/null ||
+  { kubectl -n openshell-supervisor logs deploy/openshell-supervisor --tail=40; fail "the supervisor pod did not come up"; }
 echo "gateway https://$GATEWAY_HOST:$GATEWAY_PORT, endpoint of the agents https://$LAUNCH_HOST:$LAUNCH_PORT"
 echo "CLI: kubectl -n $ATESPACE port-forward svc/openshell-gateway $GATEWAY_PORT:$GATEWAY_PORT, then"
 echo "     openshell --gateway-endpoint https://127.0.0.1:$GATEWAY_PORT --gateway-insecure sandbox list"

@@ -1,0 +1,156 @@
+# One member of the gateway's supervisor pool: OpenShell's supervisor image,
+# unchanged, in shared mode, as OpenShell's chart runs it. It dials the gateway
+# with the token that the gateway writes to the Secret. It has no Kubernetes
+# credential, and nothing connects to it. gateway-up.sh makes the namespace
+# and its copy of the gateway's CA.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: openshell-supervisor-token
+  namespace: openshell-supervisor
+type: Opaque
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openshell-supervisor-token
+  namespace: openshell-supervisor
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["openshell-supervisor-token"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openshell-supervisor-token
+  namespace: openshell-supervisor
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: openshell-supervisor-token
+subjects:
+  - kind: ServiceAccount
+    name: openshell-driver
+    namespace: ${ATESPACE}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: no-ingress
+  namespace: openshell-supervisor
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openshell-supervisor
+  namespace: openshell-supervisor
+spec:
+  replicas: 1
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: openshell-supervisor
+  template:
+    metadata:
+      labels:
+        app: openshell-supervisor
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # A member that stops tells the gateway first.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: supervisor
+          image: ${OPENSHELL_SUPERVISOR_IMAGE}
+          args:
+            - --mode=shared
+            - --gateway-endpoint
+            - https://${GATEWAY_HOST}:${GATEWAY_PORT}
+            - --address
+            - 0.0.0.0:5501
+            - --token-file
+            - /etc/openshell/supervisor-token/token
+            - --runtime-listen
+            - 0.0.0.0:5500
+            - --session-root
+            - /run/openshell/sessions
+          env:
+            - name: OPENSHELL_LOG_LEVEL
+              value: info
+            - name: OPENSHELL_TLS_CA
+              value: /etc/openshell-gateway-ca/ca.crt
+            - name: OPENSHELL_GATEWAY_TLS_SERVER_NAME
+              value: ${GATEWAY_HOST}
+            # The pod name is the member's ID in the pool.
+            - name: OPENSHELL_SUPERVISOR_POOL_MEMBER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OPENSHELL_SUPERVISOR_POOL_ADVERTISE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            # The cap that the gateway places by.
+            - name: OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES
+              value: "${SUPERVISOR_MAX_INSTANCES}"
+          ports:
+            - name: runtime
+              containerPort: 5500
+            - name: health
+              containerPort: 5501
+          readinessProbe:
+            tcpSocket:
+              port: health
+          livenessProbe:
+            tcpSocket:
+              port: health
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          # No CPU limit: a throttled member fails the keepalive of each connection.
+          resources:
+            requests:
+              memory: 512Mi
+            limits:
+              memory: 1Gi
+          # The Secret as a directory: a subPath mount never takes a new token.
+          volumeMounts:
+            - name: run
+              mountPath: /run/openshell
+            - name: logs
+              mountPath: /var/log
+            - name: supervisor-token
+              mountPath: /etc/openshell/supervisor-token
+              readOnly: true
+            - name: gateway-ca
+              mountPath: /etc/openshell-gateway-ca
+              readOnly: true
+      volumes:
+        - name: run
+          emptyDir:
+            medium: Memory
+        - name: logs
+          emptyDir: {}
+        - name: supervisor-token
+          secret:
+            secretName: openshell-supervisor-token
+        - name: gateway-ca
+          configMap:
+            name: openshell-gateway-ca

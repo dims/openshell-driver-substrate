@@ -1,8 +1,9 @@
 # The gateway with the driver linked in, for the kind harness: TLS with the
 # harness CA, no user authentication, session tokens that do not expire (a
 # supervisor restored from a snapshot reconnects with the one it has), the
-# driver's own configuration file, and the credential store's key on the
-# database volume, so a new pod can read what the old one wrote.
+# driver's own configuration file, the supervisor pool, and the credential
+# store's key on the database volume, so a new pod can read what the old one
+# wrote.
 [openshell]
 version = 2
 
@@ -26,8 +27,14 @@ public_key_path = "/etc/openshell-jwt/public.pem"
 kid_path = "/etc/openshell-jwt/kid"
 gateway_id = "kind"
 
+[openshell.gateway.supervisor_pool]
+recovery_timeout_secs = 60
+max_instances_per_member = ${SUPERVISOR_MAX_INSTANCES}
+
 [openshell.drivers.substrate]
 config_file = "/etc/openshell-driver/driver.toml"
+supervisor_namespace = "openshell-supervisor"
+supervisor_token_secret = "openshell-supervisor-token"
 
 [openshell.gateway.credential_storage]
 # In its own directory: the gateway makes that directory 0700, and the
