@@ -92,7 +92,7 @@ async fn listeners(config: &config::Config) -> Result<Listeners, Error> {
         .map_err(of_files)?;
     let front_ca = certificates(&read(&relay.front_ca_file)?).map_err(|fault| {
         format!(
-            "{}: the file holds certificates only, and it has {fault}",
+            "{}: the file must hold certificates only, and it has {fault}",
             relay.front_ca_file.display()
         )
     })?;
@@ -551,7 +551,8 @@ mod tests {
             let stream = timeout(limit, connector.connect(name, tcp)).await;
             let mut stream = stream.expect(connection).unwrap();
             let request = b"GET / HTTP/1.1\r\nHost: driver.test\r\nConnection: close\r\n\r\n";
-            stream.write_all(request).await.unwrap();
+            let written = timeout(limit, stream.write_all(request)).await;
+            written.expect(connection).unwrap();
             // To the end of the connection: the client then read each
             // ticket that the server sent.
             let mut answer = String::new();
@@ -638,7 +639,7 @@ mod tests {
             std::fs::write(file, text).unwrap();
             let err = listeners(&config).await.err().expect(what).to_string();
             // The name of the file and the fault: no byte of the file.
-            let fault = format!("the file holds certificates only, and it has {fault}");
+            let fault = format!("the file must hold certificates only, and it has {fault}");
             assert_eq!(err, format!("{}: {fault}", file.display()), "{what}");
         }
     }
