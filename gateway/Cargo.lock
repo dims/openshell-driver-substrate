@@ -3662,10 +3662,13 @@ name = "openshell-gateway-substrate"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "k8s-openapi",
+ "kube",
  "miette",
  "openshell-core",
  "openshell-driver-substrate",
  "openshell-server",
+ "openshell-supervisor-control",
  "serde",
  "tokio",
 ]

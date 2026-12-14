@@ -11,11 +11,14 @@ use std::sync::Arc;
 use openshell_core::{Error, Result};
 use openshell_driver_substrate::startup;
 use openshell_server::{
-    ComputeDriverBuildContext, ComputeDriverFactory, ComputeDriverInstance,
-    ComputeDriverRegistration, ComputeDriverRegistry,
+    ComputeDriverBuildContext, ComputeDriverConfigContext, ComputeDriverFactory,
+    ComputeDriverInstance, ComputeDriverRegistration, ComputeDriverRegistry,
 };
+use openshell_supervisor_control::deliver_credentials;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+
+mod token;
 
 const DRIVER: &str = "substrate";
 
@@ -25,6 +28,14 @@ struct Table {
     /// The driver's configuration file; `src/config.rs` of the driver names
     /// its values.
     config_file: Option<PathBuf>,
+    /// The namespace of the supervisor pods.
+    supervisor_namespace: Option<String>,
+    /// The Secret there that the supervisor pods mount as their token.
+    supervisor_token_secret: Option<String>,
+}
+
+fn required<T>(value: Option<T>, key: &str) -> Result<T> {
+    value.ok_or_else(|| Error::config(format!("[openshell.drivers.{DRIVER}] has no {key}")))
 }
 
 struct Factory {
@@ -42,16 +53,32 @@ impl ComputeDriverFactory for Factory {
             ));
         }
         let table: Table = context.driver_config()?;
-        let config_file = table.config_file.ok_or_else(|| {
-            Error::config(format!("[openshell.drivers.{DRIVER}] has no config_file"))
-        })?;
+        let config_file = required(table.config_file, "config_file")?;
+        let namespace = required(table.supervisor_namespace, "supervisor_namespace")?;
+        let secret = required(table.supervisor_token_secret, "supervisor_token_secret")?;
         let (driver, endpoint_server) = startup::start(&config_file)
             .await
             .map_err(|e| Error::config(e.to_string()))?;
+        // After the driver's clients: this one sets the TLS provider of the process.
+        let secrets = token::secrets(&namespace).map_err(Error::config)?;
+        // The gateway hosts the supervisor pool from this call on.
+        tokio::spawn(deliver_credentials(
+            context.shared_supervision().credentials(),
+            context.shutdown_receiver(),
+            token::RETRY,
+            move |credential| {
+                let (secrets, secret) = (secrets.clone(), secret.clone());
+                async move { token::write(&secrets, &secret, &credential).await }
+            },
+        ));
         self.endpoint_server
             .try_send(tokio::spawn(endpoint_server))
             .map_err(|_| Error::config("the gateway built the substrate driver two times"))?;
         Ok(ComputeDriverInstance::InProcess(Arc::new(driver)))
+    }
+
+    fn uses_shared_supervision(&self, _context: ComputeDriverConfigContext<'_>) -> Result<bool> {
+        Ok(true)
     }
 }
 
