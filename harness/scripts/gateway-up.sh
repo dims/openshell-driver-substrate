@@ -253,11 +253,30 @@ kubectl -n "$ATESPACE" create configmap openshell-gateway-config --from-file=gat
 kubectl -n "$ATESPACE" create configmap openshell-driver-config --from-file=driver.toml="$DIR/driver.toml" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 render "$REPO/harness/gateway/supervisor.yaml.tmpl" | kubectl apply -f - >/dev/null
 render "$REPO/harness/gateway/deployment.yaml.tmpl" | kubectl apply -f - >/dev/null
+# Before the restart: the new gateway's token and a member's acceptance by it
+# are newer than these two.
+since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+token_version() { kubectl -n openshell-supervisor get secret openshell-supervisor-token -o jsonpath='{.metadata.resourceVersion}'; }
+before=$(token_version)
 kubectl -n "$ATESPACE" rollout restart deploy/openshell-gateway >/dev/null
 kubectl -n "$ATESPACE" rollout status deploy/openshell-gateway --timeout=300s >/dev/null ||
-  { kubectl -n "$ATESPACE" logs deploy/openshell-gateway --tail=40; fail "the gateway pod did not come up"; }
+  { kubectl -n "$ATESPACE" logs deploy/openshell-gateway --tail=40 || true; fail "the gateway pod did not come up"; }
 kubectl -n openshell-supervisor rollout status deploy/openshell-supervisor --timeout=300s >/dev/null ||
-  { kubectl -n openshell-supervisor logs deploy/openshell-supervisor --tail=40; fail "the supervisor pod did not come up"; }
+  { kubectl -n openshell-supervisor logs deploy/openshell-supervisor --tail=40 || true; fail "the supervisor pod did not come up"; }
+# A supervisor pod is ready with no token and with no gateway.
+attached() {
+  local version log
+  version=$(token_version) || return 1
+  [ "$version" != "$before" ] || return 1
+  log=$(kubectl -n openshell-supervisor logs -l app=openshell-supervisor --tail=-1 --since-time="$since" 2>/dev/null) || return 1
+  grep -q 'gateway accepted the supervisor host' <<<"$log"
+}
+for ((i = 0; i < 90; i++)); do attached && break; sleep 2; done
+attached || {
+  kubectl -n "$ATESPACE" logs deploy/openshell-gateway --tail=40 || true
+  kubectl -n openshell-supervisor logs deploy/openshell-supervisor --tail=40 || true
+  fail "the gateway wrote no supervisor token, or no supervisor attached to it"
+}
 echo "gateway https://$GATEWAY_HOST:$GATEWAY_PORT, endpoint of the agents https://$LAUNCH_HOST:$LAUNCH_PORT"
 echo "CLI: kubectl -n $ATESPACE port-forward svc/openshell-gateway $GATEWAY_PORT:$GATEWAY_PORT, then"
 echo "     openshell --gateway-endpoint https://127.0.0.1:$GATEWAY_PORT --gateway-insecure sandbox list"
