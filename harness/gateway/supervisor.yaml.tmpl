@@ -1,11 +1,12 @@
-# One member of the gateway's supervisor pool: OpenShell's supervisor image,
-# unchanged, in shared mode, with the arguments and security context of
-# OpenShell's chart. It dials the gateway with the token that the gateway
-# writes to the Secret. It has no Kubernetes credential. Only the front
-# connects to it, on its runtime port: a policy of front.yaml.tmpl adds that
-# to no-ingress. The egress policies of the namespace are here, for the
-# members and for the front. gateway-up.sh makes the namespace and its copy
-# of the gateway's CA. The namespace is fixed: one gateway for each cluster.
+# The two members of the gateway's supervisor pool: OpenShell's supervisor
+# image, unchanged, in shared mode, with the arguments and security context
+# of OpenShell's chart. A member dials the gateway with the token that the
+# gateway writes to the Secret. It has no Kubernetes credential. Only the
+# front connects to it, on its runtime port: a policy of front.yaml.tmpl adds
+# that to no-ingress, so a member does not reach another member. The egress
+# policies of the namespace are here, for the members and for the front.
+# gateway-up.sh makes the namespace and its copy of the gateway's CA. The
+# namespace is fixed: one gateway for each cluster.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -171,13 +172,32 @@ spec:
         - protocol: TCP
           port: 5500
 ---
+# A node drain evicts one member at a time. A rollout is not an eviction:
+# the strategy of the Deployment sets its pace.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: openshell-supervisor
+  namespace: openshell-supervisor
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: openshell-supervisor
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: openshell-supervisor
   namespace: openshell-supervisor
 spec:
-  replicas: 1
+  # Two members: the pool has one when a member stops or fails.
+  replicas: 2
+  # A member is ready when its health port is open: it can have no token and
+  # no gateway. A new pod counts after this time only, so a rollout gives it
+  # that long to attach before an old member stops. Kubernetes does not see
+  # the attach: gateway-up.sh reads it in the log of each member.
+  minReadySeconds: 10
   strategy:
     rollingUpdate:
       maxSurge: 1
@@ -192,6 +212,17 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
+      # On two nodes when the cluster has them. On a cluster of one node both
+      # members run there. Only the pods of one rollout count: with the old
+      # pods in the count, both new pods can go to one node.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: openshell-supervisor
+          matchLabelKeys: ["pod-template-hash"]
       # A member that stops tells the gateway first.
       terminationGracePeriodSeconds: 60
       securityContext:

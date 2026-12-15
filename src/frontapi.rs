@@ -606,6 +606,26 @@ pub(crate) mod tests {
             assert!(admit().is_ok(), "{reason}");
         }
 
+        // Two members: the address is the one of the member that owns the
+        // route, and the other member changes nothing.
+        let first = admit().unwrap();
+        pooled.edit_view(|edited| {
+            let mut other = edited.members[0].clone();
+            other.member_id = "member-2".to_string();
+            other.process_id = "process-2".to_string();
+            other.runtime_address = "10.0.0.8:5500".to_string();
+            edited.members.insert(0, other);
+        });
+        assert_eq!(admit().as_ref(), Ok(&first));
+        pooled.edit_view(|edited| {
+            edited.members[1].leaving = true;
+            let owner = edited.owners.get_mut(&route).unwrap();
+            owner.member_id = "member-2".to_string();
+            owner.process_id = "process-2".to_string();
+        });
+        assert_eq!(admit().unwrap().address, "10.0.0.8:5500");
+        pooled.edit_view(|edited| *edited = view.clone());
+
         // The state of the launch.
         let registry = &pooled.registry;
         let to = |state| {

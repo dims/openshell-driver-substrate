@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# The front of the supervisor pool, as a pod in the namespace
-# openshell-supervisor of the harness cluster: the image of front/, its
-# Deployment and Service, and the two NetworkPolicies that let Substrate's
-# egress reach the front and the front reach the members. It ends when the
+# The front of the supervisor pool, as the pods of one Deployment in the
+# namespace openshell-supervisor of the harness cluster: the image of front/,
+# its Deployment and Service, and the two NetworkPolicies that let Substrate's
+# egress reach the front and the front reach the members. It ends when each
 # new front has an answer of the driver's API. gateway-up.sh runs this script
 # last. Before that it makes the namespace, the Secrets openshell-front-tls
 # (the front's server certificate) and openshell-front-client (its client
@@ -64,7 +64,7 @@ digest=$("$CRANE" digest "$IMAGE") || fail "no digest of $IMAGE in the registry"
 export FRONT_IMAGE=$IMAGE@$digest
 echo "$FRONT_IMAGE"
 
-step "front pod"
+step "front pods"
 # The front reads its certificates at its start only, so each run is one
 # rollout: the pod template names the run.
 FRONT_RUN=$(date -u +%Y%m%dT%H%M%SZ)-$$
@@ -73,46 +73,51 @@ render "$REPO/harness/gateway/front.yaml.tmpl" > "$DIR/front.yaml" || fail "the 
 kubectl apply -f "$DIR/front.yaml" >/dev/null || fail "kubectl did not apply $DIR/front.yaml"
 kubectl -n "$NAMESPACE" rollout status deploy/openshell-front --timeout=180s >/dev/null || {
   kubectl -n "$NAMESPACE" get pods -l app=openshell-front -o wide || true
-  kubectl -n "$NAMESPACE" logs deploy/openshell-front --tail=40 || true
-  fail "the front pod did not come up"
+  kubectl -n "$NAMESPACE" logs -l app=openshell-front --prefix --tail=40 || true
+  fail "the front pods did not come up"
 }
 
 step "front: the driver API"
-# The front asks the driver at its start, and its log has this line after the
-# first good answer. The log is the one of the pod of this run.
-front_pod() {  # name, UID and restart count of the one ready pod of this run that does not stop
+# Each front asks the driver at its start, and its log has this line after
+# the first good answer. The logs are the ones of the pods of this run.
+REPLICAS=$(kubectl -n "$NAMESPACE" get deploy openshell-front -o jsonpath='{.spec.replicas}') ||
+  fail "kubectl did not read the Deployment openshell-front"
+[[ $REPLICAS =~ ^[1-9][0-9]*$ ]] || fail "the Deployment openshell-front has replicas '$REPLICAS'"
+front_pods() {  # name, UID and restart count of each pod of this run that does not stop, when they are all ready and as many as the Deployment has
   kubectl -n "$NAMESPACE" get pods -l app=openshell-front -o json |
-    jq -r --arg run "$FRONT_RUN" --arg image "$FRONT_IMAGE" '
+    jq -r --arg run "$FRONT_RUN" --arg image "$FRONT_IMAGE" --argjson replicas "$REPLICAS" '
       [.items[] | select(.metadata.annotations["openshell-front/run"] == $run and .metadata.deletionTimestamp == null)]
-      | select(length == 1) | .[0]
-      | select(.spec.containers[0].image == $image)
-      | select(([.status.conditions[]? | select(.type == "Ready") | .status] | first) == "True")
+      | select(length == $replicas)
+      | select(all(.[]; .spec.containers[0].image == $image
+          and ([.status.conditions[]? | select(.type == "Ready") | .status] | first) == "True"))
+      | sort_by(.metadata.name) | .[]
       | "\(.metadata.name) \(.metadata.uid) \([.status.containerStatuses[]?.restartCount] | add // 0)"'
 }
-pod=$(front_pod) || fail "kubectl did not list the pods of the front"
-[ -n "$pod" ] || {
+pods=$(front_pods) || fail "kubectl did not list the pods of the front"
+[ -n "$pods" ] || {
   kubectl -n "$NAMESPACE" get pods -l app=openshell-front -o wide || true
-  fail "the front has not one ready pod of the run $FRONT_RUN with the image $FRONT_IMAGE"
+  fail "the front has not $REPLICAS ready pods of the run $FRONT_RUN with the image $FRONT_IMAGE"
 }
-name=${pod%% *}
-# The pod runs the build that this run names: the start line of a product
-# build says that it has no test control, and the other build names the control.
-log=$(kubectl -n "$NAMESPACE" logs "$name") || fail "kubectl did not read the log of $name"
-line=$(grep -m1 ' event=listening ' <<<"$log") || fail "the log of $name has no start line"
-[[ $line =~ $START ]] || fail "the start line of the front does not match '$START': $line"
-reached() {
+reached() {  # pod
   local log
-  log=$(kubectl -n "$NAMESPACE" logs "$name" 2>/dev/null) || return 1
+  log=$(kubectl -n "$NAMESPACE" logs "$1" 2>/dev/null) || return 1
   grep -q 'event=driver_api result=ok' <<<"$log"
 }
 end=$((SECONDS + 60))
-until reached; do
-  if [ "$SECONDS" -ge "$end" ]; then
-    kubectl -n "$NAMESPACE" logs "$name" --tail=20 || true
-    fail "the front got no answer of the driver API $DRIVER_FRONT_API in 60 s"
-  fi
-  sleep 1
-done
-[ "$(front_pod)" = "$pod" ] || fail "the pod of the front changed or started again during the wait: it was $pod"
-echo "front pod $pod"
+while read -r name _ <&3; do
+  # The pod runs the build that this run names: the start line of a product
+  # build says that it has no test control, and the other build names the control.
+  log=$(kubectl -n "$NAMESPACE" logs "$name") || fail "kubectl did not read the log of $name"
+  line=$(grep -m1 ' event=listening ' <<<"$log") || fail "the log of $name has no start line"
+  [[ $line =~ $START ]] || fail "the start line of the front $name does not match '$START': $line"
+  until reached "$name"; do
+    if [ "$SECONDS" -ge "$end" ]; then
+      kubectl -n "$NAMESPACE" logs "$name" --tail=20 || true
+      fail "the front $name got no answer of the driver API $DRIVER_FRONT_API in 60 s"
+    fi
+    sleep 1
+  done
+done 3<<<"$pods"
+[ "$(front_pods)" = "$pods" ] || fail "a pod of the front changed or started again during the wait: they were $(paste -sd ';' - <<<"$pods")"
+while read -r pod; do echo "front pod $pod"; done <<<"$pods"
 echo "front openshell-front.$NAMESPACE.svc.cluster.local:8443, driver API $DRIVER_FRONT_API"

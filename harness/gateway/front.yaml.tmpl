@@ -1,10 +1,13 @@
-# The front of the supervisor pool for actors. The relay of an actor reaches
-# it through Substrate's egress, by its Service name. It ends the outer mTLS,
-# asks the driver whether the client's certificate may have the route, and
-# splices the connection to the runtime port of the member that owns the
-# route. gateway-up.sh makes the namespace, the two Secrets and the ConfigMap
-# before front-up.sh applies this file. The policy no-ingress of the
-# namespace stays: the two policies here add to it.
+# The front of the supervisor pool for actors, in two replicas. The relay of
+# an actor reaches it through Substrate's egress, by its Service name, and
+# the Service gives each connection to one replica. That replica ends the
+# outer mTLS, asks the driver whether the client's certificate may have the
+# route, and splices the connection to the runtime port of the member that
+# owns the route. A replica keeps the limits and the pairs of its own
+# connections only. gateway-up.sh makes the namespace, the two Secrets and
+# the ConfigMap before front-up.sh applies this file. The policy no-ingress
+# of the namespace stays: the two policies here add to it, and no front
+# reaches another front.
 apiVersion: v1
 kind: Service
 metadata:
@@ -61,16 +64,34 @@ spec:
         - protocol: TCP
           port: 5500
 ---
+# A node drain evicts one front at a time.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: openshell-front
+  namespace: openshell-supervisor
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: openshell-front
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: openshell-front
   namespace: openshell-supervisor
 spec:
-  replicas: 1
+  # Two fronts: the Service has one when a front stops or fails.
+  replicas: 2
   # A front that cannot read a certificate exits at its start. A pod counts
   # only after this time, so the rollout wait fails on such a front.
   minReadySeconds: 5
+  # A rollout starts a new front before an old one stops.
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: openshell-front
@@ -79,12 +100,21 @@ spec:
       labels:
         app: openshell-front
       # A new value at each run of front-up.sh: one rollout for a run, and
-      # the pod of the run has a mark.
+      # each pod of the run has a mark.
       annotations:
         openshell-front/run: "${FRONT_RUN}"
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
+      # On two nodes when the cluster has them, as the members.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: openshell-front
+          matchLabelKeys: ["pod-template-hash"]
       # The driver's name is complete: no lookup through the search list first.
       dnsConfig:
         options:

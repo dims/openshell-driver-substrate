@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The OpenShell gateway with this driver linked in, as a pod in the harness cluster,
-# one member of its supervisor pool in the namespace openshell-supervisor,
+# the members of its supervisor pool in the namespace openshell-supervisor,
 # the front of that pool (front-up.sh), the CA of the front and the CA of the
 # client certificates of the agents,
 # the Services the actors dial, the access policy the driver needs, the images
@@ -274,7 +274,7 @@ kubectl -n "$ATESPACE" rollout restart deploy/openshell-gateway >/dev/null
 kubectl -n "$ATESPACE" rollout status deploy/openshell-gateway --timeout=300s >/dev/null ||
   { kubectl -n "$ATESPACE" logs deploy/openshell-gateway --tail=40 || true; fail "the gateway pod did not come up"; }
 kubectl -n openshell-supervisor rollout status deploy/openshell-supervisor --timeout=300s >/dev/null ||
-  { kubectl -n openshell-supervisor logs deploy/openshell-supervisor --tail=40 || true; fail "the supervisor pod did not come up"; }
+  { kubectl -n openshell-supervisor logs -l app=openshell-supervisor --prefix --tail=40 || true; fail "the supervisor pods did not come up"; }
 # A supervisor pod is ready with no token and with no gateway. The old gateway
 # pod is gone before the new one starts, so an acceptance after that start is
 # the new gateway's. Each supervisor pod that is not stopping must have one.
@@ -295,7 +295,7 @@ attached() {
 for ((i = 0; i < 90; i++)); do attached && break; sleep 2; done
 attached || {
   kubectl -n "$ATESPACE" logs deploy/openshell-gateway --tail=40 || true
-  kubectl -n openshell-supervisor logs deploy/openshell-supervisor --tail=40 || true
+  kubectl -n openshell-supervisor logs -l app=openshell-supervisor --prefix --tail=40 || true
   fail "the gateway wrote no supervisor token, or a supervisor did not attach to it"
 }
 echo "gateway https://$GATEWAY_HOST:$GATEWAY_PORT, endpoint of the agents https://$LAUNCH_HOST:$LAUNCH_PORT"
