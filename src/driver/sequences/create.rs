@@ -191,3 +191,74 @@ async fn create_does_not_resume_a_later_actor_of_the_name() {
     assert_eq!(err.code(), Code::Aborted);
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
 }
+
+#[tokio::test]
+async fn create_names_the_actor_that_create_actor_made_before_its_next_call() {
+    let f = fixture();
+    // The create ends at its first call after CreateActor.
+    f.fake.fail_next("GetActor", no_connection());
+    f.create("s1").await.unwrap_err();
+    assert_eq!(f.fake.policy_rules("s1"), None);
+    assert_eq!(generation_of(&f.tickets, "s1"), None);
+    let uid = |f: &Fixture| {
+        f.driver
+            .registry
+            .view("s1")
+            .unwrap()
+            .uid()
+            .map(str::to_string)
+    };
+    assert_eq!(uid(&f).as_deref(), Some("uid-1"));
+    // The name is on the disk.
+    assert_eq!(uid(&f.again().await).as_deref(), Some("uid-1"));
+}
+
+#[tokio::test]
+async fn create_refuses_a_later_actor_of_the_name_than_the_one_that_it_made() {
+    let f = fixture();
+    let t = template_name();
+    f.fake.before("GetActor", move |fake| {
+        fake.add_actor("s1", &t, ActorState::Suspended);
+    });
+    let err = f.create("s1").await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+    assert_eq!(
+        err.message(),
+        "the sandbox of s1 is of the actor with the uid uid-1, and the name has the actor with the uid uid-2"
+    );
+    // No policy and no resume for the later actor.
+    assert_eq!(f.fake.take_calls().last().unwrap(), "GetActor s1");
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+}
+
+#[tokio::test]
+async fn create_again_refuses_an_actor_that_the_entry_does_not_name() {
+    // The driver ended between CreateActor and the write of the uid, or
+    // CreateActor gave no answer: the entry names no actor. Then the entry
+    // names the actor of the first create, and the name has a later actor.
+    for names_an_actor in [false, true] {
+        let f = fixture();
+        if names_an_actor {
+            f.create("s1").await.unwrap();
+        } else {
+            f.driver.registry.put("s1", "name-of-s1").unwrap();
+        }
+        f.fake
+            .add_actor("s1", &template_name(), ActorState::Suspended);
+        let before = f.driver.registry.view("s1");
+        f.fake.take_calls();
+
+        let err = f.create("s1").await.unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+        let text = if names_an_actor {
+            "the sandbox of s1 is of the actor with the uid uid-1, and the name has the actor with the uid uid-3"
+        } else {
+            "the actor s1 exists, and no create of the sandbox got it from Substrate: delete the sandbox and create it again"
+        };
+        assert_eq!(err.message(), text);
+        // No policy and no resume for that actor, and the entry is as it was.
+        assert_eq!(f.fake.take_calls().last().unwrap(), "GetActor s1");
+        assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+        assert_eq!(f.driver.registry.view("s1"), before);
+    }
+}

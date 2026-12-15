@@ -65,7 +65,8 @@ pub trait ActorWriter: ActorReader {
         &self,
         req: ateapi::CreateActorTemplateRequest,
     ) -> Result<(), Status>;
-    async fn create_actor(&self, req: ateapi::CreateActorRequest) -> Result<(), Status>;
+    /// The actor that the call made.
+    async fn create_actor(&self, req: ateapi::CreateActorRequest) -> Result<ateapi::Actor, Status>;
     async fn create_actor_egress_policy(
         &self,
         req: ateapi::CreateActorEgressPolicyRequest,
@@ -372,10 +373,9 @@ impl ActorWriter for ApiControl {
         Ok(())
     }
 
-    async fn create_actor(&self, req: ateapi::CreateActorRequest) -> Result<(), Status> {
+    async fn create_actor(&self, req: ateapi::CreateActorRequest) -> Result<ateapi::Actor, Status> {
         let mut client = self.client().await?;
-        within(self.store_deadline, "CreateActor", client.create_actor(req)).await?;
-        Ok(())
+        within(self.store_deadline, "CreateActor", client.create_actor(req)).await
     }
 
     async fn create_actor_egress_policy(

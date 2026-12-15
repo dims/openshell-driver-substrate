@@ -34,6 +34,7 @@ struct State {
     holds: HashMap<&'static str, oneshot::Receiver<()>>,
     resume_hangs: bool,
     resume_answer_lost: Option<Status>,
+    create_answer_lost: Option<Status>,
     /// What the agent of an actor does at a wakeup, by its name and uid.
     agents: Option<Agents>,
     calls: Vec<String>,
@@ -162,12 +163,14 @@ impl FakeControl {
         self.state().hooks.insert(rpc, Box::new(change));
     }
 
-    /// The next `GetActor` or `SuspendActor`, as `rpc` says, waits until
-    /// the test sends or drops what this returns. `GetActor` waits with its
-    /// answer: the driver gets a read from before what the test does then.
-    /// `SuspendActor` waits before it writes.
+    /// The next `GetActor`, `CreateActor` or `SuspendActor`, as `rpc` says,
+    /// waits until the test sends or drops what this returns. `GetActor`
+    /// waits with its answer: the driver gets a read from before what the
+    /// test does then. `CreateActor` and `SuspendActor` wait before they
+    /// write.
     pub fn hold_next(&self, rpc: &'static str) -> oneshot::Sender<()> {
-        assert!(matches!(rpc, "GetActor" | "SuspendActor"), "{rpc}");
+        let held = matches!(rpc, "GetActor" | "CreateActor" | "SuspendActor");
+        assert!(held, "{rpc}");
         let (release, held) = oneshot::channel();
         self.state().holds.insert(rpc, held);
         release
@@ -220,6 +223,12 @@ impl FakeControl {
     /// `status`: the answer did not come.
     pub fn lose_next_resume_answer(&self, status: Status) {
         self.state().resume_answer_lost = Some(status);
+    }
+
+    /// The next `CreateActor` does what it does, and its caller gets
+    /// `status`: the answer did not come.
+    pub fn lose_next_create_answer(&self, status: Status) {
+        self.state().create_answer_lost = Some(status);
     }
 
     /// The rules of the actor's egress policy.
@@ -351,11 +360,13 @@ impl ActorWriter for FakeControl {
         Ok(())
     }
 
-    async fn create_actor(&self, req: ateapi::CreateActorRequest) -> Result<(), Status> {
+    async fn create_actor(&self, req: ateapi::CreateActorRequest) -> Result<ateapi::Actor, Status> {
         let mut actor = req.actor.unwrap_or_default();
         let mut metadata = actor.metadata.take().unwrap_or_default();
         let name = metadata.name.clone();
-        let mut state = self.call("CreateActor", &name)?;
+        drop(self.call("CreateActor", &name)?);
+        self.held("CreateActor").await;
+        let mut state = self.state();
         // actor.go:153
         if state.actors.contains_key(&name) {
             return Err(Status::already_exists(format!(
@@ -367,8 +378,11 @@ impl ActorWriter for FakeControl {
         actor.metadata = Some(metadata);
         // actor.go:126-129
         set_state(&mut actor, ActorState::Suspended);
-        state.actors.insert(name, actor);
-        Ok(())
+        state.actors.insert(name, actor.clone());
+        match state.create_answer_lost.take() {
+            Some(status) => Err(status),
+            None => Ok(actor),
+        }
     }
 
     async fn create_actor_egress_policy(
@@ -521,14 +535,15 @@ impl ActorWriter for FakeControl {
 
     async fn delete_actor(&self, req: ateapi::DeleteActorRequest) -> Result<(), Status> {
         let name = name_of(req.actor.as_ref());
+        let options = req.options.unwrap_or_default();
         let mut state = self.call("DeleteActor", &name)?;
-        state.policies.remove(&name);
         // workflow_delete.go:304
-        state
-            .actors
-            .remove(&name)
-            .map(|_| ())
-            .ok_or_else(|| no_actor(&name))
+        let actor = state.actors.get(&name).ok_or_else(|| no_actor(&name))?;
+        // actor.go:463
+        check_guards(actor, &options.uid, options.version)?;
+        state.policies.remove(&name);
+        state.actors.remove(&name);
+        Ok(())
     }
 }
 
@@ -550,6 +565,26 @@ mod tests {
         let fake = FakeControl::default();
         fake.add_actor("a1", "t1", state);
         fake
+    }
+
+    #[tokio::test]
+    async fn delete_actor_checks_the_uid_of_its_options_and_removes_nothing_for_another() {
+        let fake = with_a1(ActorState::Suspended);
+        let delete = |uid: &str| ateapi::DeleteActorRequest {
+            actor: a1(),
+            options: Some(ateapi::DeleteOptions {
+                uid: uid.to_string(),
+                ..Default::default()
+            }),
+        };
+        let err = fake.delete_actor(delete("uid-9")).await.unwrap_err();
+        assert_eq!(err.code(), Code::Aborted);
+        assert_eq!(err.message(), "Actor a1 does not have uid uid-9");
+        assert_eq!(fake.actor_state("a1"), Some(ActorState::Suspended));
+        fake.delete_actor(delete("uid-1")).await.unwrap();
+        assert_eq!(fake.actor_state("a1"), None);
+        let err = fake.delete_actor(delete("uid-1")).await.unwrap_err();
+        assert_eq!(err.code(), Code::NotFound);
     }
 
     /// One poll of `call` gives no answer: it waits.

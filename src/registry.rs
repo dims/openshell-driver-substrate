@@ -31,8 +31,9 @@ struct Entry {
     /// None for a sandbox that got no explicit stop since its last launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stop: Option<ExplicitStop>,
-    /// The uid of the actor of the sandbox, from an explicit stop of an
-    /// entry with no launch. A launch ends it.
+    /// The uid of the actor of the sandbox, from the create that made the
+    /// actor (`bind`) or from an explicit stop of an entry with no launch.
+    /// A launch ends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     actor_uid: Option<String>,
 }
@@ -206,8 +207,9 @@ pub(crate) struct View {
     pub launch: Option<Launched>,
     pub failed: Option<Failed>,
     pub stop: Option<ExplicitStop>,
-    /// The uid of the actor, from an explicit stop of an entry with no
-    /// launch: the entry names it still when that stop is gone.
+    /// The uid of the actor, from the create that made it or from an
+    /// explicit stop of an entry with no launch: the entry names it still
+    /// when that stop is gone.
     pub actor_uid: Option<String>,
 }
 
@@ -352,6 +354,26 @@ impl Registry {
                 stop: None,
                 actor_uid: None,
             },
+        };
+        write_through(&self.dir, actor, &entry)?;
+        entries.insert(actor.to_string(), entry);
+        Ok(())
+    }
+
+    /// The sandbox of `actor` is of the actor `uid`, which a create of the
+    /// sandbox made. Nothing for an entry that names an actor already, and
+    /// for an actor that runs no sandbox of this driver.
+    pub fn bind(&self, actor: &str, uid: &str) -> std::io::Result<()> {
+        let mut entries = self.lock();
+        let unbound = entries
+            .get(actor)
+            .filter(|entry| entry.view().uid().is_none());
+        let Some(entry) = unbound else {
+            return Ok(());
+        };
+        let entry = Entry {
+            actor_uid: Some(uid.to_string()),
+            ..entry.clone()
         };
         write_through(&self.dir, actor, &entry)?;
         entries.insert(actor.to_string(), entry);
@@ -662,6 +684,22 @@ pub(crate) mod tests {
 
     fn set(actors: &[&str]) -> HashSet<String> {
         actors.iter().map(|actor| (*actor).to_string()).collect()
+    }
+
+    #[test]
+    fn bind_names_the_actor_of_an_entry_of_no_actor_on_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::open(dir.path().to_path_buf()).unwrap();
+        registry.put("alice", "sandbox-a").unwrap();
+        registry.bind("alice", "u1").unwrap();
+        assert_eq!(registry.view("alice").unwrap().uid(), Some("u1"));
+        // The entry names an actor already, and `bob` has no entry.
+        registry.bind("alice", "u2").unwrap();
+        registry.bind("bob", "u3").unwrap();
+        for registry in [registry, Registry::open(dir.path().to_path_buf()).unwrap()] {
+            assert_eq!(registry.view("alice").unwrap().uid(), Some("u1"));
+            assert!(!registry.holds("bob"));
+        }
     }
 
     /// The file of the actor `a1` with the launch of `launched`, up to the
