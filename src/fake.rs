@@ -247,6 +247,12 @@ impl FakeControl {
         set_state(self.state().actors.get_mut(name).unwrap(), state);
     }
 
+    /// The actor as `edit` makes it, with no rule of `set_state`: for a
+    /// read that names no uid, no version or no activation.
+    pub fn edit_actor(&self, name: &str, edit: impl FnOnce(&mut ateapi::Actor)) {
+        edit(self.state().actors.get_mut(name).unwrap());
+    }
+
     /// `ListActors` answers with these pages, in order, before it lists the
     /// actors it holds.
     pub fn set_pages(&self, pages: Vec<ateapi::ListActorsResponse>) {

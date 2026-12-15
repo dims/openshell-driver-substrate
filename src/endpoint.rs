@@ -508,10 +508,9 @@ pub(crate) mod tests {
     use wire::Manifest;
 
     use super::*;
-    use crate::ateapi::ActorState;
     use crate::config::tests::example;
     use crate::jwt::tests::{Idp, claims, with};
-    use crate::launches::tests::{Pooled, actor, pooled_with};
+    use crate::launches::tests::{Pooled, pooled_with, running};
     use crate::leaf::tests::client_key;
     use crate::plan::tests::launch_of;
     use crate::registry::LaunchState;
@@ -1379,6 +1378,7 @@ pub(crate) mod tests {
             let generation = fixture.ask().await.unwrap().generation;
             drop(start);
             let about = Some(generation.as_str());
+            fixture.pooled.bind("alice", "x1");
 
             let stop = fixture.pooled.launches.stop("alice", "u1");
             assert_eq!(fixture.pooled.state("alice"), LaunchState::Stopping);
@@ -1391,8 +1391,8 @@ pub(crate) mod tests {
             assert!(notices.try_recv().is_err());
 
             if runs_after {
-                // The suspend failed, and the actor runs.
-                let runs = actor("alice", "u1", ActorState::Running);
+                // The suspend failed, and the actor runs the same boot.
+                let runs = running("alice", "u1", "x1");
                 stop.failed(Ok(&runs), "the suspend failed");
                 assert_eq!(
                     fixture.report_of(about, "the child ended").await,
@@ -1422,6 +1422,7 @@ pub(crate) mod tests {
             let generation = fixture.ask().await.unwrap().generation;
             drop(start);
             let report = || fixture.report_of(Some(&generation), "the child ended");
+            fixture.pooled.bind("alice", "x1");
 
             // The next start has its ticket, and then stops the boot that
             // runs. The driver keeps nothing, and the agent says it again
@@ -1436,7 +1437,7 @@ pub(crate) mod tests {
 
             if suspend_fails {
                 // The start failed, and the actor runs as before it.
-                let runs = actor("alice", "u1", ActorState::Running);
+                let runs = running("alice", "u1", "x1");
                 stop.failed(Ok(&runs), "the suspend failed");
                 drop(later);
                 assert_eq!(report().await, StatusCode::OK);

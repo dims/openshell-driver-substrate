@@ -37,20 +37,9 @@ async fn reap_orphans_drops_the_entry_of_an_actor_that_is_gone() {
     assert!(f.pooled.withdrawn(&gone.route) && !f.pooled.withdrawn(&kept.route));
 }
 
-/// The driver of a new process on the state directory of `f`, after what a
-/// driver does when it starts, and its pool, which knows no withdrawal of
-/// the process before it.
+/// `Fixture::again`: its pool and its driver.
 async fn started_again(f: &Fixture) -> (Pooled, SubstrateComputeDriver) {
-    let registry = Arc::new(Registry::open(f._dir.path().join("sandboxes")).unwrap());
-    let pooled = pooled_with(registry, Arc::default(), Notices::default());
-    let driver = SubstrateComputeDriver::new(
-        config(),
-        plan::Gateway::default(),
-        shape::tests::key(),
-        f.fake.clone(),
-        pooled.launches.clone(),
-    );
-    driver.recover().await;
+    let Fixture { pooled, driver, .. } = f.again().await;
     (pooled, driver)
 }
 
@@ -103,12 +92,13 @@ async fn a_driver_that_starts_again_withdraws_the_route_of_each_retired_launch()
 }
 
 /// The file of the sandbox `id` is the one of a driver before this one,
-/// which kept the cause `text` on the launch.
+/// which kept the cause `text` on the launch, and no explicit stop.
 fn kept_on_the_launch(f: &Fixture, id: &str, text: &str) {
     let path = f._dir.path().join(format!("sandboxes/{id}.json"));
     let file = std::fs::read(&path).unwrap();
     let mut file: serde_json::Value = serde_json::from_slice(&file).unwrap();
     file["launch"]["failure"] = text.into();
+    file.as_object_mut().unwrap().remove("stop");
     std::fs::write(&path, file.to_string()).unwrap();
 }
 
@@ -116,7 +106,6 @@ fn kept_on_the_launch(f: &Fixture, id: &str, text: &str) {
 async fn a_driver_that_starts_again_converts_the_records_of_a_driver_before_it() {
     use crate::supervision::SUPERVISOR_FAILED;
     use crate::verdict::NOT_HOSTED;
-    use openshell_core::driver_utils::CONDITION_EXITED;
 
     let f = fixture();
     for id in ["s1", "s2", "s3", "s4"] {
@@ -134,15 +123,16 @@ async fn a_driver_that_starts_again_converts_the_records_of_a_driver_before_it()
             WORKSPACE_VALIDATION_FAILED_MESSAGE,
             Some(CONDITION_WORKSPACE_VALIDATION_FAILED),
         ),
-        ("s2", SUPERVISOR_FAILED, Some(CONDITION_EXITED)),
+        ("s2", SUPERVISOR_FAILED, Some("SupervisorFailed")),
         ("s3", "the sandbox instance ended with exit code 3", None),
-        ("s4", NOT_HOSTED, Some(CONDITION_EXITED)),
+        ("s4", NOT_HOSTED, Some("SupervisorFailed")),
     ];
     for (id, text, _) in rows {
         kept_on_the_launch(&f, id, text);
     }
 
-    let (pooled, driver) = started_again(&f).await;
+    let again = f.again().await;
+    let (pooled, driver) = (&again.pooled, &again.driver);
     for (id, text, reason) in rows {
         let (before, launch) = (f.launch(id), driver.registry.launch(id).unwrap());
         let admitted = pooled.launches.admit(&launch.route, &launch.leaf_sha256);
@@ -155,7 +145,7 @@ async fn a_driver_that_starts_again_converts_the_records_of_a_driver_before_it()
         let got = driver.get_sandbox(Request::new(request)).await.unwrap();
         let conditions = got.into_inner().sandbox.unwrap().status.unwrap().conditions;
         let ready = conditions.iter().find(|c| c.r#type == "Ready").unwrap();
-        let view = driver.registry.view(id);
+        let view = driver.registry.view(id).unwrap();
         let cause = view.cause(&launch.actor_uid);
         let Some(reason) = reason else {
             // An end with an exit code is no cause: the launch is as it was,
@@ -189,5 +179,25 @@ async fn a_driver_that_starts_again_converts_the_records_of_a_driver_before_it()
             ["False", reason, text],
             "{id}"
         );
+        // No stop acknowledged the cause: nothing says Stopped, also for
+        // the actor of s4, which is suspended.
+        assert_eq!(conditions.len(), 1, "{id}");
     }
+
+    // The gateway stops s4. The actor is suspended: no call, and the
+    // sandbox is Stopped with the text of its cause.
+    assert_eq!(f.state("s4"), Some(ActorState::Suspended));
+    f.fake.take_calls();
+    let stop = StopSandboxRequest {
+        sandbox_id: "s4".to_string(),
+        ..Default::default()
+    };
+    driver.stop_sandbox(Request::new(stop)).await.unwrap();
+    assert_eq!(f.fake.take_calls(), ["GetActor s4"]);
+    let get = GetSandboxRequest {
+        sandbox_id: "s4".to_string(),
+        ..Default::default()
+    };
+    let got = driver.get_sandbox(Request::new(get)).await.unwrap();
+    stopped_with(&got.into_inner().sandbox.unwrap(), NOT_HOSTED);
 }

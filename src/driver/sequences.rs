@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use openshell_core::driver_utils::{
-    CONDITION_WORKSPACE_VALIDATION_FAILED, WORKSPACE_VALIDATION_FAILED_MESSAGE,
+    CONDITION_STOPPED, CONDITION_WORKSPACE_VALIDATION_FAILED, WORKSPACE_VALIDATION_FAILED_MESSAGE,
 };
 use openshell_core::proto::compute::v1::{
     CreateSandboxRequest, DeleteSandboxRequest, DriverSandbox, DriverSandboxSpec,
@@ -24,11 +24,11 @@ use crate::ateapi::{self, ActorState};
 use crate::config::{self, Config};
 use crate::fake::{CRASH_MESSAGE, FakeControl};
 use crate::frontapi::Term;
-use crate::launches::tests::{Pooled, pooled_of, pooled_with};
+use crate::launches::tests::{Pooled, pooled_of};
 use crate::launches::{Launches, Since};
 use crate::leaf::tests::{ca, ca_until, client_key};
 use crate::plan::tests::{launch_authentication, launch_of};
-use crate::registry::{LaunchState, Launched, Registry};
+use crate::registry::{ExplicitStop, LaunchState, Launched, Registry, Target, View};
 use crate::tickets::{Answer, Reported, Tickets};
 use crate::watch::{Notice, Notices, WatchStream};
 use crate::{SubstrateComputeDriver, plan, shape, substrate};
@@ -42,7 +42,7 @@ mod stop;
 mod watch;
 
 struct Fixture {
-    _dir: tempfile::TempDir,
+    _dir: Arc<tempfile::TempDir>,
     fake: Arc<FakeControl>,
     tickets: Arc<Tickets>,
     driver: SubstrateComputeDriver,
@@ -82,10 +82,20 @@ fn fixture_of(
     agents_ca: (String, String),
     now: impl Fn() -> SystemTime + Send + Sync + 'static,
 ) -> Fixture {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    fixture_on(dir, Arc::default(), agents_ca, now)
+}
+
+/// `fixture_of`, on the state directory `dir` and against `fake`, whose
+/// agents ask this driver from now on.
+fn fixture_on(
+    dir: Arc<tempfile::TempDir>,
+    fake: Arc<FakeControl>,
+    agents_ca: (String, String),
+    now: impl Fn() -> SystemTime + Send + Sync + 'static,
+) -> Fixture {
     let tickets = Arc::new(Tickets::default());
     let registry = Arc::new(Registry::open(dir.path().join("sandboxes")).unwrap());
-    let fake = Arc::new(FakeControl::default());
     let took = Arc::new(Mutex::new(Vec::new()));
     let pooled = pooled_of(
         registry.clone(),
@@ -171,6 +181,24 @@ fn template_name() -> String {
     ))
 }
 
+/// The conditions of `sandbox`: the type, the status and the reason of each.
+fn rows(sandbox: &DriverSandbox) -> Vec<[&str; 3]> {
+    let conditions = &sandbox.status.as_ref().unwrap().conditions;
+    conditions
+        .iter()
+        .map(|c| [c.r#type.as_str(), c.status.as_str(), c.reason.as_str()])
+        .collect()
+}
+
+/// `sandbox` is Stopped, and its `Ready` row has the message `text`.
+#[track_caller]
+fn stopped_with(sandbox: &DriverSandbox, text: &str) {
+    let ready = ["Ready", "False", CONDITION_STOPPED];
+    assert_eq!(rows(sandbox), [["Suspended", "True", "Suspended"], ready]);
+    let conditions = &sandbox.status.as_ref().unwrap().conditions;
+    assert_eq!(conditions[1].message, text);
+}
+
 fn has(sandbox: &DriverSandbox, r#type: &str, status: &str) -> bool {
     sandbox
         .status
@@ -182,6 +210,20 @@ fn has(sandbox: &DriverSandbox, r#type: &str, status: &str) -> bool {
 }
 
 impl Fixture {
+    /// The driver of a new process on the state directory of this one,
+    /// after what a driver does when it starts. Its pool knows no
+    /// withdrawal of the process before it.
+    async fn again(&self) -> Fixture {
+        let again = fixture_on(
+            self._dir.clone(),
+            self.fake.clone(),
+            ca("agents"),
+            SystemTime::now,
+        );
+        again.driver.recover().await;
+        again
+    }
+
     async fn create(&self, id: &str) -> Result<(), Status> {
         let request = CreateSandboxRequest {
             sandbox: Some(sandbox(id)),
@@ -239,6 +281,44 @@ impl Fixture {
     /// The launch of the current boot of the sandbox.
     fn launch(&self, id: &str) -> Launched {
         self.driver.registry.launch(id).unwrap()
+    }
+
+    /// The launch of `s1` names no activation, as one of a driver that
+    /// kept none. The launch.
+    fn names_no_activation(&self) -> Launched {
+        let unbound = |view: &View| {
+            let launch = view.launch.clone()?;
+            Some(View {
+                launch: Some(Launched {
+                    activation_uid: None,
+                    ..launch
+                }),
+                ..view.clone()
+            })
+        };
+        let view = self.driver.registry.change("s1", unbound);
+        view.unwrap().unwrap().launch.unwrap()
+    }
+
+    /// The explicit stop that the registry has for `s1`.
+    fn mark(&self) -> Option<ExplicitStop> {
+        self.driver.registry.view("s1").unwrap().stop
+    }
+
+    /// What the front gets for the route of `launch` that it holds.
+    fn term(&self, launch: &Launched) -> Term {
+        let terms = self
+            .pooled
+            .launches
+            .terms(std::slice::from_ref(&launch.route));
+        terms.unwrap().routes.remove(&launch.route).unwrap()
+    }
+
+    /// The boot of `launch` is over for the front and for the pool.
+    fn is_over(&self, launch: &Launched) -> bool {
+        let retired = self.launch("s1").state == LaunchState::Retired;
+        let gone = self.term(launch) == Term::Gone && !self.admits(launch);
+        retired && gone && self.pooled.withdrawn(&launch.route)
     }
 
     /// What the front gets for a new connection of the route of `launch`.
@@ -317,6 +397,59 @@ async fn next_sandbox(events: &mut WatchStream) -> DriverSandbox {
         Payload::Sandbox(event) => event.sandbox.unwrap(),
         other => panic!("not a sandbox event: {other:?}"),
     }
+}
+
+/// A pending explicit stop of the first actor of a name.
+fn pending(target: Target) -> Option<ExplicitStop> {
+    Some(ExplicitStop {
+        actor_uid: "uid-1".to_string(),
+        target,
+        confirmed: false,
+    })
+}
+
+/// `pending`, confirmed.
+fn confirmed(target: Target) -> Option<ExplicitStop> {
+    pending(target).map(|stop| ExplicitStop {
+        confirmed: true,
+        ..stop
+    })
+}
+
+/// `s1` runs a later boot of the same actor, after an operator's suspend
+/// and resume. The activation of that boot.
+fn a_later_boot(fake: &FakeControl) -> String {
+    fake.set_actor_state("s1", ActorState::Suspended);
+    fake.set_actor_state("s1", ActorState::Running);
+    fake.activation("s1")
+}
+
+/// The reads of `s1` name no activation from now on.
+fn no_activation(fake: &FakeControl) {
+    fake.edit_actor("s1", |actor| {
+        actor.status.as_mut().unwrap().worker_assignment = None;
+    });
+}
+
+/// The reads of `s1` name no version until the next write of the actor.
+fn no_version(fake: &FakeControl) {
+    fake.edit_actor("s1", |actor| actor.metadata.as_mut().unwrap().version = 0);
+}
+
+/// The reads of `s1` name the uid `uid` from now on.
+fn with_uid(fake: &FakeControl, uid: &str) {
+    fake.edit_actor("s1", |actor| {
+        actor.metadata.as_mut().unwrap().uid = uid.to_string();
+    });
+}
+
+fn no_connection() -> Status {
+    Status::unavailable("no connection")
+}
+
+/// Substrate's answer while another operation holds the actor.
+fn held() -> Status {
+    Status::aborted("another operation is in progress for this actor")
 }
 
 /// Substrate's answer to a resume that lost each claim of a worker.

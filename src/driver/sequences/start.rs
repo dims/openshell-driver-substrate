@@ -55,15 +55,24 @@ async fn start_refuses_an_actor_whose_policy_sends_the_token_with_no_tls() {
 
 #[tokio::test]
 async fn start_records_the_name_of_a_sandbox_that_the_registry_does_not_hold() {
-    let f = fixture();
-    // An actor of this driver with no entry in the state directory.
-    f.fake
-        .add_actor("s1", &template_name(), ActorState::Suspended);
-    f.start("s1", "generation-2").await.unwrap();
-    assert_eq!(
-        f.driver.registry.names().get("s1").map(String::as_str),
-        Some("name-of-s1")
-    );
+    for (state, stop) in [
+        (ActorState::Suspended, None),
+        // The start takes the actor of its read, and ends its boot.
+        (ActorState::Running, Some("SuspendActor s1")),
+    ] {
+        let f = fixture();
+        // An actor of this driver with no entry in the state directory.
+        f.fake.add_actor("s1", &template_name(), state);
+        f.start("s1", "generation-2").await.unwrap();
+        assert_eq!(
+            f.driver.registry.names().get("s1").map(String::as_str),
+            Some("name-of-s1"),
+            "{state:?}"
+        );
+        let calls = ["GetActor s1", "GetActorEgressPolicy s1"].into_iter();
+        let calls = calls.chain(stop).chain(["ResumeActor s1"]);
+        assert_eq!(f.fake.take_calls(), calls.collect::<Vec<_>>(), "{state:?}");
+    }
 }
 
 #[tokio::test]
@@ -141,6 +150,96 @@ async fn a_start_of_an_actor_that_runs_ends_the_instance_of_the_boot_before_it()
     f.start("s1", "generation-3").await.unwrap_err();
     assert_eq!(f.launch("s1").state, LaunchState::Retired);
     assert!(f.pooled.withdrawn(&second.route));
+}
+
+#[tokio::test]
+async fn a_start_whose_suspend_fails_leaves_a_launch_that_names_no_activation_stopping() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let launch = f.names_no_activation();
+    let stopping = Launched {
+        state: LaunchState::Stopping,
+        ..launch.clone()
+    };
+    // The suspend of the start fails, and the actor runs. The launch does
+    // not say which boot it is of: for the boot of the read, and for a
+    // later one.
+    for later in [false, true] {
+        if later {
+            a_later_boot(&f.fake);
+        }
+        f.fake.take_calls();
+        f.fake.fail_next("SuspendActor", no_connection());
+        let err = f.start("s1", "generation-2").await.unwrap_err();
+        assert_eq!(err.code(), Code::Unavailable, "{later}");
+        assert_eq!(
+            f.fake.take_calls(),
+            [
+                "GetActor s1",
+                "GetActorEgressPolicy s1",
+                "SuspendActor s1",
+                "GetActor s1"
+            ],
+            "{later}"
+        );
+        assert_eq!(f.launch("s1"), stopping, "{later}");
+        assert!(
+            !f.admits(&launch) && !f.pooled.withdrawn(&launch.route),
+            "{later}"
+        );
+        // The stop of a start is no stop of the gateway.
+        assert_eq!(f.mark(), None, "{later}");
+    }
+}
+
+#[tokio::test]
+async fn a_start_whose_suspend_fails_reads_no_actor_that_has_no_launch() {
+    let f = fixture();
+    f.driver.registry.put("s1", "name-of-s1").unwrap();
+    f.fake
+        .add_actor("s1", &template_name(), ActorState::Running);
+    f.fake.fail_next("SuspendActor", no_connection());
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+    // No launch waits for a read, and the stop of a start has no mark that
+    // a read confirms.
+    assert_eq!(
+        f.fake.take_calls(),
+        ["GetActor s1", "GetActorEgressPolicy s1", "SuspendActor s1"]
+    );
+    assert_eq!(f.mark(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sandbox_whose_start_stops_the_boot_before_it_shows_a_stop_under_way() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let progress = ["Suspended", "False", "PodNotTerminated"];
+    {
+        // The suspend of the start has no answer yet.
+        let _no_answer = f.fake.hold_next("SuspendActor");
+        let start = f.start("s1", "generation-2");
+        tokio::pin!(start);
+        let wait = Duration::from_secs(5);
+        tokio::time::timeout(wait, &mut start).await.unwrap_err();
+        // The front refuses the route of the boot: the sandbox is not Ready.
+        assert_eq!(f.launch("s1").state, LaunchState::Stopping);
+        assert_eq!(rows(&f.get("s1").await), [progress]);
+        // The gateway gives up the start.
+    }
+    // The actor runs still, and the launch stays `stopping`, also in the
+    // process after this one, until a stop or a start.
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
+    let again = f.again().await;
+    for f in [&f, &again] {
+        assert_eq!(f.launch("s1").state, LaunchState::Stopping);
+        assert_eq!(rows(&f.get("s1").await), [progress]);
+    }
+    again.start("s1", "generation-2").await.unwrap();
+    assert_eq!(
+        rows(&again.get("s1").await),
+        [["Ready", "True", "ContainerRunning"]]
+    );
 }
 
 #[tokio::test]
@@ -496,7 +595,6 @@ async fn a_start_binds_the_activation_of_its_resume_to_its_launch() {
 async fn the_cause_of_a_boot_shows_until_the_next_start_and_the_next_boot_has_its_own() {
     use crate::registry::{Failed, Source};
     use crate::supervision::SUPERVISOR_FAILED;
-    use openshell_core::driver_utils::CONDITION_EXITED;
 
     let f = fixture();
     f.create("s1").await.unwrap();
@@ -517,7 +615,7 @@ async fn the_cause_of_a_boot_shows_until_the_next_start_and_the_next_boot_has_it
             superseded: false,
         }
     };
-    let kept = || f.driver.registry.view("s1").failed;
+    let kept = || f.driver.registry.view("s1").unwrap().failed;
     let ready = || async {
         let conditions = f.get("s1").await.status.unwrap().conditions;
         let [ready] = conditions.as_slice() else {
@@ -547,6 +645,10 @@ async fn the_cause_of_a_boot_shows_until_the_next_start_and_the_next_boot_has_it
         ]
     );
 
+    // The gateway stops the sandbox: the stop acknowledges the cause.
+    f.stop("s1").await.unwrap();
+    stopped_with(&f.get("s1").await, WORKSPACE_VALIDATION_FAILED_MESSAGE);
+
     // The boot of the next start works: the record keeps the text, and the
     // sandbox does not show it.
     f.start("s1", "generation-2").await.unwrap();
@@ -561,10 +663,12 @@ async fn the_cause_of_a_boot_shows_until_the_next_start_and_the_next_boot_has_it
     let second = ends(&f.launch("s1"), "the token abc", SUPERVISOR_FAILED);
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(kept(), Some(second));
-    assert_eq!(
-        ready().await,
-        ["False", CONDITION_EXITED, SUPERVISOR_FAILED]
-    );
+    let failed = ["False", "SupervisorFailed", SUPERVISOR_FAILED];
+    assert_eq!(ready().await, failed);
+    // The stop was of the boot before it, and acknowledges no cause of this
+    // one: an operator's suspend does not make the sandbox Stopped.
+    f.fake.set_actor_state("s1", ActorState::Suspended);
+    assert_eq!(ready().await, failed);
 }
 
 #[tokio::test]

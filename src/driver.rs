@@ -48,6 +48,10 @@ const LOST_CLAIM_TRIES: u32 = 4;
 /// actor (`errNoWorkerRoom` in `workflow_resume.go`).
 const NO_ROOM: &str = "no worker has room for the actor";
 
+/// How many times a Get and a List read Substrate for an answer whose
+/// records of the registry are the same before and after the read.
+const MOMENT_READS: u32 = 3;
+
 /// How long a start waits for a worker with room. One is free again when
 /// another sandbox stops or is deleted.
 const START_ROOM_WAIT: Duration = Duration::from_secs(120);
@@ -294,10 +298,10 @@ impl SubstrateComputeDriver {
             .await
     }
 
-    /// `Launches::stopping`, for a call that took `seen` before its read `read`
-    /// of the actor.
+    /// `Launches::stopping`, for a start that took `seen` before its read
+    /// `read` of the actor.
     fn stopping(&self, actor: &str, read: &ateapi::Actor, seen: &Seen) -> Result<Stop, Status> {
-        let stop = self.launches.stopping(actor, read, seen);
+        let stop = self.launches.stopping(actor, read, seen, false);
         stop.map_err(|e| registry_error(actor, &e))?
             .ok_or_else(|| launch_changed(actor))
     }
@@ -558,6 +562,14 @@ fn launch_changed(actor: &str) -> Status {
     ))
 }
 
+/// The registry changed during each read of a Get or a List: the answer
+/// would show a state of Substrate beside records of another moment.
+fn records_changed() -> Status {
+    Status::unavailable(format!(
+        "the records of the driver changed during each of {MOMENT_READS} reads"
+    ))
+}
+
 /// Substrate stops no actor in `state`: `lifecycle::stop_is_refused`.
 fn stop_refused(actor: &str, state: ateapi::ActorState) -> Status {
     Status::failed_precondition(format!(
@@ -683,44 +695,53 @@ impl ComputeDriver for SubstrateComputeDriver {
     ) -> Result<Response<GetSandboxResponse>, Status> {
         let req = request.into_inner();
         let actor_name = require_actor_name(&req.sandbox_id, &req.name)?;
-        let actor = self
-            .control
-            .get_actor(ateapi::GetActorRequest {
-                actor: Some(ateapi::ObjectRef {
-                    atespace: self.config.substrate.atespace.clone(),
-                    name: actor_name.clone(),
-                }),
-            })
-            .await
-            .map_err(|status| {
-                if status.code() == tonic::Code::NotFound {
-                    Status::not_found(format!("sandbox {actor_name} not found"))
-                } else {
-                    status
+        let actor = ateapi::ObjectRef {
+            atespace: self.config.substrate.atespace.clone(),
+            name: actor_name.clone(),
+        };
+        for _ in 0..MOMENT_READS {
+            let before = self.registry.view(&actor_name);
+            let read = self.read(&actor).await;
+            let view = self.registry.view(&actor_name);
+            let actor = match read {
+                Err(status) if status.code() != tonic::Code::NotFound => return Err(status),
+                _ if view != before => continue,
+                Err(_) => {
+                    return Err(Status::not_found(format!("sandbox {actor_name} not found")));
                 }
-            })?;
-
-        Ok(Response::new(GetSandboxResponse {
-            sandbox: Some(actor_to_driver_sandbox(
-                &actor,
-                &self.registry.names(),
-                &self.tickets,
-                &self.registry,
-            )),
-        }))
+                Ok(actor) => actor,
+            };
+            let sandbox = actor_to_driver_sandbox(&actor, &self.tickets, view.as_ref());
+            return Ok(Response::new(GetSandboxResponse {
+                sandbox: Some(sandbox),
+            }));
+        }
+        Err(records_changed())
     }
 
     async fn list_sandboxes(
         &self,
         _request: Request<ListSandboxesRequest>,
     ) -> Result<Response<ListSandboxesResponse>, Status> {
-        let actors = watch::driver_actors(&*self.control, &self.config.substrate.atespace).await?;
-        let names = self.registry.names();
-        let sandboxes = actors
-            .iter()
-            .map(|a| actor_to_driver_sandbox(a, &names, &self.tickets, &self.registry))
-            .collect();
-        Ok(Response::new(ListSandboxesResponse { sandboxes }))
+        for _ in 0..MOMENT_READS {
+            let before = self.registry.views();
+            let actors =
+                watch::driver_actors(&*self.control, &self.config.substrate.atespace).await?;
+            let views = self.registry.views();
+            // Also for a name that the list lacks: an entry came or went.
+            if views != before {
+                continue;
+            }
+            let sandboxes = actors
+                .iter()
+                .map(|a| {
+                    let name = a.metadata.as_ref().map_or("", |m| m.name.as_str());
+                    actor_to_driver_sandbox(a, &self.tickets, views.get(name))
+                })
+                .collect();
+            return Ok(Response::new(ListSandboxesResponse { sandboxes }));
+        }
+        Err(records_changed())
     }
 
     async fn create_sandbox(
@@ -912,20 +933,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             name: actor_name.clone(),
         };
         let _turn = self.launches.order.take(&actor_name).await;
-        let seen = self.launches.seen(&actor_name);
-        // Before a record changes: a stop that Substrate refuses for the
-        // state of this read leaves the launch as it is.
-        let read = self.read(&actor).await?;
-        let state = state_of(&read);
-        if lifecycle::stop_is_refused(state) {
-            return Err(stop_refused(&actor_name, state));
-        }
-        // The front admits the route of the boot no more. The pool has the
-        // instance until the actor stopped: the sandbox ends with its
-        // supervisor there.
-        let stop = self.stopping(&actor_name, &read, &seen)?;
-        let ended = self.checkpoint(&actor, &stop, &read, &seen).await;
-        self.stop_ended(stop, &actor, ended, "stop").await?;
+        self.stop(&actor).await?;
         Ok(Response::new(StopSandboxResponse {}))
     }
 

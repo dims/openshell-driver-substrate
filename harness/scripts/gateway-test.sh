@@ -231,7 +231,7 @@ grep -q 'wakeup probe' "$TMP/resume.out" || fail "the resume failed for another 
 wait_actor alice ACTOR_STATE_CRASHED 30 || fail "the actor is not crashed after the resume"
 # The gateway gets the crash from the driver, and its phase stays Stopped.
 for ((i = 0; i < 15; i++)); do
-  getj alice | jq -e '.phase == "Stopped" and any(.conditions[]?; .reason == "ContainerExited")' >/dev/null && break
+  getj alice | jq -e '.phase == "Stopped" and any(.conditions[]?; .reason == "ActorCrashed")' >/dev/null && break
   sleep 2
 done
 phase alice

@@ -34,7 +34,7 @@ impl Launches {
     /// What the watcher of the boot of `route` does now, by the launch of
     /// the current boot of the actor and the cause of its sandbox.
     fn watched(&self, actor: &str, route: &str, generation: &str) -> Poll {
-        let view = self.registry.view(actor);
+        let view = self.registry.view(actor).unwrap_or_default();
         let launch = view.launch.as_ref().filter(|launch| {
             launch.route == route
                 && launch.generation == generation

@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! What the driver keeps about each sandbox: the gateway's name for it, the
-//! workspace of its first start, the launch of its current boot, and why it
-//! failed. One file for each actor, written through to the disk before a
-//! call returns, so a driver restart and a host crash keep them. No file
-//! holds a secret.
+//! workspace of its first start, the launch of its current boot, why it
+//! failed, and its explicit stop. One file for each actor, written through
+//! to the disk before a call returns, so a driver restart and a host crash
+//! keep them. No file holds a secret.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -28,13 +28,23 @@ struct Entry {
     /// None for a sandbox that did not fail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failed: Option<Failed>,
+    /// None for a sandbox that got no explicit stop since its last launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop: Option<ExplicitStop>,
+    /// The uid of the actor of the sandbox, from an explicit stop of an
+    /// entry with no launch. A launch ends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor_uid: Option<String>,
 }
 
 impl Entry {
     fn view(&self) -> View {
         View {
+            name: self.name.clone(),
             launch: self.launch.clone(),
             failed: self.failed.clone(),
+            stop: self.stop.clone(),
+            actor_uid: self.actor_uid.clone(),
         }
     }
 }
@@ -74,8 +84,9 @@ pub enum LaunchState {
     Launched,
     /// A stop of the actor is under way, or one ended with no result after
     /// calls that Substrate can have got. Only a stop or a start of the
-    /// sandbox makes the launch `launched` again. No list of the actors
-    /// does, and nothing does at the start of the driver: a list from
+    /// sandbox makes the launch `launched` again, after a read that shows
+    /// the actor running with the activation of the launch. No list of the
+    /// actors does, and nothing does at the start of the driver: a list from
     /// before a suspend took effect can say RUNNING after the stop ended,
     /// the gateway can send again a stop that it kept, and the actor has
     /// the same uid when it runs again.
@@ -152,21 +163,82 @@ pub(crate) enum Owed {
     Revert,
 }
 
-/// What the registry has of an actor at one moment: the launch of its
-/// current boot, and why its sandbox failed.
+/// An explicit stop of the sandbox that the driver accepted. A stop that
+/// is not confirmed permits no call of the driver by itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExplicitStop {
+    /// The actor that the stop is of.
+    pub actor_uid: String,
+    pub target: Target,
+    /// The actor stopped, and the stop acknowledges the cause of the actor.
+    pub confirmed: bool,
+}
+
+/// What an explicit stop ends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Target {
+    /// The boot that the first read of the stop names.
+    Unpinned,
+    /// The boot of this activation.
+    Boot(String),
+    /// The stop reverts the actor. The activation is the one that the stop
+    /// had or saw first, when there was one. A target stays `Revert`.
+    Revert(Option<String>),
+}
+
+impl Target {
+    /// The activation that the target names.
+    pub(crate) fn activation(&self) -> Option<&str> {
+        match self {
+            Self::Unpinned | Self::Revert(None) => None,
+            Self::Boot(activation) | Self::Revert(Some(activation)) => Some(activation),
+        }
+    }
+}
+
+/// What the registry has of an actor at one moment: the gateway's name for
+/// its sandbox, the launch of its current boot, why its sandbox failed, and
+/// its explicit stop.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct View {
+    pub name: String,
     pub launch: Option<Launched>,
     pub failed: Option<Failed>,
+    pub stop: Option<ExplicitStop>,
+    /// The uid of the actor, from an explicit stop of an entry with no
+    /// launch: the entry names it still when that stop is gone.
+    pub actor_uid: Option<String>,
 }
 
 impl View {
-    /// Why the sandbox of the actor `uid` failed. Nothing for the cause of
-    /// another actor of the name, and for one that a later start
-    /// superseded.
-    pub(crate) fn cause(&self, uid: &str) -> Option<&Failed> {
+    /// The uid of the actor that the entry is of: the one of the launch,
+    /// else of the cause, else of the stop, else `actor_uid`.
+    pub(crate) fn uid(&self) -> Option<&str> {
+        let launch = self.launch.as_ref().map(|launch| &launch.actor_uid);
+        let failed = self.failed.as_ref().map(|failed| &failed.actor_uid);
+        let stop = self.stop.as_ref().map(|stop| &stop.actor_uid);
+        let kept = self.actor_uid.as_ref();
+        launch.or(failed).or(stop).or(kept).map(String::as_str)
+    }
+
+    /// The explicit stop of the actor `uid`.
+    pub(crate) fn stop_of(&self, uid: &str) -> Option<&ExplicitStop> {
+        self.stop.as_ref().filter(|stop| stop.actor_uid == uid)
+    }
+
+    /// Why the sandbox of the actor `uid` failed, with or with no stop that
+    /// acknowledges it. Nothing for the cause of another actor of the
+    /// name, and for one that a later start superseded.
+    pub(crate) fn kept_cause(&self, uid: &str) -> Option<&Failed> {
         let failed = self.failed.as_ref();
         failed.filter(|failed| failed.actor_uid == uid && !failed.superseded)
+    }
+
+    /// `kept_cause` that no confirmed stop of the actor acknowledges.
+    pub(crate) fn cause(&self, uid: &str) -> Option<&Failed> {
+        let acknowledged = self.stop_of(uid).is_some_and(|stop| stop.confirmed);
+        self.kept_cause(uid).filter(|_| !acknowledged)
     }
 }
 
@@ -277,6 +349,8 @@ impl Registry {
                 workdir: None,
                 launch: None,
                 failed: None,
+                stop: None,
+                actor_uid: None,
             },
         };
         write_through(&self.dir, actor, &entry)?;
@@ -331,8 +405,9 @@ impl Registry {
 
     /// `launch` is the launch of the current boot of `actor`, in the place
     /// of the one before, which this returns. The same write supersedes the
-    /// cause that the entry has, and what the driver owes for it. An error
-    /// for an actor that runs no sandbox of this driver.
+    /// cause that the entry has, and what the driver owes for it, and ends
+    /// the explicit stop of the entry and the uid that a stop gave it. An
+    /// error for an actor that runs no sandbox of this driver.
     pub fn put_launch(&self, actor: &str, launch: Launched) -> std::io::Result<Option<Launched>> {
         let mut entries = self.lock();
         let Some(entry) = entries.get(actor) else {
@@ -350,6 +425,8 @@ impl Registry {
         let entry = Entry {
             launch: Some(launch),
             failed,
+            stop: None,
+            actor_uid: None,
             ..entry.clone()
         };
         write_through(&self.dir, actor, &entry)?;
@@ -357,17 +434,26 @@ impl Registry {
         Ok(before)
     }
 
-    /// The launch and the cause of `actor`, as one value. Neither for an
-    /// actor that runs no sandbox of this driver.
+    /// The name, the launch, the cause and the explicit stop of `actor`, as
+    /// one value. Nothing for an actor that runs no sandbox of this driver.
     #[must_use]
-    pub(crate) fn view(&self, actor: &str) -> View {
-        self.lock().get(actor).map(Entry::view).unwrap_or_default()
+    pub(crate) fn view(&self, actor: &str) -> Option<View> {
+        self.lock().get(actor).map(Entry::view)
     }
 
-    /// Change the launch and the cause of `actor` to what `change` makes of
-    /// them, in one write. `change` returns nothing for an entry that stays
-    /// as it is. The view after the change, and nothing when nothing
-    /// changed.
+    /// `view` of each actor, all at one moment.
+    #[must_use]
+    pub(crate) fn views(&self) -> HashMap<String, View> {
+        let entries = self.lock();
+        let views = entries.iter();
+        views
+            .map(|(actor, entry)| (actor.clone(), entry.view()))
+            .collect()
+    }
+
+    /// Change the view of `actor` to what `change` makes of it, in one
+    /// write. `change` returns nothing for an entry that stays as it is.
+    /// The view after the change, and nothing when nothing changed.
     pub(crate) fn change(
         &self,
         actor: &str,
@@ -381,8 +467,11 @@ impl Registry {
             return Ok(None);
         };
         let entry = Entry {
+            name: changed.name.clone(),
             launch: changed.launch.clone(),
             failed: changed.failed.clone(),
+            stop: changed.stop.clone(),
+            actor_uid: changed.actor_uid.clone(),
             ..entry.clone()
         };
         write_through(&self.dir, actor, &entry)?;
@@ -465,6 +554,7 @@ impl Registry {
                     ..launch.clone()
                 }),
                 failed,
+                ..view.clone()
             })
         })?;
         Ok(bound.and_then(|view| view.launch))
@@ -507,6 +597,7 @@ impl Registry {
     }
 
     /// The gateway's name for each actor that has one.
+    #[cfg(test)]
     #[must_use]
     pub fn names(&self) -> HashMap<String, String> {
         self.lock()
@@ -559,6 +650,14 @@ pub(crate) mod tests {
             .iter()
             .map(|(actor, name)| ((*actor).to_string(), (*name).to_string()))
             .collect()
+    }
+
+    /// The view of an entry that has the name `name` only.
+    fn only(name: &str) -> View {
+        View {
+            name: name.to_string(),
+            ..View::default()
+        }
     }
 
     fn set(actors: &[&str]) -> HashSet<String> {
@@ -794,7 +893,7 @@ pub(crate) mod tests {
             assert_eq!(bound, None, "{uid} {route} {generation}");
         }
         assert_eq!(registry.launch("a1"), Some(launch.clone()));
-        assert_eq!(registry.view("a1").failed, Some(cause.clone()));
+        assert_eq!(registry.view("a1").unwrap().failed, Some(cause.clone()));
 
         // The state stays, and the cause of the boot names the activation
         // too.
@@ -806,13 +905,14 @@ pub(crate) mod tests {
         // The same activation again, and another one.
         assert_eq!(bind("u1", route, "g1", "x1"), None);
         assert_eq!(bind("u1", route, "g1", "x2"), None);
-        let view = View {
+        let view = Some(View {
             launch: Some(bound),
             failed: Some(Failed {
                 activation: Some("x1".to_string()),
                 ..cause.clone()
             }),
-        };
+            ..only("alice")
+        });
         assert_eq!(registry.view("a1"), view);
         assert_eq!(open().view("a1"), view);
         let file = std::fs::read_to_string(dir.path().join("a1.json")).unwrap();
@@ -850,12 +950,19 @@ pub(crate) mod tests {
         let failed = registry.change("a1", fails).unwrap().unwrap();
         assert_eq!(failed.launch, Some(first));
         assert_eq!(failed.cause("u1"), Some(&cause));
-        assert_eq!(open().view("a1"), failed);
+        assert_eq!(open().view("a1"), Some(failed.clone()));
         // A change that changes nothing, and one of an actor with no entry.
         assert_eq!(registry.change("a1", |_| None).unwrap(), None);
         assert_eq!(registry.change("a2", fails).unwrap(), None);
-        assert_eq!(registry.view("a1"), failed);
-        assert_eq!(registry.view("a2"), View::default());
+        assert_eq!(registry.view("a1"), Some(failed));
+        // An actor with no entry has no view. One with a name only has one.
+        assert_eq!(registry.view("a2"), None);
+        registry.put("a3", "carol").unwrap();
+        assert_eq!(registry.view("a3"), Some(only("carol")));
+        let views = registry.views();
+        assert_eq!(views.len(), 2);
+        assert_eq!(views.get("a1"), registry.view("a1").as_ref());
+        assert_eq!(views.get("a3"), Some(&only("carol")));
 
         // The next boot: the text stays in the file. The sandbox has no
         // cause, and the driver owes no call.
@@ -866,7 +973,7 @@ pub(crate) mod tests {
             superseded: true,
             ..cause.clone()
         };
-        let view = registry.view("a1");
+        let view = registry.view("a1").unwrap();
         assert_eq!(view.failed, Some(superseded.clone()));
         assert_eq!(view.cause("u1"), None);
         // The activation of the next boot is not the one of that cause.
@@ -876,12 +983,83 @@ pub(crate) mod tests {
         };
         let named = registry.bind_activation("a1", "u1", &bound.route, "g1", "x2");
         assert_eq!(named.unwrap(), Some(bound.clone()));
-        let view = View {
+        let view = Some(View {
             launch: Some(bound),
             failed: Some(superseded),
-        };
+            ..only("alice")
+        });
         assert_eq!(registry.view("a1"), view);
         assert_eq!(open().view("a1"), view);
+    }
+
+    #[test]
+    fn an_explicit_stop_stays_across_reopen_until_the_next_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Registry::open(dir.path().to_path_buf()).unwrap();
+        let registry = open();
+        registry.put("a1", "alice").unwrap();
+        let file = || std::fs::read_to_string(dir.path().join("a1.json")).unwrap();
+        let targets = [
+            (Target::Unpinned, r#""unpinned""#),
+            (Target::Boot("x1".to_string()), r#"{"boot":"x1"}"#),
+            (Target::Revert(Some("x1".to_string())), r#"{"revert":"x1"}"#),
+            (Target::Revert(None), r#"{"revert":null}"#),
+        ];
+        for (confirmed, (target, form)) in [false, true]
+            .into_iter()
+            .flat_map(|confirmed| targets.clone().map(|target| (confirmed, target)))
+        {
+            let stop = ExplicitStop {
+                actor_uid: "u1".to_string(),
+                target,
+                confirmed,
+            };
+            let stops = |view: &View| {
+                Some(View {
+                    stop: Some(stop.clone()),
+                    ..view.clone()
+                })
+            };
+            registry.change("a1", stops).unwrap().unwrap();
+            let view = View {
+                stop: Some(stop.clone()),
+                ..only("alice")
+            };
+            assert_eq!(registry.view("a1").as_ref(), Some(&view));
+            assert_eq!(open().view("a1").as_ref(), Some(&view));
+            let end =
+                format!(r#""stop":{{"actor_uid":"u1","target":{form},"confirmed":{confirmed}}}}}"#);
+            assert!(file().ends_with(&end), "{}", file());
+            // The entry is of the actor of the stop.
+            assert_eq!(view.uid(), Some("u1"));
+        }
+
+        // An entry with no launch keeps the uid of the actor when the stop
+        // goes. A change writes each part of the view: the name too.
+        let stop = registry.view("a1").unwrap().stop;
+        let kept = View {
+            actor_uid: Some("u1".to_string()),
+            ..only("carol")
+        };
+        let keeps = |_: &View| Some(kept.clone());
+        registry.change("a1", keeps).unwrap().unwrap();
+        assert_eq!(open().view("a1").as_ref(), Some(&kept));
+        assert!(file().ends_with(r#","actor_uid":"u1"}"#), "{}", file());
+        assert_eq!(kept.uid(), Some("u1"));
+
+        // The launch of the next boot ends the stop and that uid, in its
+        // own write.
+        let stopped = View { stop, ..kept };
+        registry.change("a1", |_| Some(stopped)).unwrap().unwrap();
+        let launch = launched("a1", "rt-0000000000000001");
+        registry.put_launch("a1", launch.clone()).unwrap();
+        let view = Some(View {
+            launch: Some(launch),
+            ..only("carol")
+        });
+        assert_eq!(registry.view("a1"), view);
+        assert_eq!(open().view("a1"), view);
+        assert!(file().ends_with(r#""state":"launching"}}"#), "{}", file());
     }
 
     #[test]
@@ -931,10 +1109,12 @@ pub(crate) mod tests {
                 owes: None,
                 superseded: false,
             });
-            let view = View {
+            let view = Some(View {
+                name: "alice".to_string(),
                 launch: Some(launch),
                 failed,
-            };
+                ..View::default()
+            });
             let file = if cause {
                 let activation = activation.map_or("null".to_string(), |a| format!(r#""{a}""#));
                 format!(
@@ -975,7 +1155,7 @@ pub(crate) mod tests {
 
         // With no directory there, the load converts the file.
         std::fs::remove_dir(&in_the_way).unwrap();
-        let view = open().unwrap().view("a1");
+        let view = open().unwrap().view("a1").unwrap();
         let cause = view.cause("u1").map(|cause| cause.text.as_str());
         assert_eq!(cause, Some("a fixed text"));
         let after = std::fs::read_to_string(&path).unwrap();
@@ -984,7 +1164,7 @@ pub(crate) mod tests {
         // The load of the converted file writes nothing: it works with the
         // directory there again.
         std::fs::create_dir(&in_the_way).unwrap();
-        assert_eq!(open().unwrap().view("a1"), view);
+        assert_eq!(open().unwrap().view("a1"), Some(view));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
     }
 

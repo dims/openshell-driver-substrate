@@ -4,12 +4,12 @@
 //! The table from an actor's state to the conditions the gateway derives a
 //! sandbox's phase from.
 
-use std::collections::HashMap;
-
 use openshell_core::proto::compute::v1::{DriverCondition, DriverSandbox, DriverSandboxStatus};
 
 use crate::ateapi;
-use crate::registry::Registry;
+use crate::launches::activation;
+use crate::lifecycle::another_boot;
+use crate::registry::{Failed, LaunchState, Source, View};
 use crate::tickets::Tickets;
 
 /// `Ready` reasons the gateway treats as transient. Any reason not on its
@@ -18,46 +18,45 @@ use crate::tickets::Tickets;
 const REASON_RUNNING: &str = "ContainerRunning";
 const REASON_STARTING: &str = "ContainerStarting";
 
+/// The `Ready` reason for a container of the actor with no child.
+const REASON_NO_CHILD: &str = "NoChild";
+
 /// Project a Substrate `Actor` into the gateway-facing `DriverSandbox`
 /// shape. The actor is named by the sandbox id; the gateway's own name for
-/// it is in `names` when the driver recorded one, and the gateway takes the
+/// it is in `view` when the driver recorded one, and the gateway takes the
 /// name from every snapshot, so an actor with no recorded name shows under
 /// its id. `spec` is `None`: the gateway already has the spec it gave us at
 /// create time. `tickets` has what an agent of the actor reported since
-/// the last start, and `registry` has the cause of the sandbox: the failure
-/// of the instance of its last launch in the supervisor pool.
+/// the last start. `view` is what the registry has of the sandbox at the
+/// moment of the read of `actor`: the caller took it before and after that
+/// read, and the two are equal. Nothing for an actor with no entry.
 pub(crate) fn actor_to_driver_sandbox(
     actor: &ateapi::Actor,
-    names: &HashMap<String, String>,
     tickets: &Tickets,
-    registry: &Registry,
+    view: Option<&View>,
 ) -> DriverSandbox {
     let meta = actor.metadata.clone().unwrap_or_default();
     let failed = tickets.failed(&meta.name, &meta.uid);
-    let view = registry.view(&meta.name);
-    let verdict = view.cause(&meta.uid).map(|cause| cause.text.as_str());
+    let no_entry = View::default();
+    let name = view.map(|view| view.name.as_str());
     DriverSandbox {
         id: meta.name.clone(),
-        name: names
-            .get(&meta.name)
-            .cloned()
-            .unwrap_or_else(|| meta.name.clone()),
+        name: name
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&meta.name)
+            .to_string(),
         namespace: meta.atespace.clone(),
         spec: None,
         status: Some(actor_to_driver_status(
             actor,
             failed.as_deref().unwrap_or_default(),
-            verdict.unwrap_or_default(),
+            view.unwrap_or(&no_entry),
         )),
         workspace: meta.atespace,
     }
 }
 
-fn actor_to_driver_status(
-    actor: &ateapi::Actor,
-    failed: &str,
-    verdict: &str,
-) -> DriverSandboxStatus {
+fn actor_to_driver_status(actor: &ateapi::Actor, failed: &str, view: &View) -> DriverSandboxStatus {
     let name = actor
         .metadata
         .as_ref()
@@ -75,13 +74,7 @@ fn actor_to_driver_status(
         instance_id,
         agent_fd: String::new(),
         sandbox_fd: String::new(),
-        conditions: actor_state_conditions(
-            state,
-            !status.snapshots.is_empty(),
-            status.crash.as_ref().map_or("", |c| c.message.as_str()),
-            failed,
-            verdict,
-        ),
+        conditions: actor_state_conditions(actor, failed, view),
         deleting: state == ateapi::ActorState::Deleting,
         resolved_identity: None,
         fence_evidence: None,
@@ -98,56 +91,108 @@ fn condition(r#type: &str, status: &str, reason: &str, message: &str) -> DriverC
     }
 }
 
+/// The reason of the row of `cause`. The gateway has none of them on its
+/// transient allowlist, and reads none of them as a stop that ended.
+fn reason(cause: &Failed) -> &'static str {
+    use openshell_core::driver_utils::{
+        CONDITION_WORKSPACE_VALIDATION_FAILED, WORKSPACE_VALIDATION_FAILED_MESSAGE,
+    };
+    match cause.source {
+        _ if cause.text == WORKSPACE_VALIDATION_FAILED_MESSAGE => {
+            CONDITION_WORKSPACE_VALIDATION_FAILED
+        }
+        Source::Supervisor => "SupervisorFailed",
+        Source::Agent => REASON_NO_CHILD,
+    }
+}
+
 /// Conditions the gateway derives `SandboxPhase` from. `Ready=True` is
 /// Ready. `Suspended=True` without `Ready=True` is Stopped. `Ready=False`
 /// is a sticky Error unless its reason is on the gateway's transient
 /// allowlist, so in-flight states carry a transient reason or no `Ready`
-/// condition at all. A crashed actor is a deliberate Error: it needs
-/// `RevertActor`.
-/// Its message carries `crash`, Substrate's reason, when there is one.
+/// condition at all. While the gateway stops a sandbox, it reads
+/// `Ready=False` with `ContainerExited` or `ContainerStopped` as the end
+/// of the stop, before it reads a `Suspended=False` row as progress.
 ///
-/// `failed` is the report of an agent: a container of the actor has no
-/// child. The actor still runs, so Substrate's state does not show it. It
-/// is an Error too, and the next start runs a new child.
-///
-/// `verdict` is the fixed text for the instance of the last launch, which
-/// failed in the supervisor pool. It is an Error of a running actor, with
-/// OpenShell's reason for a working directory that the sandbox refused. A
-/// stopped or crashed actor keeps the text: the next launch has a new
-/// instance.
-///
-/// A suspended actor that has a snapshot is Stopped, whoever suspended it:
-/// its next resume is a boot, and the agents get a launch from a start of
-/// the gateway only. `snapshot` is false for an actor that never ran to a
-/// suspend: after its create, and after the revert of a crash before its
-/// first stop. That one waits for a start.
+/// The first row that matches, for the actor of `actor` and what `view`
+/// has of it:
+/// - An explicit stop that is not confirmed, or a `stopping` launch of the
+///   boot of a RUNNING actor: `Suspended=False`, and the cause of the
+///   sandbox beside it. No row says Stopped before the registry has the
+///   stop as confirmed. The row of a `stopping` launch has no time limit:
+///   only a stop or a start of the sandbox ends it.
+/// - The cause of the sandbox (`View::cause`): an Error with its text, in
+///   each state, until an explicit stop acknowledges it.
+/// - RUNNING is Ready. `failed` is the report of an agent: a container of
+///   the actor has no child. The actor still runs, so Substrate's state
+///   does not show it. It is an Error too, and the next start runs a new
+///   child.
+/// - A suspended actor with a confirmed stop is Stopped: `Ready=False`
+///   with `ContainerStopped`, and the text of the cause that the stop
+///   acknowledged as its message. One with a snapshot is Stopped too,
+///   whoever suspended it: its next resume is a boot, and the agents get a
+///   launch from a start of the gateway only. An actor with no snapshot
+///   and no stop never ran to a suspend: after its create, and after the
+///   revert of a crash before its first stop. That one waits for a start.
+/// - A crashed actor is a deliberate Error: it needs `RevertActor`. Its
+///   message carries Substrate's reason, when there is one.
 fn actor_state_conditions(
-    state: ateapi::ActorState,
-    snapshot: bool,
-    crash: &str,
+    actor: &ateapi::Actor,
     failed: &str,
-    verdict: &str,
+    view: &View,
 ) -> Vec<DriverCondition> {
     use ateapi::ActorState::{
         Crashed, Deleting, Resuming, Reverting, Running, Suspended, Suspending, Unspecified,
     };
-    use openshell_core::driver_utils::{
-        CONDITION_EXITED, CONDITION_STOPPED, CONDITION_WORKSPACE_VALIDATION_FAILED,
-        WORKSPACE_VALIDATION_FAILED_MESSAGE,
-    };
-    let verdict_reason = if verdict == WORKSPACE_VALIDATION_FAILED_MESSAGE {
-        CONDITION_WORKSPACE_VALIDATION_FAILED
-    } else {
-        CONDITION_EXITED
-    };
+    use openshell_core::driver_utils::CONDITION_STOPPED;
+    let uid = actor.metadata.as_ref().map_or("", |m| m.uid.as_str());
+    let status = actor.status.clone().unwrap_or_default();
+    let state = status.state();
+    let snapshot = !status.snapshots.is_empty();
+    let crash = status.crash.as_ref().map_or("", |c| c.message.as_str());
+    let row = |cause: &Failed| condition("Ready", "False", reason(cause), &cause.text);
+    let cause = view.cause(uid).map(row);
+    let stop = view.stop_of(uid);
+    let pending = stop.is_some_and(|stop| !stop.confirmed);
+    let confirmed = stop.is_some_and(|stop| stop.confirmed);
+    let stopping = view.launch.as_ref().is_some_and(|launch| {
+        launch.actor_uid == uid
+            && launch.state == LaunchState::Stopping
+            && !another_boot(launch.activation_uid.as_deref(), activation(actor))
+    });
     match state {
-        Running if !verdict.is_empty() => {
-            vec![condition("Ready", "False", verdict_reason, verdict)]
+        Deleting => vec![condition(
+            "Ready",
+            "False",
+            "ActorDeleting",
+            "actor is being deleted",
+        )],
+        Unspecified => vec![condition(
+            "Ready",
+            "Unknown",
+            "Unspecified",
+            "actor state not reported",
+        )],
+        _ if pending || (state == Running && stopping) => {
+            // The reasons the gateway's lifecycle recovery reads as a stop
+            // in flight.
+            let reason = match state {
+                Running | Crashed | Resuming => "PodNotTerminated",
+                _ => "PodTerminating",
+            };
+            let progress = condition(
+                "Suspended",
+                "False",
+                reason,
+                "a stop of the sandbox is under way",
+            );
+            std::iter::once(progress).chain(cause).collect()
         }
+        _ if cause.is_some() => cause.into_iter().collect(),
         Running if !failed.is_empty() => vec![condition(
             "Ready",
             "False",
-            CONDITION_EXITED,
+            REASON_NO_CHILD,
             &format!("a container of the actor has no child: {failed}"),
         )],
         Running => vec![condition(
@@ -163,18 +208,24 @@ fn actor_state_conditions(
             "PodTerminating",
             "actor is being checkpointed",
         )],
-        Suspended if snapshot => vec![
+        Suspended if confirmed || snapshot => vec![
             condition(
                 "Suspended",
                 "True",
                 "Suspended",
-                "actor is stopped; start it to boot it from its snapshot",
+                if snapshot {
+                    "actor is stopped; start it to boot it from its snapshot"
+                } else {
+                    "actor is stopped; it boots at its start"
+                },
             ),
-            if verdict.is_empty() {
-                condition("Ready", "False", CONDITION_STOPPED, "actor is stopped")
-            } else {
-                condition("Ready", "False", verdict_reason, verdict)
-            },
+            condition(
+                "Ready",
+                "False",
+                CONDITION_STOPPED,
+                view.kept_cause(uid)
+                    .map_or("actor is stopped", |cause| &cause.text),
+            ),
         ],
         Suspended => vec![condition(
             "Ready",
@@ -197,29 +248,16 @@ fn actor_state_conditions(
         Crashed => vec![condition(
             "Ready",
             "False",
-            CONDITION_EXITED,
+            "ActorCrashed",
             &format!(
-                "actor crashed{}{crash}{}{failed}{}{verdict}; it needs RevertActor before it can start",
+                "actor crashed{}{crash}{}{failed}; it needs RevertActor before it can start",
                 if crash.is_empty() { "" } else { ": " },
                 if failed.is_empty() {
                     ""
                 } else {
                     "; an agent reported: "
-                },
-                if verdict.is_empty() { "" } else { "; " }
+                }
             ),
-        )],
-        Deleting => vec![condition(
-            "Ready",
-            "False",
-            CONDITION_STOPPED,
-            "actor is being deleted",
-        )],
-        Unspecified => vec![condition(
-            "Ready",
-            "Unknown",
-            "Unspecified",
-            "actor state not reported",
         )],
     }
 }
@@ -227,11 +265,53 @@ fn actor_state_conditions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::tests::launched;
+    use crate::registry::{ExplicitStop, Launched, Registry, Target};
     use crate::supervision::SUPERVISOR_FAILED;
     use crate::verdict::NOT_HOSTED;
 
+    /// The actor `u1` in `state`, with a snapshot or none, and with the
+    /// activation `names`.
+    fn actor(state: ateapi::ActorState, snapshot: bool, names: Option<&str>) -> ateapi::Actor {
+        ateapi::Actor {
+            metadata: Some(ateapi::ResourceMetadata {
+                name: "a".to_string(),
+                uid: "u1".to_string(),
+                ..Default::default()
+            }),
+            status: Some(ateapi::ActorStatus {
+                state: state as i32,
+                snapshots: vec![ateapi::Snapshot::default(); usize::from(snapshot)],
+                worker_assignment: names.map(|names| ateapi::WorkerAssignment {
+                    actor_activation_uid: names.to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The launch of the boot `x1` of the actor `u1`, in `state`.
+    fn launch(state: LaunchState) -> Launched {
+        Launched {
+            state,
+            activation_uid: Some("x1".to_string()),
+            ..launched("a", "rt-0000000000000001")
+        }
+    }
+
+    fn stop(uid: &str, confirmed: bool) -> Option<ExplicitStop> {
+        Some(ExplicitStop {
+            actor_uid: uid.to_string(),
+            target: Target::Unpinned,
+            confirmed,
+        })
+    }
+
     // The gateway derives SandboxPhase from these (openshell-server
-    // compute/mod.rs: derive_phase, is_terminal_failure_reason).
+    // compute/mod.rs: derive_phase, is_terminal_failure_reason,
+    // driver_snapshot_confirms_stopped).
     #[test]
     fn actor_state_conditions_follow_the_gateway_phase_rules() {
         use ateapi::ActorState::{
@@ -252,6 +332,14 @@ mod tests {
             "healthcheckstarting",
             "inspectfailed",
         ];
+        // What the driver means as an Error.
+        const ERRORS: [&str; 5] = [
+            "SupervisorFailed",
+            "NoChild",
+            "ActorCrashed",
+            "ActorDeleting",
+            CONDITION_WORKSPACE_VALIDATION_FAILED,
+        ];
 
         let states: Vec<ateapi::ActorState> = (0..)
             .map_while(|i| ateapi::ActorState::try_from(i).ok())
@@ -263,109 +351,277 @@ mod tests {
         );
 
         let refused = WORKSPACE_VALIDATION_FAILED_MESSAGE;
-        for (state, snapshot, failed, verdict) in states.iter().flat_map(|s| {
-            [
-                (*s, true, "", ""),
-                (*s, false, "", ""),
-                (*s, true, "no child", ""),
-                (*s, false, "no child", ""),
-                (*s, true, "", refused),
-                (*s, false, "no child", SUPERVISOR_FAILED),
-                (*s, true, "", NOT_HOSTED),
-            ]
-        }) {
-            let conds = actor_state_conditions(state, snapshot, "", failed, verdict);
-            let has = |t: &str, s: &str| conds.iter().any(|c| c.r#type == t && c.status == s);
-            let reason = |r: &str| conds.iter().any(|c| c.r#type == "Ready" && c.reason == r);
-            let of_verdict = if verdict == refused {
-                CONDITION_WORKSPACE_VALIDATION_FAILED
-            } else {
-                CONDITION_EXITED
-            };
-            for c in conds
-                .iter()
-                .filter(|c| c.r#type == "Ready" && c.status == "False")
-            {
-                let transient = TRANSIENT.contains(&c.reason.to_ascii_lowercase().as_str());
-                let meant_as_error = c.reason == CONDITION_EXITED
-                    || c.reason == CONDITION_STOPPED
-                    || (c.reason == of_verdict && !verdict.is_empty());
-                assert!(
-                    transient || meant_as_error,
-                    "{state:?}: Ready=False/{} would be a sticky Error",
-                    c.reason
-                );
-            }
-            match state {
-                // The instance of the launch failed: the fixed text, with
-                // OpenShell's reason for a refused working directory.
-                Running if !verdict.is_empty() => {
-                    assert_eq!(
-                        conds,
-                        [condition("Ready", "False", of_verdict, verdict)],
-                        "{failed}"
-                    );
+        let cause = |text: &str| Some(Failed::of(&launch(LaunchState::Retired), text.to_string()));
+        let of_u2 = |failed: Failed| Failed {
+            actor_uid: "u2".to_string(),
+            ..failed
+        };
+        let superseded = |failed: Failed| Failed {
+            superseded: true,
+            ..failed
+        };
+        let plain = View::default;
+        // What the registry has, then what the rows show of it: a pending
+        // stop, a confirmed one, the text of the cause, and a `stopping`
+        // launch of the boot of the actor.
+        let views = [
+            (plain(), false, false, "", false),
+            (
+                View {
+                    failed: cause(refused),
+                    ..plain()
+                },
+                false,
+                false,
+                refused,
+                false,
+            ),
+            (
+                View {
+                    failed: cause(SUPERVISOR_FAILED),
+                    launch: Some(launch(LaunchState::Retired)),
+                    ..plain()
+                },
+                false,
+                false,
+                SUPERVISOR_FAILED,
+                false,
+            ),
+            (
+                View {
+                    stop: stop("u1", false),
+                    ..plain()
+                },
+                true,
+                false,
+                "",
+                false,
+            ),
+            (
+                View {
+                    failed: cause(NOT_HOSTED),
+                    stop: stop("u1", false),
+                    ..plain()
+                },
+                true,
+                false,
+                NOT_HOSTED,
+                false,
+            ),
+            (
+                View {
+                    stop: stop("u1", true),
+                    ..plain()
+                },
+                false,
+                true,
+                "",
+                false,
+            ),
+            // The stop acknowledges the cause.
+            (
+                View {
+                    failed: cause(SUPERVISOR_FAILED),
+                    stop: stop("u1", true),
+                    ..plain()
+                },
+                false,
+                true,
+                SUPERVISOR_FAILED,
+                false,
+            ),
+            (
+                View {
+                    launch: Some(launch(LaunchState::Stopping)),
+                    ..plain()
+                },
+                false,
+                false,
+                "",
+                true,
+            ),
+            (
+                View {
+                    launch: Some(launch(LaunchState::Stopping)),
+                    failed: cause(SUPERVISOR_FAILED),
+                    ..plain()
+                },
+                false,
+                false,
+                SUPERVISOR_FAILED,
+                true,
+            ),
+            // What is of another actor of the name, or of an earlier boot,
+            // shows on no row.
+            (
+                View {
+                    launch: Some(Launched {
+                        actor_uid: "u2".to_string(),
+                        ..launch(LaunchState::Stopping)
+                    }),
+                    failed: cause(SUPERVISOR_FAILED).map(of_u2),
+                    stop: stop("u2", false),
+                    ..plain()
+                },
+                false,
+                false,
+                "",
+                false,
+            ),
+            (
+                View {
+                    launch: Some(Launched {
+                        activation_uid: Some("x0".to_string()),
+                        ..launch(LaunchState::Stopping)
+                    }),
+                    failed: cause(SUPERVISOR_FAILED).map(superseded),
+                    stop: stop("u2", true),
+                    ..plain()
+                },
+                false,
+                false,
+                "",
+                false,
+            ),
+            (
+                View {
+                    launch: Some(launch(LaunchState::Launched)),
+                    ..plain()
+                },
+                false,
+                false,
+                "",
+                false,
+            ),
+        ];
+
+        let cases = states.iter().flat_map(|state| {
+            let reports = [
+                ("", true),
+                ("", false),
+                ("no child", true),
+                ("no child", false),
+            ];
+            reports.map(|(failed, snapshot)| (*state, failed, snapshot))
+        });
+        for (state, failed, snapshot) in cases {
+            for (view, pending, confirmed, text, stopping) in &views {
+                let (pending, confirmed, stopping) = (*pending, *confirmed, *stopping);
+                let named = matches!(state, Running | Suspending | Reverting).then_some("x1");
+                let conds = actor_state_conditions(&actor(state, snapshot, named), failed, view);
+                let case = format!("{state:?} {failed:?} {snapshot} {view:?}: {conds:?}");
+                let has = |t: &str, s: &str| conds.iter().any(|c| c.r#type == t && c.status == s);
+                let is = |t: &str, s: &str, reason: &str| {
+                    conds
+                        .iter()
+                        .any(|c| c.r#type == t && c.status == s && c.reason == reason)
+                };
+                for c in conds
+                    .iter()
+                    .filter(|c| c.r#type == "Ready" && c.status == "False")
+                {
+                    let transient = TRANSIENT.contains(&c.reason.to_ascii_lowercase().as_str());
+                    let meant_as_error = ERRORS.contains(&c.reason.as_str())
+                        || (c.reason == CONDITION_STOPPED && state == Suspended);
+                    assert!(transient || meant_as_error, "a sticky Error: {case}");
                 }
-                // The actor runs and a container of it does not.
-                Running if !failed.is_empty() => {
-                    assert!(reason(CONDITION_EXITED) && conds.len() == 1);
-                    assert!(conds[0].message.ends_with(": no child"), "{conds:?}");
-                }
-                Running => assert!(has("Ready", "True")),
-                // The stop in flight the gateway's recovery looks for.
-                Suspending => {
-                    assert!(
-                        conds.iter().any(|c| c.r#type == "Suspended"
-                            && c.status == "False"
-                            && c.reason == "PodTerminating"),
-                        "{state:?}"
-                    );
-                    assert_eq!(conds.len(), 1, "{state:?}");
-                }
-                // Stopped: the gateway ends the sessions of the sandbox. The
-                // failure of the instance stays there to read.
-                Suspended if snapshot => {
-                    assert!(has("Suspended", "True") && conds.len() == 2, "{state:?}");
-                    let ready = &conds[1];
-                    if verdict.is_empty() {
-                        assert_eq!(ready.reason, CONDITION_STOPPED);
-                    } else {
-                        assert_eq!(
-                            (ready.reason.as_str(), ready.message.as_str()),
-                            (of_verdict, verdict)
+                // While the gateway stops a sandbox, a False row with one
+                // of these reasons is the end of the stop.
+                let ends = conds.iter().any(|c| {
+                    c.status == "False"
+                        && [CONDITION_EXITED, CONDITION_STOPPED].contains(&&*c.reason)
+                });
+                let stopped = state == Suspended && !pending && (confirmed || text.is_empty());
+                assert_eq!(ends, stopped && (confirmed || snapshot), "{case}");
+                assert!(!is("Ready", "False", CONDITION_EXITED), "{case}");
+                // No row says Stopped before the stop is confirmed.
+                assert!(!(pending && has("Suspended", "True")), "{case}");
+
+                let of_cause = if *text == refused {
+                    CONDITION_WORKSPACE_VALIDATION_FAILED
+                } else {
+                    "SupervisorFailed"
+                };
+                let cause_row = condition("Ready", "False", of_cause, text);
+                let shows_cause = !text.is_empty() && !confirmed;
+                let progress = pending || (stopping && state == Running);
+                match state {
+                    Deleting => {
+                        assert!(
+                            is("Ready", "False", "ActorDeleting") && conds.len() == 1,
+                            "{case}"
                         );
                     }
-                }
-                // The gateway waits for the first boot.
-                Suspended => {
-                    assert!(
-                        reason("DependenciesNotReady") && conds.len() == 1,
-                        "{state:?}"
-                    );
-                }
-                // Nothing here may move a record the gateway holds Stopped.
-                Resuming | Reverting => {
-                    assert!(reason(REASON_STARTING) && conds.len() == 1, "{state:?}");
-                }
-                Crashed => {
-                    assert!(reason(CONDITION_EXITED));
-                    let message = &conds[0].message;
-                    assert_eq!(
-                        message.contains("an agent reported: no child"),
-                        !failed.is_empty(),
-                        "{conds:?}"
-                    );
-                    assert_eq!(
-                        message.contains(&format!("; {verdict}; it needs")),
-                        !verdict.is_empty(),
-                        "{conds:?}"
-                    );
-                }
-                Deleting | Unspecified => {
-                    assert!(
-                        !has("Ready", "True") && !has("Suspended", "True"),
-                        "{state:?}"
-                    );
+                    Unspecified => {
+                        assert!(
+                            is("Ready", "Unknown", "Unspecified") && conds.len() == 1,
+                            "{case}"
+                        );
+                    }
+                    // The stop in flight the gateway's recovery looks for,
+                    // and the cause beside it.
+                    _ if progress => {
+                        let reason = match state {
+                            Running | Crashed | Resuming => "PodNotTerminated",
+                            _ => "PodTerminating",
+                        };
+                        assert!(is("Suspended", "False", reason), "{case}");
+                        assert_eq!(conds.len(), 1 + usize::from(shows_cause), "{case}");
+                        assert_eq!(conds.contains(&cause_row), shows_cause, "{case}");
+                    }
+                    // The cause is an Error in each state, and no row says
+                    // Stopped beside it.
+                    _ if shows_cause => assert_eq!(conds, [cause_row], "{case}"),
+                    // The actor runs and a container of it does not.
+                    Running if !failed.is_empty() => {
+                        assert!(
+                            is("Ready", "False", "NoChild") && conds.len() == 1,
+                            "{case}"
+                        );
+                        assert!(conds[0].message.ends_with(": no child"), "{case}");
+                    }
+                    Running => assert!(has("Ready", "True") && conds.len() == 1, "{case}"),
+                    Suspending => {
+                        assert!(is("Suspended", "False", "PodTerminating"), "{case}");
+                        assert_eq!(conds.len(), 1, "{case}");
+                    }
+                    // Stopped: the gateway ends the sessions of the sandbox.
+                    // The text of the cause that the stop acknowledged
+                    // stays there to read.
+                    Suspended if confirmed || snapshot => {
+                        assert!(has("Suspended", "True") && conds.len() == 2, "{case}");
+                        let message = if text.is_empty() {
+                            "actor is stopped"
+                        } else {
+                            text
+                        };
+                        let stopped = condition("Ready", "False", CONDITION_STOPPED, message);
+                        assert_eq!(conds[1], stopped, "{case}");
+                    }
+                    // The gateway waits for the first boot.
+                    Suspended => {
+                        assert!(is("Ready", "False", "DependenciesNotReady"), "{case}");
+                        assert_eq!(conds.len(), 1, "{case}");
+                    }
+                    // Nothing here may move a record the gateway holds Stopped.
+                    Resuming | Reverting => {
+                        assert!(
+                            is("Ready", "False", REASON_STARTING) && conds.len() == 1,
+                            "{case}"
+                        );
+                    }
+                    Crashed => {
+                        assert!(
+                            is("Ready", "False", "ActorCrashed") && conds.len() == 1,
+                            "{case}"
+                        );
+                        let message = &conds[0].message;
+                        assert_eq!(
+                            message.contains("an agent reported: no child"),
+                            !failed.is_empty(),
+                            "{case}"
+                        );
+                    }
                 }
             }
         }
@@ -380,8 +636,6 @@ mod tests {
 
     #[test]
     fn the_failure_of_a_launch_is_of_the_actor_that_it_launched() {
-        use crate::registry::tests::launched;
-        use crate::registry::{Failed, View};
         use openshell_core::driver_utils::WORKSPACE_VALIDATION_FAILED_MESSAGE;
 
         let dir = tempfile::tempdir().unwrap();
@@ -411,7 +665,8 @@ mod tests {
                 ..Default::default()
             };
             let tickets = Tickets::default();
-            let sandbox = actor_to_driver_sandbox(&actor, &registry.names(), &tickets, &registry);
+            let view = registry.view("a");
+            let sandbox = actor_to_driver_sandbox(&actor, &tickets, view.as_ref());
             let condition = sandbox.status.unwrap().conditions.remove(0);
             (condition.status, condition.message)
         };

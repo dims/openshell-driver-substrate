@@ -137,6 +137,7 @@ pub(crate) fn stream(
             }
             // Before the list: a boot that begins after it is not in it.
             let before = registry.launches();
+            let views = registry.views();
             let actors = match driver_actors(&*reader, &atespace).await {
                 Ok(actors) => actors,
                 Err(status) => {
@@ -147,14 +148,23 @@ pub(crate) fn stream(
                     continue;
                 }
             };
+            // The records of an actor are of the moment of the list when
+            // they are the same before and after it. A sample with other
+            // records is not used: the next poll has the sandbox.
+            let now = registry.views();
+            let stable = |name: &str| views.get(name) == now.get(name);
             launches.reconcile(&before, &actors);
-            let names = registry.names();
-            let current: HashMap<String, Seen> = actors
+            let mut current: HashMap<String, Seen> = actors
                 .iter()
-                .map(|a| {
-                    let sandbox = actor_to_driver_sandbox(a, &names, &tickets, &registry);
-                    let version = a.metadata.as_ref().map_or(0, |m| m.version);
-                    (sandbox.id.clone(), (version, sandbox))
+                .filter_map(|a| {
+                    let metadata = a.metadata.as_ref();
+                    let name = metadata.map_or("", |m| m.name.as_str());
+                    if !stable(name) {
+                        return None;
+                    }
+                    let sandbox = actor_to_driver_sandbox(a, &tickets, now.get(name));
+                    let version = metadata.map_or(0, |m| m.version);
+                    Some((sandbox.id.clone(), (version, sandbox)))
                 })
                 .collect();
 
@@ -177,6 +187,13 @@ pub(crate) fn stream(
                         tracing::warn!(missed, "the watch loop missed notices");
                     }
                     Err(_) => break,
+                }
+            }
+            // After the notices: a sandbox whose sample is not used keeps
+            // what the poll before had of it, and gets no event.
+            for name in views.keys().chain(now.keys()).filter(|name| !stable(name)) {
+                if let Some(seen) = prior.get(name) {
+                    current.insert(name.clone(), seen.clone());
                 }
             }
             platform.extend(events(&prior, &current));
@@ -256,14 +273,8 @@ mod tests {
 
     #[test]
     fn events_report_a_deleted_sandbox_no_poll_saw() {
-        let dir = tempfile::tempdir().unwrap();
-        let registry = Registry::open(dir.path().to_path_buf()).unwrap();
-        let listed = actor_to_driver_sandbox(
-            &actor("listed"),
-            &HashMap::new(),
-            &Tickets::default(),
-            &registry,
-        );
+        let tickets = Tickets::default();
+        let listed = actor_to_driver_sandbox(&actor("listed"), &tickets, None);
         // What the watch loop holds once delete_sandbox named both.
         let named = |id: &str| {
             let named = DriverSandbox {

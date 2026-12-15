@@ -24,9 +24,10 @@ use wire::{Manifest, Relay};
 use crate::ateapi::{self, ActorState};
 use crate::layout::CONTROL_ADDRESS;
 use crate::leaf::{self, Issuer};
+use crate::lifecycle::{self, Step};
 use crate::order::Order;
 use crate::plan::Launch;
-use crate::registry::{LaunchState, Launched, Registry};
+use crate::registry::{ExplicitStop, LaunchState, Launched, Registry, Target, View};
 use crate::supervision::reading;
 use crate::tickets::Tickets;
 use crate::watch::Notices;
@@ -59,6 +60,10 @@ pub struct Launches {
     pub(crate) revision: AtomicU64,
 }
 
+/// Why the boot of a launch is over after a read that shows its actor
+/// CRASHED.
+const CRASHED: &str = "the actor crashed";
+
 /// What Substrate says about the boot of a launch.
 enum Boot {
     /// The actor of the launch runs.
@@ -76,7 +81,7 @@ fn boot(uid: &str, listed: Option<(&str, ActorState)>) -> Boot {
         None => Boot::Over("the actor is gone"),
         Some((listed, _)) if listed != uid => Boot::Over("the name has a later actor"),
         Some((_, ActorState::Suspended)) => Boot::Over("the actor is suspended"),
-        Some((_, ActorState::Crashed)) => Boot::Over("the actor crashed"),
+        Some((_, ActorState::Crashed)) => Boot::Over(CRASHED),
         Some((_, ActorState::Running)) => Boot::Runs,
         Some((_, state)) => Boot::Unsettled(state),
     }
@@ -86,6 +91,82 @@ fn uid_and_state(actor: &ateapi::Actor) -> (&str, ActorState) {
     let uid = actor.metadata.as_ref().map_or("", |m| m.uid.as_str());
     let state = actor.status.as_ref().map(|s| s.state());
     (uid, state.unwrap_or_default())
+}
+
+/// The activation of the boot of `actor`, when its worker assignment names
+/// one.
+pub(crate) fn activation(actor: &ateapi::Actor) -> Option<&str> {
+    let status = actor.status.as_ref();
+    let worker = status.and_then(|status| status.worker_assignment.as_ref());
+    worker
+        .map(|worker| worker.actor_activation_uid.as_str())
+        .filter(|activation| !activation.is_empty())
+}
+
+/// The target of a new mark of the actor `uid` in `view`: the activation of
+/// the cause of the actor, else the one of its launch that is `launched` or
+/// `stopping`. With neither, the first read of the stop that names an
+/// activation gives the target.
+fn target(view: &View, uid: &str) -> Target {
+    let bound = [LaunchState::Launched, LaunchState::Stopping];
+    let launch = view.launch.as_ref();
+    let launch = launch.filter(|launch| launch.actor_uid == uid && bound.contains(&launch.state));
+    let of_cause = view.cause(uid).and_then(|cause| cause.activation.clone());
+    let of_launch = launch.and_then(|launch| launch.activation_uid.clone());
+    of_cause
+        .or(of_launch)
+        .map_or(Target::Unpinned, Target::Boot)
+}
+
+/// The target that a read of the actor `uid` is compared with: the one of
+/// its pending stop, else the one that a new mark would have (`target`).
+/// Nothing for an entry with another stop: a confirmed one, or one of
+/// another actor.
+fn aimed(view: &View, uid: &str) -> Option<Target> {
+    match &view.stop {
+        Some(stop) if stop.confirmed || stop.actor_uid != uid => None,
+        Some(stop) => Some(stop.target.clone()),
+        None => Some(target(view, uid)),
+    }
+}
+
+/// `view` with the pending mark of an explicit stop of the actor `uid`,
+/// and nothing for a view that stays as it is: a pending mark stays with
+/// its target, and a confirmed one stays unless `boot` says that a read
+/// shows a boot of the actor after it. The cause that the confirmed mark
+/// acknowledged goes with it. Its target is `target`.
+///
+/// An entry with no launch keeps the uid of the mark: no other record of
+/// it names the actor when the mark goes.
+fn marked(view: &View, uid: &str, boot: bool) -> Option<View> {
+    let confirmed = view.stop.as_ref().map(|stop| stop.confirmed);
+    if confirmed == Some(false) || (confirmed == Some(true) && !boot) {
+        return None;
+    }
+    let acknowledged = confirmed.and(view.kept_cause(uid)).is_some();
+    let marked = View {
+        failed: view.failed.clone().filter(|_| !acknowledged),
+        stop: None,
+        ..view.clone()
+    };
+    Some(View {
+        stop: Some(ExplicitStop {
+            actor_uid: uid.to_string(),
+            target: target(&marked, uid),
+            confirmed: false,
+        }),
+        actor_uid: marked.launch.is_none().then(|| uid.to_string()),
+        ..marked
+    })
+}
+
+/// The launch of the actor `uid` in a state of `from`, as `retired`.
+fn over(launch: Option<&Launched>, uid: &str, from: &[LaunchState]) -> Option<Launched> {
+    let launch = launch.filter(|launch| launch.actor_uid == uid && from.contains(&launch.state))?;
+    Some(Launched {
+        state: LaunchState::Retired,
+        ..launch.clone()
+    })
 }
 
 /// What one read of an actor says for `boot`: nothing for a name with no
@@ -123,7 +204,7 @@ fn listed<'a>(
 ///   ticket. A start arms its ticket before ResumeActor, so a question of
 ///   an earlier boot that comes then takes the ticket, and `Launches::launch`
 ///   writes a `launching` record before the guest of the new boot exists.
-/// - A stop that finds the launch `launching` leaves no mark. The start of
+/// - A stop that finds the launch `launching` leaves it so. The start of
 ///   that launch ended, so the end of `Launches::launch` retires it.
 /// - A start gets its ticket before `Launches::stopping`, and the ticket takes
 ///   the place of the report of an agent. When `Launches::stopping` then
@@ -168,8 +249,9 @@ impl Seen {
 }
 
 /// A stop of the boot of an actor that is under way. `stopped` or `failed`
-/// says what became of the actor. A stop that ends with neither changes no
-/// record: a launch that is `stopping` stays so.
+/// says what became of the actor, and for an explicit stop `confirmed`,
+/// `fenced` or `refused` does too. A stop that ends with none of them
+/// changes no record: a launch that is `stopping` stays so.
 #[must_use]
 pub struct Stop {
     launches: Arc<Launches>,
@@ -179,6 +261,12 @@ pub struct Stop {
     /// The launch of the boot: `stopping`, or `launching` when the pool
     /// did not answer for it yet.
     launch: Option<Launched>,
+    /// The stop is one of the gateway, with a mark in the registry.
+    explicit: bool,
+    /// `Launches::seen` from before the first read of the stop. When the
+    /// boot ended at the first write of the stop or before it, the route
+    /// of that boot, not live.
+    seen: Seen,
 }
 
 impl Stop {
@@ -194,6 +282,11 @@ impl Stop {
         self.launch.is_some()
     }
 
+    /// The stop is one of the gateway.
+    pub fn explicit(&self) -> bool {
+        self.explicit
+    }
+
     /// The actor stopped: the boot is over, and the pool stops its
     /// instance. A later launch of the name stays as it is.
     pub fn stopped(mut self, why: &str) {
@@ -202,12 +295,159 @@ impl Stop {
         }
     }
 
+    /// The launch of the actor as the stop left it, for a later read of the
+    /// stop (`Seen::since`).
+    pub(crate) fn seen(&self) -> &Seen {
+        &self.seen
+    }
+
+    /// What the explicit stop of the actor does after `read`, a read of
+    /// this call (`lifecycle::stop`). The mark of the stop has the target
+    /// of that step before this returns a call: the activation that the
+    /// read names for a stop with none, or the revert. A call names the
+    /// version of its read, so a read with no version aims no call:
+    /// `Step::Wait`, and the target stays.
+    ///
+    /// A read that shows the actor crashed proves its boot over. The same
+    /// write ends the launch of the actor that is `launched` or `stopping`,
+    /// and the pool stops its instance after it.
+    pub(crate) fn aim(&mut self, read: &ateapi::Actor) -> std::io::Result<Step> {
+        let state = uid_and_state(read).1;
+        let version = read
+            .metadata
+            .as_ref()
+            .map_or(0, |metadata| metadata.version);
+        let from = [LaunchState::Launched, LaunchState::Stopping];
+        let (mut step, mut ended) = (None, None);
+        self.launches.registry.change(&self.actor, |view| {
+            let stop = view.stop_of(&self.uid)?;
+            let (target, next) = lifecycle::stop(&stop.target, state, activation(read));
+            let waits = matches!(next, Step::Call(_)) && version <= 0;
+            step = Some(if waits { Step::Wait } else { next });
+            let crashed = state == ActorState::Crashed;
+            let over = over(view.launch.as_ref(), &self.uid, &from).filter(|_| crashed);
+            ended = over.as_ref().map(|launch| launch.route.clone());
+            let aimed = View {
+                launch: over.or_else(|| view.launch.clone()),
+                stop: Some(ExplicitStop {
+                    target: if waits { stop.target.clone() } else { target },
+                    ..stop.clone()
+                }),
+                ..view.clone()
+            };
+            (aimed != *view).then_some(aimed)
+        })?;
+        if let Some(route) = ended {
+            self.launch = None;
+            self.launches.withdraw(&route, CRASHED);
+        }
+        step.ok_or_else(|| std::io::Error::other("the stop has no mark"))
+    }
+
+    /// The actor stopped: a call of the stop returned Ok, or a read shows
+    /// the actor suspended. One write confirms the explicit stop, which
+    /// then acknowledges the cause of the actor, and ends the boot. The
+    /// pool stops the instance of the boot after it. An error for a write
+    /// that failed: the stop is not confirmed.
+    pub(crate) fn confirmed(mut self) -> std::io::Result<()> {
+        self.launch.take();
+        let from = [
+            LaunchState::Launching,
+            LaunchState::Launched,
+            LaunchState::Stopping,
+        ];
+        let (mut marked, mut route) = (false, None);
+        self.launches.registry.change(&self.actor, |view| {
+            let stop = view.stop_of(&self.uid)?;
+            marked = true;
+            let over = over(view.launch.as_ref(), &self.uid, &from);
+            route = over.as_ref().map(|launch| launch.route.clone());
+            let confirmed = View {
+                launch: over.or_else(|| view.launch.clone()),
+                stop: Some(ExplicitStop {
+                    confirmed: true,
+                    ..stop.clone()
+                }),
+                ..view.clone()
+            };
+            (confirmed != *view).then_some(confirmed)
+        })?;
+        if !marked {
+            return Err(std::io::Error::other("the stop has no mark"));
+        }
+        if let Some(route) = route {
+            self.launches.withdraw(&route, "stop");
+        }
+        Ok(())
+    }
+
+    /// `Launches::fence` for `read`, a read that `aim` gave `Step::Fence`
+    /// for.
+    pub(crate) fn fenced(mut self, read: &ateapi::Actor) {
+        self.launch.take();
+        self.launches
+            .fence(&self.actor, &self.uid, activation(read));
+    }
+
+    /// The explicit stop does not end what `read` shows of its actor, and
+    /// `cause` says why: the pending stop goes (`Launches::unmark`).
+    pub(crate) fn refused(mut self, read: &ateapi::Actor, cause: &str) {
+        let launch = self.launch.take();
+        let state = uid_and_state(read).1;
+        self.launches.unmark(&self.actor, &self.uid, state);
+        if let Some(launch) = launch {
+            self.left(&launch, cause);
+        }
+    }
+
+    /// A read that shows the actor of the stop running, with the
+    /// activation `names`, shows the boot of `launch`: the launch names an
+    /// activation, and the read names the same one. A launch that names
+    /// none has no such read. For an explicit stop the target in the
+    /// registry is that boot too. A stop that reverts the actor has no
+    /// such boot: a revert ends with the actor suspended, so an actor that
+    /// runs after it has a later boot.
+    fn runs(&self, launch: &Launched, names: Option<&str>) -> bool {
+        let of_launch = launch.activation_uid.as_deref();
+        if of_launch.is_none() || of_launch != names {
+            return false;
+        }
+        if !self.explicit {
+            return true;
+        }
+        let view = self.launches.registry.view(&self.actor);
+        let stop = view.as_ref().and_then(|view| view.stop_of(&self.uid));
+        let target = stop.filter(|stop| !stop.confirmed).map(|stop| &stop.target);
+        matches!(target, Some(Target::Boot(boot)) if Some(boot.as_str()) == names)
+    }
+
     /// The calls of the stop failed with `cause`, and `read` is one read
-    /// of the actor after them. The boot of an actor that runs goes on:
-    /// its launch is `launched` again. The boot of an actor that is
-    /// suspended, crashed, gone or a later one of the name is over. Any
-    /// other read says neither, and the launch stays `stopping`.
+    /// of the actor after them. The boot of an actor that is suspended,
+    /// crashed, gone or a later one of the name is over. For a stop with a
+    /// launch, a read that shows the actor of an explicit stop in another
+    /// boot than the one of its target ends the launch and the pending
+    /// stop (`Launches::fence`).
+    ///
+    /// The boot of an actor that runs goes on, and its launch is `launched`
+    /// again, when the read shows the boot of the stop (`runs`).
+    ///
+    /// Any other read says nothing, and the launch stays `stopping`: one
+    /// that failed, one with no uid, and one of an actor in a state that
+    /// says neither.
+    ///
+    /// Before each of these, a read that shows the actor of an explicit
+    /// stop stopped (`confirms`) confirms the stop, with a launch or with
+    /// none. After a write of it that failed, the mark stays pending and
+    /// the launch stays as it is. A stop with no launch does only this
+    /// with the read: for any other read its mark stays, with its target.
     pub fn failed(mut self, read: Result<&ateapi::Actor, &Status>, cause: &str) {
+        if self.explicit && read.is_ok_and(|read| self.confirms(read)) {
+            let actor = self.actor.clone();
+            if let Err(err) = self.confirmed() {
+                tracing::warn!(actor, %err, "the driver did not keep a stop as confirmed");
+            }
+            return;
+        }
         let Some(launch) = self.launch.take() else {
             return;
         };
@@ -219,13 +459,36 @@ impl Stop {
                 return;
             }
         };
-        match boot(&launch.actor_uid, listed) {
-            Boot::Over(why) => self.launches.retire_route(&self.actor, &launch.route, why),
-            Boot::Unsettled(state) => {
+        if listed.is_some_and(|(uid, _)| uid.is_empty()) {
+            self.left(
+                &launch,
+                &format!("{cause}; the read of the actor has no uid"),
+            );
+            return;
+        }
+        let running = match boot(&launch.actor_uid, listed) {
+            Boot::Over(why) => {
+                self.launches.retire_route(&self.actor, &launch.route, why);
+                return;
+            }
+            Boot::Unsettled(state) => Err(state),
+            Boot::Runs => Ok(()),
+        };
+        let names = read.ok().and_then(activation);
+        if self.explicit && self.launches.fence(&self.actor, &self.uid, names) {
+            return;
+        }
+        let same_boot = self.runs(&launch, names);
+        match running {
+            Err(state) => {
                 let cause = format!("{cause}; the actor is {}", state.as_str_name());
                 self.left(&launch, &cause);
             }
-            Boot::Runs => {
+            Ok(()) if !same_boot => {
+                let cause = format!("{cause}; the read does not show the boot of the stop");
+                self.left(&launch, &cause);
+            }
+            Ok(()) => {
                 let (registry, stopping) = (&self.launches.registry, [LaunchState::Stopping]);
                 let route = &launch.route;
                 match registry.move_launch(&self.actor, route, &stopping, LaunchState::Launched) {
@@ -241,6 +504,21 @@ impl Stop {
                 }
             }
         }
+    }
+
+    /// `read` shows the actor of the stop stopped: it names the uid of the
+    /// stop, the registry has the pending mark of that actor still, and
+    /// the step of the mark for the read is `Step::Confirm`. No record
+    /// changes: a read of a crashed actor writes no target here.
+    fn confirms(&self, read: &ateapi::Actor) -> bool {
+        let (uid, state) = uid_and_state(read);
+        if uid != self.uid {
+            return false;
+        }
+        let view = self.launches.registry.view(&self.actor);
+        let stop = view.as_ref().and_then(|view| view.stop_of(&self.uid));
+        let step = |stop: &ExplicitStop| lifecycle::stop(&stop.target, state, activation(read)).1;
+        stop.is_some_and(|stop| !stop.confirmed && matches!(step(stop), Step::Confirm))
     }
 
     /// The launch stays `stopping`. `reconcile` ends that when the boot is
@@ -305,6 +583,103 @@ impl Launches {
         self.supervision.withdraw(route);
     }
 
+    /// The driver accepts an explicit stop of the sandbox of `actor`,
+    /// before the first read of the stop: the entry gets the pending mark
+    /// of the stop (`marked`), for the actor that the entry is of. No mark
+    /// yet for an entry of no actor, which takes the uid of the read, and
+    /// for a launch that is `launching` or `launched`: `stopping` writes
+    /// that mark after the read, in its one write.
+    pub(crate) fn mark(&self, actor: &str) -> std::io::Result<()> {
+        let live = [LaunchState::Launching, LaunchState::Launched];
+        let marked = self.registry.change(actor, |view| {
+            let launch = view.launch.as_ref();
+            let live = launch.is_some_and(|launch| live.contains(&launch.state));
+            marked(view, view.uid().filter(|_| !live)?, false)
+        });
+        marked.map(|_| ())
+    }
+
+    /// True when the target of the actor `uid` (`aimed`) names another
+    /// activation than `names`, the one of a read of the actor: the read
+    /// proves a boot that is not the one of the target. One write then
+    /// ends the launch of the actor that is `launched` or `stopping`, and
+    /// its pending stop. The pool stops the instance of that launch after
+    /// it. After a write that failed, the launch and the mark stay until
+    /// the next stop or start.
+    pub(crate) fn fence(&self, actor: &str, uid: &str, names: Option<&str>) -> bool {
+        let from = [LaunchState::Launched, LaunchState::Stopping];
+        let (mut proven, mut route) = (false, None);
+        let fenced = self.registry.change(actor, |view| {
+            let target = aimed(view, uid)?;
+            proven = lifecycle::another_boot(target.activation(), names);
+            let over = over(view.launch.as_ref(), uid, &from).filter(|_| proven);
+            route = over.as_ref().map(|launch| launch.route.clone());
+            let fenced = View {
+                launch: over.or_else(|| view.launch.clone()),
+                stop: None,
+                ..view.clone()
+            };
+            (proven && fenced != *view).then_some(fenced)
+        });
+        match (fenced, route) {
+            (Err(err), _) => {
+                tracing::warn!(actor, %err, "the driver did not keep the end of a launch");
+            }
+            (Ok(_), Some(route)) => self.withdraw(&route, "the actor runs another boot"),
+            (Ok(_), None) => {}
+        }
+        proven
+    }
+
+    /// The pending stop of the actor `uid` goes: the stop does not end
+    /// what a read shows of the actor, which is in `state`. A confirmed
+    /// stop stays. So does each stop for a read with no state, which is no
+    /// evidence.
+    ///
+    /// The same write ends the launch of the actor that is `launched` or
+    /// `stopping` when the read proves a boot after the one of the target
+    /// of the actor (`aimed`), with a pending stop or with none. The pool
+    /// stops its instance after it:
+    /// - The stop began to revert the actor, and the actor runs or is in
+    ///   a revert that the stop does not go on with. A revert ends with the
+    ///   actor suspended.
+    /// - The target names a boot, and the actor resumes. A read of the
+    ///   stop or a launch showed the boot of the target, and an actor
+    ///   resumes only after its boot ended.
+    ///
+    /// After a write that failed, the mark stays until the next stop or
+    /// start.
+    pub(crate) fn unmark(&self, actor: &str, uid: &str, state: ActorState) {
+        let from = [LaunchState::Launched, LaunchState::Stopping];
+        let mut route = None;
+        let unmarked = self.registry.change(actor, |view| {
+            let target = aimed(view, uid)?;
+            let later = match state {
+                ActorState::Unspecified => return None,
+                ActorState::Running | ActorState::Suspending | ActorState::Reverting => {
+                    matches!(target, Target::Revert(_))
+                }
+                ActorState::Resuming => target != Target::Unpinned,
+                ActorState::Suspended | ActorState::Crashed | ActorState::Deleting => false,
+            };
+            let over = over(view.launch.as_ref(), uid, &from).filter(|_| later);
+            route = over.as_ref().map(|launch| launch.route.clone());
+            let unmarked = View {
+                launch: over.or_else(|| view.launch.clone()),
+                stop: None,
+                ..view.clone()
+            };
+            (unmarked != *view).then_some(unmarked)
+        });
+        match (unmarked, route) {
+            (Err(err), _) => {
+                tracing::warn!(actor, %err, "the driver did not end the mark of a stop");
+            }
+            (Ok(_), Some(route)) => self.withdraw(&route, "the actor has a later boot"),
+            (Ok(_), None) => {}
+        }
+    }
+
     /// A stop of the boot of `actor` begins, after the read `read` of the
     /// actor: a launch that is `launched` is `stopping`. `admit` refuses
     /// the route, and an end of the instance is no failure of the sandbox.
@@ -313,45 +688,83 @@ impl Launches {
     /// from the call of the registry that makes the change. A launch that
     /// is `retired` stays so, and the stop has no launch.
     ///
+    /// `explicit` is true for a stop of the gateway, and false for the
+    /// stop that a start makes of the boot before it. The same write gives
+    /// the entry the mark of an explicit stop that it does not have yet
+    /// (`marked`): the uid is the one that the entry is of, else the one
+    /// of the read. A read that shows the actor of an explicit stop
+    /// crashed proves its boot over: the same write ends the launch that
+    /// is `launched` or `stopping`, after the mark has its target from it.
+    /// The pool stops the instance, and the stop has no launch.
+    ///
     /// `seen` is `Launches::seen` from before that read. Nothing, and no
-    /// change, for `Since::Changed`.
+    /// change, for `Since::Changed`. For `Since::Over` the stop has the
+    /// route of `seen` as not live, as after its own write that ends the
+    /// boot.
     pub fn stopping(
         self: &Arc<Self>,
         actor: &str,
         read: &ateapi::Actor,
         seen: &Seen,
+        explicit: bool,
     ) -> std::io::Result<Option<Stop>> {
-        let mut boot = None;
+        let (of_read, state) = uid_and_state(read);
+        let (mut boot, mut ended) = (None, None);
         // An actor with no launch has no boot.
         let mut since = seen.since(None, read);
-        self.registry.change_launch(actor, |launch| {
-            since = seen.since(Some(launch), read);
-            match launch.state {
-                _ if since == Since::Changed => None,
-                LaunchState::Launched => {
-                    let stopping = Launched {
-                        state: LaunchState::Stopping,
-                        ..launch.clone()
-                    };
-                    boot = Some(stopping.clone());
-                    Some(stopping)
-                }
-                LaunchState::Stopping | LaunchState::Launching => {
-                    boot = Some(launch.clone());
-                    None
-                }
-                LaunchState::Retired => None,
+        self.registry.change(actor, |view| {
+            since = seen.since(view.launch.as_ref(), read);
+            if since == Since::Changed {
+                return None;
             }
+            let launch = view.launch.clone().map(|launch| match launch.state {
+                LaunchState::Launched => Launched {
+                    state: LaunchState::Stopping,
+                    ..launch
+                },
+                LaunchState::Stopping | LaunchState::Launching | LaunchState::Retired => launch,
+            });
+            let stopping = View {
+                launch,
+                ..view.clone()
+            };
+            let uid = view.uid().unwrap_or(of_read);
+            let boots = [
+                ActorState::Running,
+                ActorState::Suspending,
+                ActorState::Crashed,
+                ActorState::Reverting,
+            ];
+            let later = uid == of_read && boots.contains(&state);
+            let marked = explicit.then(|| marked(&stopping, uid, later)).flatten();
+            let mut stopping = marked.unwrap_or(stopping);
+            let crashed = explicit && state == ActorState::Crashed;
+            let from = [LaunchState::Stopping];
+            let over = over(stopping.launch.as_ref(), of_read, &from).filter(|_| crashed);
+            if let Some(over) = over {
+                ended = Some(over.route.clone());
+                stopping.launch = Some(over);
+            }
+            let live = |launch: &&Launched| launch.state != LaunchState::Retired;
+            boot = stopping.launch.as_ref().filter(live).cloned();
+            (stopping != *view).then_some(stopping)
         })?;
         if since == Since::Changed {
             return Ok(None);
         }
+        if let Some(route) = &ended {
+            self.withdraw(route, CRASHED);
+        }
+        // The boot that the call saw is over, by this write or before it.
+        let over = ended.is_some() || since == Since::Over;
         let of_launch = boot.as_ref().map(|launch| launch.actor_uid.clone());
         Ok(Some(Stop {
             launches: self.clone(),
             actor: actor.to_string(),
-            uid: of_launch.unwrap_or_else(|| uid_and_state(read).0.to_string()),
+            uid: of_launch.unwrap_or_else(|| of_read.to_string()),
             launch: boot,
+            explicit,
+            seen: Seen(seen.0.clone().map(|(route, live)| (route, live && !over))),
         }))
     }
 
@@ -590,7 +1003,7 @@ impl Launches {
     /// or makes it live again.
     pub fn recover(self: &Arc<Self>) {
         for (actor, launch) in self.registry.launches() {
-            let view = self.registry.view(&actor);
+            let view = self.registry.view(&actor).unwrap_or_default();
             let failed = view.cause(&launch.actor_uid).is_some();
             match launch.state {
                 LaunchState::Launching => {
@@ -754,7 +1167,9 @@ pub(crate) mod tests {
         /// that shows the actor `uid`.
         pub(crate) fn stop(self: &Arc<Self>, id: &str, uid: &str) -> Stop {
             let read = actor(id, uid, ActorState::Running);
-            self.stopping(id, &read, &self.seen(id)).unwrap().unwrap()
+            self.stopping(id, &read, &self.seen(id), false)
+                .unwrap()
+                .unwrap()
         }
     }
 
@@ -775,6 +1190,23 @@ pub(crate) mod tests {
         pub(crate) async fn launched(&self, id: &str) -> Launched {
             self.launch(id, &client_key().1).await.unwrap();
             self.registry.launch(id).unwrap()
+        }
+
+        /// `launched`, for the boot `activation` of the actor.
+        pub(crate) async fn bound(&self, id: &str, activation: &str) -> Launched {
+            self.launched(id).await;
+            self.bind(id, activation)
+        }
+
+        /// The start of the sandbox `id` read the boot of its launch:
+        /// `activation`. The record of the launch.
+        pub(crate) fn bind(&self, id: &str, activation: &str) -> Launched {
+            let launch = self.registry.launch(id).unwrap();
+            let (uid, route, generation) = (&launch.actor_uid, &launch.route, &launch.generation);
+            let bound = self
+                .registry
+                .bind_activation(id, uid, route, generation, activation);
+            bound.unwrap().unwrap()
         }
 
         /// The gateway lists the records of the pool again, and they are
@@ -811,7 +1243,7 @@ pub(crate) mod tests {
 
         /// Why the sandbox `id` failed, for the actor of its launch.
         pub(crate) fn failure(&self, id: &str) -> Option<String> {
-            let view = self.registry.view(id);
+            let view = self.registry.view(id).unwrap();
             let uid = &view.launch.as_ref().unwrap().actor_uid;
             view.cause(uid).map(|failed| failed.text.clone())
         }
@@ -831,6 +1263,17 @@ pub(crate) mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    /// The actor `name` as Substrate has it while it runs the boot
+    /// `activation`.
+    pub(crate) fn running(name: &str, uid: &str, activation: &str) -> ateapi::Actor {
+        let mut actor = actor(name, uid, ActorState::Running);
+        actor.status.as_mut().unwrap().worker_assignment = Some(ateapi::WorkerAssignment {
+            actor_activation_uid: activation.to_string(),
+            ..Default::default()
+        });
+        actor
     }
 
     fn sha256_of_pem(certificate: &str) -> String {
@@ -1050,7 +1493,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stop_keeps_the_route_for_the_front_and_one_that_fails_makes_the_launch_live_again() {
         let pooled = pooled();
-        let launch = pooled.launched("s1").await;
+        let launch = pooled.bound("s1", "x1").await;
         let admit = || pooled.launches.admit(&launch.route, &launch.leaf_sha256);
         let term = || {
             let terms = pooled.launches.terms(std::slice::from_ref(&launch.route));
@@ -1077,10 +1520,10 @@ pub(crate) mod tests {
         );
         assert!(!pooled.withdrawn(&launch.route));
 
-        // The suspend of the actor failed, and the actor runs: the launch
-        // is as it was before.
+        // The suspend of the actor failed, and the actor runs the boot of
+        // the launch: the launch is as it was before.
         tokio::time::sleep(Duration::from_secs(10)).await;
-        let runs = actor("s1", "u1", ActorState::Running);
+        let runs = running("s1", "u1", "x1");
         stop.failed(Ok(&runs), "the suspend failed");
         assert_eq!(pooled.registry.launch("s1"), Some(launch.clone()));
         assert!(admit().is_ok());
@@ -1113,6 +1556,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_first_write_of_an_explicit_stop_ends_the_launch_of_a_crashed_actor() {
+        // A stop of the gateway, and the stop of a start.
+        for explicit in [true, false] {
+            let pooled = pooled();
+            let launch = pooled.bound("s1", "x1").await;
+            let launches = &pooled.launches;
+            let read = actor("s1", "u1", ActorState::Crashed);
+            let stop = launches.stopping("s1", &read, &launches.seen("s1"), explicit);
+            let stop = stop.unwrap().unwrap();
+            let view = pooled.registry.view("s1").unwrap();
+            // The mark has the boot of the launch as its target.
+            let mark = explicit.then(|| ExplicitStop {
+                actor_uid: "u1".to_string(),
+                target: Target::Boot("x1".to_string()),
+                confirmed: false,
+            });
+            assert_eq!(view.stop, mark, "{explicit}");
+            let state = if explicit {
+                LaunchState::Retired
+            } else {
+                LaunchState::Stopping
+            };
+            assert_eq!(pooled.state("s1"), state, "{explicit}");
+            assert_eq!(stop.has_launch(), !explicit, "{explicit}");
+            assert_eq!(pooled.withdrawn(&launch.route), explicit, "{explicit}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_stop_that_ends_with_no_result_leaves_the_launch_stopping() {
         let pooled = pooled();
         let launch = pooled.launched("s1").await;
@@ -1141,30 +1613,41 @@ pub(crate) mod tests {
     async fn the_read_after_a_failed_stop_says_what_the_launch_is() {
         use LaunchState::{Launched as Live, Retired, Stopping};
         let read = |uid: &str, state| Ok(actor("s1", uid, state));
-        let rows: [(Result<ateapi::Actor, Status>, LaunchState); 7] = [
-            (read("u1", ActorState::Running), Live),
-            (read("u1", ActorState::Suspended), Retired),
-            (read("u1", ActorState::Crashed), Retired),
-            (read("u2", ActorState::Running), Retired),
-            (Err(Status::not_found("Actor s1 not found")), Retired),
-            (read("u1", ActorState::Suspending), Stopping),
-            (Err(Status::unavailable("no connection")), Stopping),
+        let runs = |activation: &str| Ok(running("s1", "u1", activation));
+        // The activation that the launch names, the read, and the state of
+        // the launch after it.
+        let rows: [(Option<&str>, Result<ateapi::Actor, Status>, LaunchState); 12] = [
+            (Some("x1"), runs("x1"), Live),
+            // Only a read that names the activation of the launch shows
+            // its boot.
+            (Some("x1"), runs("x2"), Stopping),
+            (Some("x1"), read("u1", ActorState::Running), Stopping),
+            (None, runs("x1"), Stopping),
+            (None, read("u1", ActorState::Running), Stopping),
+            (Some("x1"), read("u1", ActorState::Suspended), Retired),
+            (Some("x1"), read("u1", ActorState::Crashed), Retired),
+            (Some("x1"), read("u2", ActorState::Running), Retired),
+            (None, Err(Status::not_found("Actor s1 not found")), Retired),
+            (Some("x1"), read("u1", ActorState::Suspending), Stopping),
+            (None, Err(Status::unavailable("no connection")), Stopping),
+            // A read with no uid shows no later actor.
+            (Some("x1"), read("", ActorState::Running), Stopping),
         ];
-        for (read, after) in rows {
+        for (activation, read, after) in rows {
             let pooled = pooled();
-            let launch = pooled.launched("s1").await;
+            let launch = match activation {
+                Some(activation) => pooled.bound("s1", activation).await,
+                None => pooled.launched("s1").await,
+            };
             let stop = pooled.launches.stop("s1", "u1");
             stop.failed(read.as_ref(), "the suspend failed");
             let record = Launched {
                 state: after,
                 ..launch.clone()
             };
-            assert_eq!(pooled.registry.launch("s1"), Some(record), "{read:?}");
-            assert_eq!(
-                pooled.withdrawn(&launch.route),
-                after == Retired,
-                "{read:?}"
-            );
+            let case = format!("{activation:?} {read:?}");
+            assert_eq!(pooled.registry.launch("s1"), Some(record), "{case}");
+            assert_eq!(pooled.withdrawn(&launch.route), after == Retired, "{case}");
         }
     }
 
@@ -1237,7 +1720,7 @@ pub(crate) mod tests {
         for seen in [before, after] {
             let stop = pooled
                 .launches
-                .stopping("s1", &read, &seen)
+                .stopping("s1", &read, &seen, false)
                 .unwrap()
                 .unwrap();
             assert!(!stop.has_launch(), "{seen:?}");
@@ -1257,7 +1740,7 @@ pub(crate) mod tests {
         assert!(
             pooled
                 .launches
-                .stopping("s1", &read, &seen)
+                .stopping("s1", &read, &seen, false)
                 .unwrap()
                 .is_none()
         );
@@ -1330,9 +1813,11 @@ pub(crate) mod tests {
         ends(&stops);
         tokio::time::sleep(VERDICT_POLL * 3).await;
         assert_eq!(pooled.failure("s3"), None);
+        let (route, generation) = (&stops.route, &stops.generation);
+        let bound = registry.bind_activation("s3", "u1", route, generation, "x1");
+        bound.unwrap().unwrap();
         let stop = pooled.launches.stop("s3", "u1");
-        let runs = actor("s3", "u1", ActorState::Running);
-        stop.failed(Ok(&runs), "the suspend failed");
+        stop.failed(Ok(&running("s3", "u1", "x1")), "the suspend failed");
         assert_eq!(pooled.state("s3"), LaunchState::Launched);
         tokio::time::sleep(VERDICT_POLL * 3).await;
         assert_eq!(pooled.failure("s3"), Some(SUPERVISOR_FAILED.to_string()));

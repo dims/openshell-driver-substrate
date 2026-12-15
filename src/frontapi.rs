@@ -374,8 +374,7 @@ pub(crate) mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::ateapi::ActorState;
-    use crate::launches::tests::{actor, pooled};
+    use crate::launches::tests::{pooled, running};
     use crate::leaf::tests::{ca, client_key};
     use crate::leaf::{self, Issuer};
     use crate::supervision::testing::ADDRESS;
@@ -481,7 +480,7 @@ pub(crate) mod tests {
         // A stop of the sandbox is under way: the front keeps the
         // connections of the route, with no owner to compare.
         pooled.edit_view(|view| *view = Default::default());
-        let third = pooled.launched("s3").await;
+        let third = pooled.bound("s3", "x1").await;
         let stop = pooled.launches.stop("s3", "u1");
         let held = json!({"routes": [third.route]});
         let (_, body) = post(&app, TERMS_PATH, held.clone()).await;
@@ -489,8 +488,8 @@ pub(crate) mod tests {
             body["routes"][&third.route],
             json!({"state": "live", "epoch": null, "owner": null})
         );
-        // The actor did not stop.
-        let runs = actor("s3", "u1", ActorState::Running);
+        // The actor did not stop: it runs the same boot.
+        let runs = running("s3", "u1", "x1");
         stop.failed(Ok(&runs), "the suspend failed");
         let (_, body) = post(&app, TERMS_PATH, held.clone()).await;
         assert_eq!(body["routes"][&third.route]["epoch"], json!(1));

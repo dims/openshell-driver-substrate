@@ -106,8 +106,13 @@ async fn a_stop_whose_launch_ended_before_its_read_sends_no_call_to_a_later_acto
         launches.retire("s1", "delete");
         fake.add_actor("s1", &t, ActorState::Running);
     });
+    // The uid of the read comes before the change of the launch.
     let err = f.stop("s1").await.unwrap_err();
-    assert_eq!((err.code(), err.message()), (Code::Aborted, LAUNCH_CHANGED));
+    let later = "the sandbox of s1 is of the actor with the uid uid-1, and the name has the actor with the uid uid-3";
+    assert_eq!(
+        (err.code(), err.message()),
+        (Code::FailedPrecondition, later)
+    );
     assert_eq!(f.fake.take_calls(), ["GetActor s1"]);
     assert_eq!(f.state("s1"), Some(ActorState::Running));
     let retired = Launched {
@@ -115,35 +120,54 @@ async fn a_stop_whose_launch_ended_before_its_read_sends_no_call_to_a_later_acto
         ..launch
     };
     assert_eq!(f.launch("s1"), retired);
+    assert_eq!(f.mark(), None);
 }
 
 #[tokio::test]
 async fn a_stop_whose_suspend_comes_after_a_change_of_the_actor_reads_it_again() {
-    // The read of the stop shows the actor in `read`. The suspended one is
-    // an operator's suspend, with no poll of a watch since.
-    for read in [ActorState::Running, ActorState::Suspended] {
-        let f = fixture();
-        f.create("s1").await.unwrap();
-        f.fake.set_actor_state("s1", read);
-        f.fake.take_calls();
-        // Substrate has a later version of the actor when the suspend
-        // comes, and refuses the suspend: it names the version of the read.
-        f.fake.before("SuspendActor", move |fake| {
-            fake.set_actor_state("s1", read);
-        });
-        f.stop("s1").await.unwrap();
-        assert_eq!(
-            f.fake.take_calls(),
-            [
-                "GetActor s1",
-                "SuspendActor s1",
-                "GetActor s1",
-                "SuspendActor s1"
-            ],
-            "{read:?}"
-        );
-        assert_eq!(f.state("s1"), Some(ActorState::Suspended), "{read:?}");
-    }
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.fake.take_calls();
+    // Substrate has a later version of the actor when the suspend comes,
+    // and refuses the suspend: it names the version of the read.
+    f.fake.before("SuspendActor", |fake| {
+        fake.set_actor_state("s1", ActorState::Running);
+    });
+    f.stop("s1").await.unwrap();
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            "GetActor s1",
+            "SuspendActor s1",
+            "GetActor s1",
+            "SuspendActor s1"
+        ]
+    );
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+}
+
+#[tokio::test]
+async fn a_stop_keeps_the_mark_of_the_stop_before_it_when_the_launch_ends_before_its_read() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    // A stop whose suspend failed: its mark has the boot of the launch, and
+    // the launch is live again.
+    let target = Target::Boot(f.fake.activation("s1"));
+    f.fake.fail_next("SuspendActor", no_connection());
+    f.stop("s1").await.unwrap_err();
+    assert_eq!(f.launch("s1").state, LaunchState::Launched);
+    assert_eq!(f.mark(), pending(target.clone()));
+    f.fake.take_calls();
+
+    // After the next stop took the route of the boot, and before its read:
+    // the boot ends, and the actor resumes. The change of the launch comes
+    // before the state of the read, which Substrate stops no actor in.
+    let retired = ended_before_the_next_read(&f, ActorState::Resuming);
+    let err = f.stop("s1").await.unwrap_err();
+    assert_eq!((err.code(), err.message()), (Code::Aborted, LAUNCH_CHANGED));
+    assert_eq!(f.fake.take_calls(), ["GetActor s1"]);
+    assert_eq!(f.launch("s1"), retired);
+    assert_eq!(f.mark(), pending(target));
 }
 
 #[tokio::test]
@@ -218,6 +242,41 @@ async fn a_stop_sends_no_suspend_when_the_boot_that_it_saw_ended_before_its_read
 }
 
 #[tokio::test]
+async fn a_stop_reverts_again_after_aborted_when_its_boot_ended_at_its_first_write_or_before() {
+    // The first write of the stop ends the launch, or another writer ended
+    // it before the first read.
+    for own in [true, false] {
+        let f = fixture();
+        f.create("s1").await.unwrap();
+        f.fake.take_calls();
+        if own {
+            f.fake.set_actor_state("s1", ActorState::Crashed);
+        } else {
+            ended_before_the_next_read(&f, ActorState::Crashed);
+        }
+        // Another operation holds the actor, and its revert is under way
+        // at the second read.
+        f.fake.fail_next("RevertActor", held());
+        f.fake.before("RevertActor", |fake| {
+            fake.set_actor_state("s1", ActorState::Reverting);
+        });
+        f.stop("s1").await.unwrap();
+        assert_eq!(
+            f.fake.take_calls(),
+            [
+                "GetActor s1",
+                "RevertActor s1",
+                "GetActor s1",
+                "RevertActor s1"
+            ],
+            "{own}"
+        );
+        assert_eq!(f.state("s1"), Some(ActorState::Suspended), "{own}");
+        assert!(f.mark().is_some_and(|stop| stop.confirmed), "{own}");
+    }
+}
+
+#[tokio::test]
 async fn a_stop_that_reads_again_after_aborted_sends_no_suspend_when_its_boot_ended() {
     let f = fixture();
     f.create("s1").await.unwrap();
@@ -267,17 +326,106 @@ async fn a_stop_sends_no_call_when_the_launch_that_it_saw_ended_and_the_actor_ru
 }
 
 #[tokio::test]
-async fn a_stop_suspends_a_suspended_actor_whose_launch_is_as_before_its_read() {
+async fn a_stop_of_a_suspended_actor_whose_launch_is_as_before_its_read_sends_no_call() {
     let f = fixture();
     f.create("s1").await.unwrap();
     let launch = f.launch("s1");
+    let target = Target::Boot(f.fake.activation("s1"));
     f.fake.take_calls();
     // An operator's suspend, and no poll of a watch since.
     f.fake.set_actor_state("s1", ActorState::Suspended);
     f.stop("s1").await.unwrap();
-    assert_eq!(f.fake.take_calls(), ["GetActor s1", "SuspendActor s1"]);
+    // The actor is stopped: the stop is confirmed, and the boot is over.
+    assert_eq!(f.fake.take_calls(), ["GetActor s1"]);
+    assert_eq!(f.mark(), confirmed(target));
+    assert!(f.is_over(&launch));
+}
+
+/// A start of `s1` that the gateway gave up while the pool has the launch
+/// of its boot, for 10 s more. The record of that launch, and the task of
+/// the agent that asked for it, which gets the generation of a manifest.
+async fn a_start_that_ended_before_its_launch(
+    f: &Fixture,
+) -> (Launched, tokio::task::JoinHandle<Option<String>>) {
+    f.stop("s1").await.unwrap();
+    let delay = &f.pooled.placement.delay_ms;
+    delay.store(10_000, std::sync::atomic::Ordering::Relaxed);
+    f.fake.hang_next_resume();
+    let second = Duration::from_secs(1);
+    let asked = {
+        let start = f.start("s1", "generation-2");
+        tokio::pin!(start);
+        tokio::time::timeout(second, &mut start).await.unwrap_err();
+        // The agent of the boot asks, and the pool gets the launch.
+        let (launches, tickets) = (f.pooled.launches.clone(), f.tickets.clone());
+        let asked = async move { agent(&launches, &tickets, "s1", "uid-1").await };
+        let asked = tokio::spawn(asked);
+        tokio::time::timeout(second, &mut start).await.unwrap_err();
+        asked
+    };
+    let launch = f.launch("s1");
+    assert_eq!(launch.state, LaunchState::Launching);
+    f.fake.take_calls();
+    (launch, asked)
+}
+
+/// The launch of `a_start_that_ended_before_its_launch` came back from the
+/// pool, and its agent got no manifest.
+async fn came_back(asked: tokio::task::JoinHandle<Option<String>>) {
+    let asked = tokio::time::timeout(Duration::from_secs(60), asked).await;
+    assert_eq!(asked.expect("the launch came back").unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_whose_read_is_from_before_the_end_of_a_launch_of_no_boot_yet_writes_no_mark() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let (launch, asked) = a_start_that_ended_before_its_launch(&f).await;
+    // For Substrate, the resume of that start is under way.
+    f.fake.set_actor_state("s1", ActorState::Resuming);
+    let read = f.fake.hold_next("GetActor");
+    let stop = f.stop("s1");
+    tokio::pin!(stop);
+    let second = Duration::from_secs(1);
+    tokio::time::timeout(second, &mut stop).await.unwrap_err();
+    // No mark before the read: the launch can end during it.
+    assert_eq!(f.mark(), None);
+    // The launch comes back from the pool before the answer of the read.
+    came_back(asked).await;
+    read.send(()).unwrap();
+    let err = stop.await.unwrap_err();
+    assert_eq!((err.code(), err.message()), (Code::Aborted, LAUNCH_CHANGED));
+    assert_eq!(f.fake.take_calls(), ["GetActor s1"]);
     assert_eq!(f.launch("s1").state, LaunchState::Retired);
     assert!(f.pooled.withdrawn(&launch.route));
+    assert_eq!(f.mark(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_ends_a_launch_of_no_boot_yet_when_the_name_has_a_later_actor() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let (launch, asked) = a_start_that_ended_before_its_launch(&f).await;
+    f.fake
+        .add_actor("s1", &template_name(), ActorState::Running);
+    let err = f.stop("s1").await.unwrap_err();
+    let later = "the sandbox of s1 is of the actor with the uid uid-1, and the name has the actor with the uid uid-3";
+    assert_eq!(
+        (err.code(), err.message()),
+        (Code::FailedPrecondition, later)
+    );
+    // No call goes to the later actor. The launch is over before the pool
+    // answers for it, and no mark names an actor.
+    assert_eq!(f.fake.take_calls(), ["GetActor s1"]);
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
+    assert_eq!(f.launch("s1").state, LaunchState::Retired);
+    assert!(f.pooled.withdrawn(&launch.route));
+    assert_eq!(f.mark(), None);
+
+    // The launch comes back: no manifest, and the pool stops the instance
+    // that it took.
+    came_back(asked).await;
+    assert!(f.is_over(&launch));
 }
 
 #[tokio::test]
