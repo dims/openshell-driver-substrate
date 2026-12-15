@@ -17,7 +17,9 @@
 # $WORK/substrate), REGISTRY (default localhost:5001), ATESPACE (default
 # ate-openshell-microvm), OPENSHELL_VERSION
 # (the image tag of the commit Cargo.toml pins, which the gateway is a build
-# of: that commit, the default, or its release version), OPENSHELL_REGISTRY
+# of: that commit, the default, or its release version; with a release
+# version the gateway reports it, and cargo's checkout of OpenShell gets the
+# tag of the release), OPENSHELL_REGISTRY
 # (default quay.io/ai-openshell; its supervisor and sandbox images are
 # mirrored into REGISTRY for this
 # platform only, so run this on the architecture the cluster runs),
@@ -135,6 +137,22 @@ is_version "$cli" || fail "the openshell CLI on PATH is not $OPENSHELL_VERSION"
 step "gateway image"
 # The driver's build.rs reads the proto from this clone, which kind-up.sh made.
 export SUBSTRATE_DIR=${SUBSTRATE_DIR:-$WORK/substrate}
+# OpenShell's build takes its version from the Git tags of its source, and
+# cargo's checkout of that source has none. With the tag of the release there,
+# the gateway reports the release, as upstream's build of the commit does.
+if [ -z "$main_build" ]; then
+  cargo fetch -q --locked --manifest-path "$REPO/gateway/Cargo.toml" || fail "cargo fetch for the gateway"
+  core=$(cargo metadata --locked --offline --format-version 1 --manifest-path "$REPO/gateway/Cargo.toml" | python3 -c '
+import json, os, sys
+paths = [p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "openshell-core"]
+assert len(paths) == 1
+print(os.path.dirname(paths[0]))') || fail "cargo metadata names no one package openshell-core"
+  checkout=$(git -C "$core" rev-parse --show-toplevel) || fail "$core is in no Git checkout"
+  git -C "$checkout" fetch -q --no-tags https://github.com/ai-openshell/openshell "refs/tags/v$OPENSHELL_VERSION:refs/tags/v$OPENSHELL_VERSION" ||
+    fail "no fetch of the tag v$OPENSHELL_VERSION into $checkout"
+  [ "$(git -C "$checkout" rev-parse HEAD)" = "$OPENSHELL_REV" ] && [ "$(git -C "$checkout" rev-parse "v$OPENSHELL_VERSION^{commit}")" = "$OPENSHELL_REV" ] ||
+    fail "$checkout or its tag v$OPENSHELL_VERSION is not at $OPENSHELL_REV"
+fi
 # A build for a target that the environment names writes to another place.
 rm -f "$REPO/gateway/target/release/openshell-gateway-substrate"
 cargo build -q --release --locked --features vendored-z3 --manifest-path "$REPO/gateway/Cargo.toml" --target-dir "$REPO/gateway/target" \
@@ -144,7 +162,7 @@ cp "$REPO/gateway/target/release/openshell-gateway-substrate" "$DIR/image/"
 cp "$REPO/harness/gateway/gateway.Dockerfile" "$DIR/image/Dockerfile"
 gateway=$("$DIR/image/openshell-gateway-substrate" --version)
 echo "$gateway"
-built_at "$gateway" "$OPENSHELL_REV" "$WORK/openshell" || fail "the gateway is not a build of OpenShell $OPENSHELL_REV"
+is_version "$gateway" || fail "the gateway is not a build of OpenShell $OPENSHELL_VERSION"
 docker build -q --provenance=false --sbom=false -t "$REGISTRY/openshell-gateway-substrate:dev" "$DIR/image" >/dev/null
 docker push -q "$REGISTRY/openshell-gateway-substrate:dev" >/dev/null
 GATEWAY_IMAGE=$REGISTRY/openshell-gateway-substrate:dev@$("$CRANE" digest "$REGISTRY/openshell-gateway-substrate:dev")
