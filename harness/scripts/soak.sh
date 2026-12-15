@@ -7,6 +7,7 @@
 # WORK as in kind-up.sh).
 set -o nounset -o pipefail
 N=${1:-10}
+[[ $N =~ ^[1-9][0-9]*$ ]] || { echo "soak.sh: the count must be 1 or more, not '$N'" >&2; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 LOGS=${SOAK_LOGS:-${WORK:-$HOME/openshell-substrate}/logs/soak-$(date -u +%Y%m%dT%H%M%SZ)}
 mkdir -p "$LOGS"
