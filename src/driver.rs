@@ -489,7 +489,9 @@ impl SubstrateComputeDriver {
     /// The pool gets the withdrawal of the route of each before the first
     /// record goes: a removal can take a file away and then fail, and no
     /// record would name the route. Then each record goes on its own. The
-    /// number of actors dropped, or the first error when a record stays.
+    /// launch of a record that stays is `retired` in this process
+    /// (`Registry::fence`). The number of actors dropped, or the first
+    /// error when a record stays.
     pub fn reap_orphans(&self, live: &HashSet<String>) -> Result<usize, Status> {
         let orphans = self.registry.orphans(live);
         for (_, launch) in &orphans {
@@ -503,6 +505,10 @@ impl SubstrateComputeDriver {
         let mut stays = None;
         for (actor, _) in &orphans {
             if let Err(e) = self.registry.remove(actor) {
+                // The actor is gone, and the entry is in the map still: its
+                // boot is over in this process. The front gets Gone for
+                // the route, and `Launches::recover` watches no boot of it.
+                self.registry.fence(actor);
                 stays.get_or_insert(registry_error(actor, &e));
             }
         }
@@ -523,7 +529,7 @@ impl SubstrateComputeDriver {
                 "removed the state of actors that no longer exist"
             ),
             Err(status) => {
-                tracing::warn!(%status, "a record of an actor that no longer exists stays: the pool has the withdrawal of its route, and the next start removes the record");
+                tracing::warn!(%status, "a record of an actor that no longer exists stays: its boot is over in this process, the pool has the withdrawal of its route, and the next start removes the record");
             }
         }
         self.launches.recover();

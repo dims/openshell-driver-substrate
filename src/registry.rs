@@ -597,6 +597,19 @@ impl Registry {
         Ok(())
     }
 
+    /// The launch of `actor` is `retired` in this process, with no write.
+    /// For an entry whose actor is gone and whose file `remove` did not
+    /// take away: the entry and its uid stay for the next removal, and no
+    /// reader of the registry gets a boot that goes on. The file, when it
+    /// is still there, says what it said.
+    pub fn fence(&self, actor: &str) {
+        let mut entries = self.lock();
+        let entry = entries.get_mut(actor);
+        if let Some(launch) = entry.and_then(|entry| entry.launch.as_mut()) {
+            launch.state = LaunchState::Retired;
+        }
+    }
+
     /// Each actor with an entry that is not in `live`, with the launch
     /// that it has, in the order of the names. No entry changes: `remove`
     /// can take a file away and then fail, so the caller has the routes
