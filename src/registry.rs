@@ -361,17 +361,22 @@ impl Registry {
     }
 
     /// The sandbox of `actor` is of the actor `uid`, which a create of the
-    /// sandbox made. Nothing for an entry that names an actor already, and
-    /// for an actor that runs no sandbox of this driver.
+    /// sandbox made now. The name was free for that create, so another
+    /// actor that the entry names is gone: its launch, its cause and its
+    /// stop go in the same write. The caller ends that launch first.
+    /// Nothing for an actor that runs no sandbox of this driver.
     pub fn bind(&self, actor: &str, uid: &str) -> std::io::Result<()> {
         let mut entries = self.lock();
-        let unbound = entries
+        let other = entries
             .get(actor)
-            .filter(|entry| entry.view().uid().is_none());
-        let Some(entry) = unbound else {
+            .filter(|entry| entry.view().uid() != Some(uid));
+        let Some(entry) = other else {
             return Ok(());
         };
         let entry = Entry {
+            launch: None,
+            failed: None,
+            stop: None,
             actor_uid: Some(uid.to_string()),
             ..entry.clone()
         };
@@ -694,17 +699,31 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn bind_names_the_actor_of_an_entry_of_no_actor_on_the_disk() {
+    fn bind_names_the_actor_that_a_create_made_on_the_disk() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Registry::open(dir.path().to_path_buf()).unwrap();
         registry.put("alice", "sandbox-a").unwrap();
+        registry.keep_workdir("alice", "/app").unwrap();
         registry.bind("alice", "u1").unwrap();
         assert_eq!(registry.view("alice").unwrap().uid(), Some("u1"));
-        // The entry names an actor already, and `bob` has no entry.
+        // The launch of the actor `u1`, and the same actor again.
+        let launch = launched("alice", "rt-0000000000000001");
+        registry.put_launch("alice", launch.clone()).unwrap();
+        registry.bind("alice", "u1").unwrap();
+        assert_eq!(registry.launch("alice"), Some(launch));
+        // A create made the actor `u2`: what the entry has of `u1` goes.
+        // `bob` has no entry.
         registry.bind("alice", "u2").unwrap();
         registry.bind("bob", "u3").unwrap();
+        let of_u2 = View {
+            name: "sandbox-a".to_string(),
+            actor_uid: Some("u2".to_string()),
+            ..View::default()
+        };
         for registry in [registry, Registry::open(dir.path().to_path_buf()).unwrap()] {
-            assert_eq!(registry.view("alice").unwrap().uid(), Some("u1"));
+            assert_eq!(registry.view("alice"), Some(of_u2.clone()));
+            // The workspace of the sandbox stays.
+            assert!(!registry.keep_workdir("alice", "/other").unwrap());
             assert!(!registry.holds("bob"));
         }
     }

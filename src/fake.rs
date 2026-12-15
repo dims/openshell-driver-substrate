@@ -35,6 +35,7 @@ struct State {
     resume_hangs: bool,
     resume_answer_lost: Option<Status>,
     create_answer_lost: Option<Status>,
+    delete_answer_lost: Option<Status>,
     /// What the agent of an actor does at a wakeup, by its name and uid.
     agents: Option<Agents>,
     calls: Vec<String>,
@@ -229,6 +230,12 @@ impl FakeControl {
     /// `status`: the answer did not come.
     pub fn lose_next_create_answer(&self, status: Status) {
         self.state().create_answer_lost = Some(status);
+    }
+
+    /// The next `DeleteActor` does what it does, and its caller gets
+    /// `status`: the answer did not come.
+    pub fn lose_next_delete_answer(&self, status: Status) {
+        self.state().delete_answer_lost = Some(status);
     }
 
     /// The rules of the actor's egress policy.
@@ -543,7 +550,10 @@ impl ActorWriter for FakeControl {
         check_guards(actor, &options.uid, options.version)?;
         state.policies.remove(&name);
         state.actors.remove(&name);
-        Ok(())
+        match state.delete_answer_lost.take() {
+            Some(status) => Err(status),
+            None => Ok(()),
+        }
     }
 }
 

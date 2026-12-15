@@ -827,13 +827,36 @@ impl ComputeDriver for SubstrateComputeDriver {
         // on.
         let made = tokio::spawn({
             let (writer, registry) = (self.control.clone(), self.registry.clone());
-            let name = actor_name.clone();
+            let (launches, name) = (self.launches.clone(), actor_name.clone());
+            let actor = Some(actor_ref.clone());
             async move {
                 let made = match writer.create_actor(create).await {
                     Ok(made) => {
                         let uid = made.metadata.unwrap_or_default().uid;
-                        let bound = registry.bind(&name, &uid);
-                        bound.map(|()| uid).map_err(|e| registry_error(&name, &e))
+                        // The name was free: an actor that the entry names
+                        // is gone. Its boot is over before its launch goes.
+                        launches.retire(&name, "a create made a new actor of the name");
+                        match registry.bind(&name, &uid) {
+                            Ok(()) => Ok(uid),
+                            // No record names the new actor, and a delete
+                            // of the sandbox would name another: it goes.
+                            Err(e) => {
+                                let lost = registry_error(&name, &e);
+                                let options = Some(ateapi::DeleteOptions {
+                                    uid,
+                                    ..Default::default()
+                                });
+                                let request = ateapi::DeleteActorRequest { actor, options };
+                                match writer.delete_actor(request).await {
+                                    Ok(()) => Err(lost),
+                                    Err(status) => Err(Status::internal(format!(
+                                        "{}, and the actor that the create made stays: {}",
+                                        lost.message(),
+                                        status.message()
+                                    ))),
+                                }
+                            }
+                        }
                     }
                     Err(status) => Err(status),
                 };
