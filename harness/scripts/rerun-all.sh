@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # The whole run from a clean host: tear down what an earlier run left, then
-# kind-up.sh, examples/helpdesk/build.sh, gateway-up.sh, gateway-test.sh and
-# soak.sh. With WITH_MODEL=1, model-up.sh and gateway-test.sh with the model
-# follow. Each step writes its own log under $WORK/logs and must leave its
-# evidence line there; the run stops at the first step that does not. The last
-# line printed is RERUN_PASS or RERUN_FAIL <step>, and $WORK/rerun.result
-# holds the same line.
+# kind-up.sh, examples/helpdesk/build.sh, gateway-up.sh, gateway-test.sh,
+# soak.sh and exit-test.sh. With WITH_MODEL=1, model-up.sh and
+# gateway-test.sh with the model follow. Each step writes its own log under
+# $WORK/logs and must leave its evidence line there; the run stops at the
+# first step that does not. The last line printed is RERUN_PASS or
+# RERUN_FAIL <step>, and $WORK/rerun.result holds the same line.
 #
 #   harness/scripts/rerun-all.sh [soak runs, default 10]
 #
@@ -54,6 +54,7 @@ run helpdesk-build '^SANDBOX_IMAGE=.*@sha256:[0-9a-f]{64}$' "$REPO/examples/help
 run gateway-up '^gateway https://' "$REPO/harness/scripts/gateway-up.sh"
 run gateway-test '^GATEWAY_TEST_EXIT=0$' "$REPO/harness/scripts/gateway-test.sh"
 run soak "^SOAK_PASS $SOAK_RUNS of $SOAK_RUNS;" "$REPO/harness/scripts/soak.sh" "$SOAK_RUNS"
+run exit-test '^EXIT_TEST_EXIT=0$' "$REPO/harness/scripts/exit-test.sh"
 if [ -n "$model" ]; then
   run model-up ' serves ' "$REPO/examples/helpdesk/model-up.sh"
   run gateway-test-model '^GATEWAY_TEST_EXIT=0$' env WITH_MODEL=1 "$REPO/harness/scripts/gateway-test.sh"

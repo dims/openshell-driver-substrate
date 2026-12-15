@@ -274,7 +274,8 @@ harness/
   scripts/soak.sh       gateway-test.sh N times in a row
   scripts/pool-test.sh  a pool with no free worker: the create race, a start that waits for room
   scripts/image-test.sh four images: directories of uid 1000, a WORKDIR, a WORKDIR of root, and a start that fails in the actor
-  scripts/gateway-lib.sh the functions that gateway-test.sh, pool-test.sh and image-test.sh source
+  scripts/exit-test.sh  a main process that ends, under each restart policy
+  scripts/gateway-lib.sh the functions that the four test scripts source
   scripts/workload-look.py what a workload sees of the files of a boot; gateway-test.sh runs it in a sandbox
   scripts/conformance.sh OpenShell's conformance tests against the gateway
   scripts/render.sh     renders a .tmpl from the environment
@@ -329,8 +330,8 @@ cargo clippy --manifest-path front/Cargo.toml --all-targets -- -D warnings
 ```
 
 Needs rustc ≥ 1.95 (OpenShell's floor). The cluster tests are
-`harness/scripts/gateway-test.sh`, `soak.sh`, `pool-test.sh`, `image-test.sh`
-and `conformance.sh` below.
+`harness/scripts/gateway-test.sh`, `soak.sh`, `pool-test.sh`, `image-test.sh`,
+`exit-test.sh` and `conformance.sh` below.
 
 The Substrate client is generated from `api/ateapi/v1/ateapi.proto` at the
 commit in `substrate.rev`. `build.rs` reads the file with `git show` from the
@@ -612,10 +613,12 @@ harness/scripts/gateway-test.sh
 harness/scripts/soak.sh 10         # the same, ten times in a row
 harness/scripts/pool-test.sh
 harness/scripts/image-test.sh
+harness/scripts/exit-test.sh
 ```
 
 The last line of a pass is `GATEWAY_TEST_EXIT=0`, `SOAK_PASS 10 of 10` with
-the directory of the logs, `POOL_TEST_EXIT=0` and `IMAGE_TEST_EXIT=0`.
+the directory of the logs, `POOL_TEST_EXIT=0`, `IMAGE_TEST_EXIT=0` and
+`EXIT_TEST_EXIT=0`.
 
 `gateway-test.sh` drives two sandboxes through the gateway. It checks these,
 in this order:
@@ -690,6 +693,14 @@ next boot fails the same way. In the fourth a file is at `/sandbox`: its
 create fails in less than a minute with the reason of the agent, and leaves
 no actor and no record of the driver. At the end the atespace has no actor
 and the driver has no record.
+
+`exit-test.sh` ends the main process of a sandbox under each restart policy.
+With `never` an exit 0 gives Completed and an exit 3 gives Error, each with
+the exit code. The boot stays: the actor runs and holds its worker until a
+`stop` or a `delete`, and its route is live. OpenShell refuses an exec in a
+sandbox that is not Ready. With `on-failure` an exit 3 gives a new boot of
+the same sandbox, with a new route, and the exit 0 of that boot gives
+Completed. With `always` an exit 0 gives a new boot.
 
 To tear everything down:
 
