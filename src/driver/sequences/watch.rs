@@ -359,14 +359,14 @@ async fn watch_reports_a_delete_that_ends_before_its_first_poll() {
 async fn watch_reports_no_delete_from_a_poll_whose_records_changed_during_its_list() {
     let f = fixture();
     f.create("s1").await.unwrap();
-    // A delete of the sandbox begins during the list of the first poll: its
-    // notice, and the end of the launch. The list has the actor still.
-    let (notices, launches) = (f.driver.notices.clone(), f.pooled.launches.clone());
-    f.fake.before("ListActors", move |_| {
-        notices.deleting("s1");
-        launches.retire("s1", "delete");
-    });
+    // A delete of the sandbox: its notice before the first poll, and the
+    // end of the launch during the list of that poll. The list has the
+    // actor still.
+    let launches = f.pooled.launches.clone();
+    f.fake
+        .before("ListActors", move |_| launches.retire("s1", "delete"));
     let mut events = f.watch().await;
+    f.driver.notices.deleting("s1");
     let quiet = tokio::time::timeout(Duration::from_secs(1), events.next()).await;
     assert!(quiet.is_err(), "{quiet:?}");
     assert_eq!(f.launch("s1").state, LaunchState::Retired);
@@ -384,6 +384,52 @@ async fn watch_reports_no_delete_from_a_poll_whose_records_changed_during_its_li
     substrate::ActorWriter::delete_actor(&*f.fake, request)
         .await
         .unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        Payload::Deleted(deleted) if deleted.sandbox_id == "s1"
+    ));
+    let quiet = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
+    assert!(quiet.is_err(), "{quiet:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn watch_reports_no_delete_for_a_notice_that_comes_during_a_list_from_before_the_actor() {
+    let f = fixture();
+    // A create wrote the entry of its sandbox. The list of the first poll
+    // is from before the actor. During it Substrate has the actor, and a
+    // delete of the sandbox begins.
+    f.driver.registry.put("s1", "name-of-s1").unwrap();
+    f.fake
+        .set_pages(vec![ateapi::ListActorsResponse::default()]);
+    let (notices, t) = (f.driver.notices.clone(), template_name());
+    f.fake.before("ListActors", move |fake| {
+        fake.add_actor("s1", &t, ActorState::Suspended);
+        notices.deleting("s1");
+    });
+    let mut events = f.watch().await;
+    // The notice counts for the next list, which has the actor.
+    assert_eq!(next_sandbox(&mut events).await.id, "s1");
+    let quiet = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
+    assert!(quiet.is_err(), "{quiet:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn watch_loses_no_notice_of_a_poll_whose_list_fails() {
+    let f = fixture();
+    f.fake.fail_next("ListActors", no_connection());
+    let mut events = f.watch().await;
+    // Before the first poll: an event of a call, and the delete of a
+    // sandbox that no poll saw.
+    let notices = &f.driver.notices;
+    notices.event("s1", "Normal", "Scheduled", "a step".to_string());
+    notices.deleting("s1");
+    // The event goes out before the list that fails, one time.
+    let first = tokio::time::timeout(Duration::from_secs(1), next(&mut events)).await;
+    assert!(matches!(
+        first,
+        Ok(Payload::PlatformEvent(event)) if event.sandbox_id == "s1"
+    ));
+    // The list of the next poll works: the delete of the sandbox.
     assert!(matches!(
         next(&mut events).await,
         Payload::Deleted(deleted) if deleted.sandbox_id == "s1"

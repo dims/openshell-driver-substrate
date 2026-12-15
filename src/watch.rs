@@ -135,6 +135,36 @@ pub(crate) fn stream(
             if tx.is_closed() {
                 return;
             }
+            // Before the list: a delete notice counts for a list that
+            // began after it, and one that comes during the list waits for
+            // the next poll. A list from before the actor of the notice
+            // lacks an actor that Substrate has. A platform event goes out
+            // here, so a list that fails loses none.
+            loop {
+                match notices.try_recv() {
+                    Ok(Notice::Platform(event)) => {
+                        let event = WatchSandboxesEvent {
+                            payload: Some(watch_sandboxes_event::Payload::PlatformEvent(event)),
+                        };
+                        if tx.send(Ok(event)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(Notice::Deleting(id)) => {
+                        prior.entry(id.clone()).or_insert_with(|| {
+                            let named = DriverSandbox {
+                                id,
+                                ..Default::default()
+                            };
+                            (0, named)
+                        });
+                    }
+                    Err(broadcast::error::TryRecvError::Lagged(missed)) => {
+                        tracing::warn!(missed, "the watch loop missed notices");
+                    }
+                    Err(_) => break,
+                }
+            }
             // Before the list: a boot that begins after it is not in it.
             let before = registry.launches();
             let views = registry.views();
@@ -168,36 +198,14 @@ pub(crate) fn stream(
                 })
                 .collect();
 
-            let mut platform = Vec::new();
-            loop {
-                match notices.try_recv() {
-                    Ok(Notice::Platform(event)) => platform.push(WatchSandboxesEvent {
-                        payload: Some(watch_sandboxes_event::Payload::PlatformEvent(event)),
-                    }),
-                    Ok(Notice::Deleting(id)) => {
-                        prior.entry(id.clone()).or_insert_with(|| {
-                            let named = DriverSandbox {
-                                id,
-                                ..Default::default()
-                            };
-                            (0, named)
-                        });
-                    }
-                    Err(broadcast::error::TryRecvError::Lagged(missed)) => {
-                        tracing::warn!(missed, "the watch loop missed notices");
-                    }
-                    Err(_) => break,
-                }
-            }
-            // After the notices: a sandbox whose sample is not used keeps
-            // what the poll before had of it, and gets no event.
+            // A sandbox whose sample is not used keeps what the poll before
+            // and the notices had of it, and gets no event.
             for name in views.keys().chain(now.keys()).filter(|name| !stable(name)) {
                 if let Some(seen) = prior.get(name) {
                     current.insert(name.clone(), seen.clone());
                 }
             }
-            platform.extend(events(&prior, &current));
-            for evt in platform {
+            for evt in events(&prior, &current) {
                 if tx.send(Ok(evt)).await.is_err() {
                     return;
                 }
