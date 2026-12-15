@@ -597,25 +597,19 @@ impl Registry {
         Ok(())
     }
 
-    /// Remove every entry whose actor is not in `live`; the actors removed,
-    /// each with the launch that it had.
-    pub fn sweep(
-        &self,
-        live: &HashSet<String>,
-    ) -> std::io::Result<Vec<(String, Option<Launched>)>> {
-        let mut entries = self.lock();
-        let gone: Vec<String> = entries
-            .keys()
-            .filter(|actor| !live.contains(*actor))
-            .cloned()
+    /// Each actor with an entry that is not in `live`, with the launch
+    /// that it has, in the order of the names. No entry changes: `remove`
+    /// can take a file away and then fail, so the caller has the routes
+    /// before the first removal.
+    #[must_use]
+    pub fn orphans(&self, live: &HashSet<String>) -> Vec<(String, Option<Launched>)> {
+        let entries = self.lock();
+        let gone = entries.iter().filter(|(actor, _)| !live.contains(*actor));
+        let mut gone: Vec<_> = gone
+            .map(|(actor, entry)| (actor.clone(), entry.launch.clone()))
             .collect();
-        let mut removed = Vec::new();
-        for actor in gone {
-            remove_through(&self.dir, &actor)?;
-            let launch = entries.remove(&actor).and_then(|entry| entry.launch);
-            removed.push((actor, launch));
-        }
-        Ok(removed)
+        gone.sort_by(|(a, _), (b, _)| a.cmp(b));
+        gone
     }
 
     /// The gateway's name for each actor that has one.
@@ -776,21 +770,46 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn sweep_removes_the_entries_of_missing_actors() {
+    fn orphans_names_the_entries_of_missing_actors_and_removes_none() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Registry::open(dir.path().to_path_buf()).unwrap();
-        for actor in ["kept", "gone"] {
+        for actor in ["kept", "gone", "away"] {
             registry.put(actor, actor).unwrap();
         }
         let launch = launched("gone", "rt-0000000000000001");
         registry.put_launch("gone", launch.clone()).unwrap();
         assert_eq!(
-            registry.sweep(&set(&["kept"])).unwrap(),
-            [("gone".to_string(), Some(launch))]
+            registry.orphans(&set(&["kept"])),
+            [
+                ("away".to_string(), None),
+                ("gone".to_string(), Some(launch))
+            ]
         );
 
+        let all = names(&[("kept", "kept"), ("gone", "gone"), ("away", "away")]);
+        assert_eq!(registry.names(), all);
         let registry = Registry::open(dir.path().to_path_buf()).unwrap();
-        assert_eq!(registry.names(), names(&[("kept", "kept")]));
+        assert_eq!(registry.names(), all);
+    }
+
+    #[test]
+    fn a_file_that_is_no_entry_stops_the_load_and_each_file_stays() {
+        // No JSON, and a launch with a state that this driver does not know.
+        let unknown = format!("{HEAD}\"owed\"}}}}");
+        for bad in ["{\"name\":", unknown.as_str()] {
+            let dir = tempfile::tempdir().unwrap();
+            let registry = Registry::open(dir.path().to_path_buf()).unwrap();
+            registry.put("good", "sandbox-a").unwrap();
+            drop(registry);
+            let file = dir.path().join("bad.json");
+            std::fs::write(&file, bad).unwrap();
+
+            let err = Registry::open(dir.path().to_path_buf()).err().unwrap();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{bad}");
+            assert!(err.to_string().contains("bad.json"), "{err}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), bad);
+            assert!(dir.path().join("good.json").exists());
+        }
     }
 
     #[test]

@@ -485,12 +485,12 @@ impl SubstrateComputeDriver {
     /// Drop the registry entries of actors that no longer exist: a delete
     /// the driver did not see through, or a cluster rebuilt under the same
     /// state directory. `live` has the names of the actors of this driver.
-    /// The pool stops the instance of each. The number of actors dropped.
+    /// The pool gets the withdrawal of the route of each before the first
+    /// record goes: a removal can take a file away and then fail, and no
+    /// record would name the route. Then each record goes on its own. The
+    /// number of actors dropped, or the first error when a record stays.
     pub fn reap_orphans(&self, live: &HashSet<String>) -> Result<usize, Status> {
-        let orphans = self
-            .registry
-            .sweep(live)
-            .map_err(|e| Status::internal(format!("reaping registry entries: {e}")))?;
+        let orphans = self.registry.orphans(live);
         for (_, launch) in &orphans {
             let live = launch
                 .as_ref()
@@ -499,7 +499,13 @@ impl SubstrateComputeDriver {
                 self.launches.withdraw(&launch.route, "the actor is gone");
             }
         }
-        Ok(orphans.len())
+        let mut stays = None;
+        for (actor, _) in &orphans {
+            if let Err(e) = self.registry.remove(actor) {
+                stays.get_or_insert(registry_error(actor, &e));
+            }
+        }
+        stays.map_or(Ok(orphans.len()), Err)
     }
 
     /// What the driver does with its records when it starts. `live` has the
@@ -516,7 +522,7 @@ impl SubstrateComputeDriver {
                 "removed the state of actors that no longer exist"
             ),
             Err(status) => {
-                tracing::warn!(%status, "could not remove the state of actors that no longer exist");
+                tracing::warn!(%status, "a record of an actor that no longer exists stays: the pool has the withdrawal of its route, and the next start removes the record");
             }
         }
         self.launches.recover();

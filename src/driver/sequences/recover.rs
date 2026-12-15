@@ -196,3 +196,46 @@ async fn a_driver_that_starts_again_converts_the_records_of_a_driver_before_it()
     let got = driver.get_sandbox(Request::new(get)).await.unwrap();
     stopped_with(&got.into_inner().sandbox.unwrap(), NOT_HOSTED);
 }
+
+#[tokio::test]
+async fn reap_orphans_withdraws_each_route_before_a_record_goes_and_one_record_that_stays_loses_no_other()
+ {
+    let f = fixture();
+    for id in ["s1", "s2", "s3"] {
+        f.create(id).await.unwrap();
+    }
+    let (first, second, kept) = (f.launch("s1"), f.launch("s2"), f.launch("s3"));
+    // s1 and s2 go away with no delete through the driver.
+    for id in ["s1", "s2"] {
+        let request = ateapi::DeleteActorRequest {
+            actor: Some(ateapi::ObjectRef {
+                atespace: config().substrate.atespace,
+                name: id.to_string(),
+            }),
+            options: None,
+        };
+        substrate::ActorWriter::delete_actor(&*f.fake, request)
+            .await
+            .unwrap();
+    }
+    // The registry can remove no file of s1, the first record of the pass.
+    let file = f._dir.path().join("sandboxes/s1.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+
+    let err = f.driver.reap_orphans(&f.live().await).unwrap_err();
+    assert_eq!(err.code(), Code::Internal, "{err}");
+    assert!(err.message().starts_with("registry entry of s1: "), "{err}");
+    // The pool ends the instance of each actor that is gone, also of the
+    // one whose record stays.
+    let withdrawn = |launch: &Launched| f.pooled.withdrawn(&launch.route);
+    assert!(withdrawn(&first) && withdrawn(&second) && !withdrawn(&kept));
+    // The record after the one that stays is gone.
+    let holds = |id: &str| f.driver.registry.holds(id);
+    assert!(holds("s1") && !holds("s2") && holds("s3"));
+
+    // The pass of the next start removes the record that stayed.
+    std::fs::remove_dir(&file).unwrap();
+    assert_eq!(f.driver.reap_orphans(&f.live().await).unwrap(), 1);
+    assert!(!holds("s1") && holds("s3"));
+}
