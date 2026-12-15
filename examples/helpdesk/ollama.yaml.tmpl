@@ -1,6 +1,7 @@
-# The model endpoint, in the cluster so the actors reach it by DNS name: a
-# Substrate egress rule names hosts, never addresses. CPU inference of a small
-# model. Render with harness/scripts/render.sh.
+# The model endpoint, in the cluster: a member of the supervisor pool dials
+# it for a sandbox, and the NetworkPolicy supervisor-egress allows its pods by
+# the label app: ollama. CPU inference of a small model. Render with
+# harness/scripts/render.sh.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

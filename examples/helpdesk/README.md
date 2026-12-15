@@ -1,7 +1,7 @@
 # Helpdesk example
 
 A Python helpdesk agent inside a real OpenShell sandbox, on a Substrate
-micro-VM actor, driven by OpenShell's gateway with the driver linked in.
+microVM actor, driven by OpenShell's gateway with the driver linked in.
 OpenShell's isolation holds (Landlock, seccomp-mediated egress, a policy DNS
 that answers for one host). The chat history is a Python list in process
 memory, and the `turns` count in every reply is its length: each start of
@@ -44,7 +44,7 @@ examples/helpdesk/build.sh
 Builds `helpdesk-sandbox`, a stock Python image plus `agent.py`, pushes it
 and writes its digest to `out/helpdesk.env` as `SANDBOX_IMAGE`. The image
 holds no file of OpenShell, and its `USER` is not root: the driver starts the
-sandbox container as root, puts the agent and `openshell-sandbox` into the
+container as root, puts the agent and `openshell-sandbox` into the
 actor, and the workload runs as uid and gid 1000.
 Knob: `REGISTRY` (default `localhost:5001`).
 
@@ -55,12 +55,13 @@ examples/helpdesk/model-up.sh                 # Ollama with qwen2.5:1.5b in the 
 WITH_MODEL=1 harness/scripts/gateway-test.sh  # the chats go to it
 ```
 
-The model runs in the cluster because a Substrate egress rule names hosts,
-never addresses; the actors reach it as
-`ollama.<atespace>.svc.cluster.local`. The sandbox policy
-(`data.yaml.tmpl`) allows that one host, from python only, and the driver's
-egress rules (`network.egress` in `harness/gateway/driver.toml.tmpl`) allow it
-on the Substrate side. A create with the model passes
+The model runs in the cluster, behind the Service `ollama` of the atespace:
+a sandbox reaches it as `ollama.<atespace>.svc.cluster.local`. The sandbox
+policy (`data.yaml.tmpl`) allows that one host, from python only. A member
+of the supervisor pool makes the connection, and the NetworkPolicy
+`supervisor-egress` (`harness/gateway/supervisor.yaml.tmpl`) lets a member
+dial the pods `app: ollama` of the atespace on port 11434. A create with
+the model passes
 `--env OPENAI_BASE_URL=http://<host>:<port>/v1 --env HELPDESK_MODEL=<name>`.
 Knobs: `ATESPACE`, `MODEL_NAME` (`qwen2.5:1.5b`), `MODEL_PORT` (`11434`).
 
@@ -79,9 +80,10 @@ Knobs: `ATESPACE`, `MODEL_NAME` (`qwen2.5:1.5b`), `MODEL_PORT` (`11434`).
 | Symptom | Cause | Fix |
 |---|---|---|
 | A create fails on the pull of an image | A template names a digest the registry does not have. | `build.sh` asks the registry for every digest; do not take digests from `docker inspect`. |
-| `chat` returns 502 `RemoteDisconnected` with the model | No Substrate egress rule for the model host: atenet-egress answered 403. | `MODEL_HOST` and `MODEL_PORT` on `gateway-up.sh` must match `model-up.sh`. |
+| `chat` returns 502 with the model | A member of the supervisor pool cannot dial the model: `supervisor-egress` allows the pods `app: ollama` of the atespace on port 11434 only. | Keep the label and the port of `ollama.yaml.tmpl`, or change `supervisor-egress` in `harness/gateway/supervisor.yaml.tmpl`. |
 | `egress` to the model host says `reached: false` | The host is not in the policy, or the binary path is not `/usr/local/bin/python3.12`. | `data.yaml.tmpl`, then a new create. |
-| `egress` says `Temporary failure in name resolution` for every host | The workload's resolver is not `127.0.0.53`. | The agent writes it at the start of the sandbox container; `openshell sandbox exec <name> -- cat /etc/resolv.conf` shows it. |
+| `egress` says `Temporary failure in name resolution` for every host | The workload's resolver is not `127.0.0.53`. | The agent writes it at the start of the container; `openshell sandbox exec <name> -- cat /etc/resolv.conf` shows it. |
 | The workload exits with `Permission denied` | No `--policy`: the gateway's default Landlock rules do not cover `/opt/helpdesk`. | Pass the rendered `data.yaml.tmpl`. |
-| A create fails after two minutes, and the error says `the supervisor container: the child ended (<status>)` | The supervisor ended during the start. | The supervisor container's log lines in the worker pod log. |
+| A create fails, and the error says `the sandbox container: the child ended (<status>)` | `openshell-sandbox` ended during the start. | The lines of the container in the worker pod log. |
+| A sandbox shows Error with the reason `SupervisorFailed` | The supervisor instance of the sandbox failed in its member of the pool, or no member hosts it. | `kubectl -n openshell-supervisor logs -l app=openshell-supervisor --prefix`, then `openshell sandbox stop` and `start`. |
 | `model-up.sh` waits for the rollout | The Ollama pod is still pulling the model. | `kubectl -n "${ATESPACE}" get pods`; the probe passes once the model is listed. |
