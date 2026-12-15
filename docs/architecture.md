@@ -517,8 +517,8 @@ that the driver does not know is gone. A route whose stop is under way is
 live with no owner. A call that fails closes nothing, so the pairs stay
 through a restart of the driver.
 
-A front bounds what one client can hold: 256 handshakes and 64 opens in
-progress in all, 4 opens in progress for one client certificate, and
+A front bounds its work: 256 handshakes and 64 opens in progress for all
+clients together, 4 opens in progress for one client certificate, and
 `--open-deadline-ms` (1500) for an open. The limits are of one front
 process, so each front counts its own opens. The readiness port of a front
 opens after its first answer of the driver, and the harness sets the

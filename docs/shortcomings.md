@@ -362,6 +362,15 @@ needs a change upstream and what to fix first here.
     `start` directly from Completed and from an Error of the main process,
     with no `stop` before it, and that start suspends the actor and boots
     it again (item 3). No script tests that start.
+16. **A late request of an earlier boot can fail the next start.** A
+    question of an agent names its actor and not its boot, and so does a
+    failure report with no generation (`src/tickets.rs`). When the driver
+    handles one of an earlier boot after the next start armed its ticket
+    and before the first question of the new boot, it counts for that
+    start, and the start fails. A start stops the earlier boot first, so
+    this needs a request that was on its way then, for example one that
+    waited for a key of the IdP (Security 6). The next `start` makes a new
+    boot.
 
 ## State and recovery
 
@@ -719,7 +728,10 @@ needs a change upstream and what to fix first here.
    then too.
    OpenShell refuses a signal of the workload to `openshell-sandbox` and
    delivers one to the agent, where the kernel drops it: the agent is process
-   1 of its container and has no signal handler. A handler would let the
+   1 of its container and has no signal handler of its own. The Rust runtime
+   has a handler for SIGSEGV and SIGBUS. For a signal that is no stack
+   overflow it sets the default action again and returns, and the kernel
+   drops the next one. A handler of the agent would let the
    workload drive the agent. The tokens of the supervisor are in its
    member, outside the actor. The agent is not confined. Its memory has the
    TLS key of the relay, which opens the route of the boot at the front.
@@ -912,6 +924,7 @@ needs a change upstream and what to fix first here.
    restarts nothing, and has no metrics and no log level. When its child
    ends, it ends each other process of its
    container, so nothing of a generation stays. It has no signal handler
+   of its own
    (Security 4), so SIGTERM does not end it; how long a graceful stop of its
    container then takes is not measured. It asks the driver over TLS
    with fixed limits: 3 s to connect, 10 s for each read or write, and
@@ -932,6 +945,27 @@ needs a change upstream and what to fix first here.
    wrote lines of 6 KB without a pause lost the end of its last line in 5 of
    5 deletes. A reader of `kubectl-ate logs actor` cannot tell the fragment
    from a line.
+5. **A sandbox ends when no front is ready in time.** After a cut,
+   `openshell-sandbox` connects again through a front that is ready. At the
+   pin a member waits 30 s for the new connection of a route (the row of a
+   front that ends in [architecture.md](architecture.md)). When each front
+   is gone for longer, the gateway shows Error and the driver suspends the
+   actor. `stop`, then `start`, makes a new boot.
+6. **The connections to a front go through Substrate's egress, and end
+   with it.** A scale-down or a rollout of the egress drains a pod before
+   it ends. At the end of the drain the connections of that pod close, and
+   `openshell-sandbox` connects again through another pod. When the egress
+   takes no new connection for longer than the 30 s of item 5, the sandbox
+   ends in the same way.
+7. **The egress closes an idle connection after 300 s.** A connection of a
+   sandbox to a front that carried no byte for 300 s is closed by
+   Substrate's egress. `openshell-sandbox` connects again at once, and the
+   sandbox goes on. An idle sandbox does this each 300 s.
+8. **A create right after a delete can be refused at a full pool.** When
+   each member has as many sandboxes as the pool lets it have, a delete
+   frees the place only at the next reconcile pass of OpenShell's pool, each
+   2 s at the pin. A create before that pass is refused with
+   `sandbox capacity reached`. The same create passes after it.
 
 ## Tests
 
