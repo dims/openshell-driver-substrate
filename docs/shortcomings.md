@@ -370,6 +370,23 @@ needs a change upstream and what to fix first here.
     start, and the start fails. A start of an actor that runs stops that
     boot first (item 3), so this needs a request that was on its way then,
     for example one that waited for a key of the IdP (Security 6).
+17. **A start right after a stop, and a create right after a delete, can
+    take about 20 s more.** On a normal stop or delete of a running actor,
+    the driver withdraws the route after Substrate confirms the operation
+    (`src/launches.rs`, `src/driver.rs`). The old runtime can already be
+    unreachable then. At the pin the member admits the assignments of the
+    current snapshot of the pool first. It can then wait up to 20 s for a
+    withdrawn instance to reach a terminal phase
+    (`INSTANCE_REMOVAL_GRACE`), which delays the assignments of later
+    snapshots (`shared_host.rs`). If the new
+    `openshell-sandbox` dials before the member knows its route, it
+    retries with a delay that doubles from 100 ms up to 2 s. In one series
+    of 50 cycles of create, stop, start and delete with one sandbox and
+    two members, 33 starts and 30 creates took about 16 to 22 s, and each
+    other one took about 2 s. The series did not trace each sample to a
+    removal. A stop can fail while the same boot is still running, so an
+    earlier withdrawal could remove the supervisor instance that the boot
+    still needs.
 
 ## State and recovery
 
@@ -1023,7 +1040,9 @@ needs a change upstream and what to fix first here.
   would close the
   memory gap (Lifecycle 1) is a suspend and resume contract that keeps the
   running workload and reattaches its supervisor at the new generation. The
-  driver would then ask for memory snapshots.
+  driver would then ask for memory snapshots. A member that can delay
+  later pool snapshots while it waits for a withdrawn instance to reach a
+  terminal phase (Lifecycle 17).
 - Substrate: no watch RPC, no labels on actors (ownership by name), templates
   never garbage-collected, no `no_new_privileges` field in a container, so
   the agent sets it itself, `Linux.Seccomp`, `ApparmorProfile` and `Sysctl` not settable
