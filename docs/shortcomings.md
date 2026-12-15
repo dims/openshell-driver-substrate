@@ -367,10 +367,9 @@ needs a change upstream and what to fix first here.
     failure report with no generation (`src/tickets.rs`). When the driver
     handles one of an earlier boot after the next start armed its ticket
     and before the first question of the new boot, it counts for that
-    start, and the start fails. A start stops the earlier boot first, so
-    this needs a request that was on its way then, for example one that
-    waited for a key of the IdP (Security 6). The next `start` makes a new
-    boot.
+    start, and the start fails. A start of an actor that runs stops that
+    boot first (item 3), so this needs a request that was on its way then,
+    for example one that waited for a key of the IdP (Security 6).
 
 ## State and recovery
 
@@ -947,25 +946,28 @@ needs a change upstream and what to fix first here.
    from a line.
 5. **A sandbox ends when no front is ready in time.** After a cut,
    `openshell-sandbox` connects again through a front that is ready. At the
-   pin a member waits 30 s for the new connection of a route (the row of a
-   front that ends in [architecture.md](architecture.md)). When each front
-   is gone for longer, the gateway shows Error and the driver suspends the
-   actor. `stop`, then `start`, makes a new boot.
+   pin a member waits 30 s, from the failure of the connection of a route,
+   for a new one (the row of a front that ends in
+   [architecture.md](architecture.md)). When none comes in that time, the
+   sandbox ends as in the row of a member that ends there, and the gateway
+   shows Error. `stop`, then `start`, makes a new boot.
 6. **The connections to a front go through Substrate's egress, and end
    with it.** A scale-down or a rollout of the egress drains a pod before
-   it ends. At the end of the drain the connections of that pod close, and
-   `openshell-sandbox` connects again through another pod. When the egress
-   takes no new connection for longer than the 30 s of item 5, the sandbox
-   ends in the same way.
-7. **The egress closes an idle connection after 300 s.** A connection of a
-   sandbox to a front that carried no byte for 300 s is closed by
-   Substrate's egress. `openshell-sandbox` connects again at once, and the
-   sandbox goes on. An idle sandbox does this each 300 s.
+   it ends. The connections of that pod go on during the drain and close
+   at its end. `openshell-sandbox` then connects again through another
+   pod. When no new connection comes inside the 30 s of item 5, from that
+   close, the sandbox ends in the same way.
+7. **The egress closes an idle connection after 300 s.** Substrate's egress
+   closes a connection of a sandbox to a front that carried no byte for
+   the idle timeout of its stream, 300 s with Substrate at the pin.
+   `openshell-sandbox` then dials again. In a run with an idle sandbox each
+   new dial passed, and the sandbox went on.
 8. **A create right after a delete can be refused at a full pool.** When
-   each member has as many sandboxes as the pool lets it have, a delete
-   frees the place only at the next reconcile pass of OpenShell's pool, each
-   2 s at the pin. A create before that pass is refused with
-   `sandbox capacity reached`. The same create passes after it.
+   each member has as many sandboxes as the pool lets it have, a create is
+   refused with `sandbox capacity reached` until OpenShell's pool removes
+   the owner record of the deleted sandbox and frees its place. The pool
+   looks each 2 s at the pin, at 64 such records in one pass, so this can
+   take more than one pass.
 
 ## Tests
 
