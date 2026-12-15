@@ -79,8 +79,8 @@ Substrate's actor lifecycle:
 
 | OpenShell call | What the driver does |
 |---|---|
-| `create_sandbox` | `CreateActorTemplate` (reused by content hash), `CreateActor`, the uid of that actor into the record of the sandbox, `GetActor`, `CreateActorEgressPolicy`, then a start; `FailedPrecondition`, with no policy call and no resume, when the name has another actor than the one of this create or of the record |
-| `start_sandbox` | hold the launch of the new generation for the actor's agent, then `ResumeActor`, which boots the actor; a `RUNNING` or `SUSPENDING` actor is suspended first, and a `CRASHED` or `REVERTING` actor is reverted first. The first question of the agent of the boot registers the sandbox with the supervisor pool, under a route that no other boot has. The start fails when the agent did not take the launch, and when an agent reported that a container has no child: the driver then reverts the boot of that start |
+| `create_sandbox` | `CreateActorTemplate` (reused by content hash), `CreateActor`, the uid of that actor into the record of the sandbox, in one write that drops the launch, the cause and the stop of an actor of the name before it, `GetActor`, `CreateActorEgressPolicy`, then a start; with no policy call and no resume, `AlreadyExists` when the name has an actor of another template, and `FailedPrecondition` when it has an actor of the same template that is not the one of this create or of the record |
+| `start_sandbox` | hold the launch of the new generation for the actor's agent, then `ResumeActor`, which boots the actor; a `RUNNING` or `SUSPENDING` actor is suspended first, and a `CRASHED` or `REVERTING` actor is reverted first. The first question of the agent of the boot registers the sandbox with the supervisor pool, under a route that no other boot has. The start fails when the agent did not take the launch, and when an agent reported that a container has no child: after a `ResumeActor` that returned Ok, the driver then owes the revert of the boot of that start. `FailedPrecondition`, after the first `GetActor` and with no other call, when the record names another actor than the one that the name has |
 | `stop_sandbox` | write the stop to the record of the sandbox, then `SuspendActor` with synchronous durability, or `RevertActor` for a `CRASHED` or `REVERTING` actor; then withdraw the route of the boot from the pool |
 | `delete_sandbox` | name the sandbox to the watch loop, `DeleteActor` with the uid of the actor that the record names, withdraw the route of the boot, remove the record of the sandbox; with no uid in the record, and with no record, one `GetActor`, and a delete only of an actor of an `oshs-` template, by the uid of that read |
 | `get_sandbox` / `list_sandboxes` | `GetActor` / `ListActors`, the actors of `oshs-` templates, with the record of each |
@@ -129,11 +129,16 @@ its start, before it reads a record or binds a port (`src/startup.rs`). The
 start fails when the list fails. It also fails when the atespace has an
 actor of an `oshl-` template, which is of the driver mode with a supervisor
 in each actor. The error names the atespace, the count of such actors and
-three of them at most. The gateway does not start then. Delete each sandbox
+three of them at most. The gateway does not start then. The driver starts
+inside the start of the gateway (`gateway/src/main.rs`), so that failure
+does not say that the gateway wrote nothing to its database before it.
+Delete each sandbox
 of that mode before the first start of this driver in the atespace, or give
 this driver another atespace and another `state_dir`. With another atespace
-and the same `state_dir`, the start drops the records of that mode: their
-actors are not in the list of the new atespace.
+and the same `state_dir`, the start tries to remove each record whose
+actor name is not in the list of the new atespace. It compares names only,
+and a removal that fails can leave a record. Do not share a state
+directory across atespaces.
 
 Every actor gets exactly two egress rules before its first resume. The
 first is an `https` rule for the agents' endpoint, and Substrate's egress
@@ -142,6 +147,11 @@ puts the actor's JWT on each request that matches it. The second is a
 member of the supervisor pool makes the connections that the policy of a
 sandbox allows, so the NetworkPolicy of the members decides what a workload
 can reach ([`docs/architecture.md`](docs/architecture.md#network-policies)).
+That NetworkPolicy lets a member dial the gateway. So a sandbox policy
+that names the host and the port of the gateway lets the workload reach
+the gateway through a member, and the gateway of the harness asks a user
+for no authentication ([`docs/shortcomings.md`](docs/shortcomings.md),
+Security 14).
 With `network.host_gateway_ip`, a sandbox has the name
 `host.openshell.internal`, and the member dials that address for the name
 when the policy of the sandbox allows the name. Without the setting a
@@ -196,8 +206,8 @@ So `ResumeActor` returns when the container runs `openshell-sandbox`, and
 the session of the member with the gateway takes the sandbox to `Ready`.
 When the container has no child, the agent tells the driver, the probe gets
 200 too, and the driver fails the start with the report. The driver then
-reverts the boot that the resume of that start made, to the last snapshot
-of the actor.
+owes the revert of the boot that the resume of that start made, which
+takes the actor back to its last external snapshot.
 The [Credentials](docs/architecture.md#credentials) section has the checks on
 each side.
 
@@ -857,10 +867,13 @@ the launch of the boot. The driver then withdraws its route and suspends
 the actor, as for a supervisor instance that failed (the next section).
 Nothing restarts the child before the next start: `stop`, then `start`.
 
-A report that comes before the end of a start fails that start with
-`FailedPrecondition`, and the error carries the report. The driver then
-reverts the boot that the resume of that start made, and no other boot of
-the actor. The error says what became of that boot:
+A report that comes before the end of a start fails that start, and the
+error carries the report. When `ResumeActor` fails, the error is the one of
+that call, with `; an agent reported: <report>` after its text, and the
+driver sends no revert. When `ResumeActor` returned Ok, the start fails
+with `FailedPrecondition`. The driver then owes the revert of the boot that
+the resume of that start made, and of no other boot of the actor. The
+error says what became of that boot:
 
 - `actor <name> had no child in a container, and that boot is over; an
   agent reported: <report>`: the driver owes no revert after its first
@@ -872,7 +885,8 @@ the actor. The error says what became of that boot:
   launch of a later start end that debt.
 - `actor <name> runs with no child in a container; an agent reported:
   <report>; the driver reverts no boot: <why>`: the driver sends no
-  revert. `stop`, then `start`, makes a new boot.
+  revert, for example when the answer of the resume names no boot.
+  `stop`, then `start`, makes a new boot.
 
 The usual reports: `the child ended (<status>)` with the child's own
 reason in the lines before it, and `the start of [...]: No such file or
@@ -897,9 +911,15 @@ wait that doubles from 1 s to 60 s. Nothing starts the instance again
 before the next start: `stop`, then `start`.
 
 An instance that exited gives the platform event `InstanceExited` with its
-exit code, and the driver changes no record. An actor that runs with no
-launch of its boot shows Error with the reason `NoLaunch`: `stop`, then
+exit code, and the driver changes no record. The driver reports an actor
+that runs with no matching launch of its boot as not ready, with the
+reason `NoLaunch`. OpenShell normally shows Error then: `stop`, then
 `start`.
+
+OpenShell refuses an `exec` in a sandbox whose main process ended, with
+`sandbox '<name>' is not ready (phase: Completed); wait for it to reach
+Ready state`. A `start` boots such a sandbox again
+([`docs/shortcomings.md`](docs/shortcomings.md), Lifecycle 15).
 
 A member logs `gateway accepted the supervisor host` when the gateway
 took its session, and `gateway-up.sh` waits for that line of each member. A

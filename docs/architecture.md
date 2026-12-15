@@ -203,11 +203,11 @@ and the box around each of them. `agent/` is a workspace of its own and depends 
 |---|---|
 | `get_capabilities` | Checks the gateway's extension metadata, names itself `substrate`, and requires the gateway's launch authentication (`COMPUTE_LAUNCH_AUTHENTICATION`). It advertises no capability beside the compute contract, so the gateway refuses `openshell sandbox suspend` and `resume`; `gateway_manages_lifecycle`, `supports_sandbox_authentication` and `driver_reports_runtime_readiness` are false; CPU and memory limits are supported, GPUs are not. |
 | `validate_sandbox_create` | Requires `spec.template.image` with an `@sha256:` digest (ate-api-server rejects an unpinned image; the check saves a round trip) and resource limits that parse as Kubernetes quantities and are not above the operator's largest size; rejects GPU requests, `user_namespaces`, `agent_socket_path`, `platform_config`, resource requests and a policy whose `run_as_user` or `run_as_group` is a number other than the uid or the gid of the configuration, each by name. |
-| `create_sandbox` | Takes the turn of the name. Refuses with `FailedPrecondition` while the CA of the agents signs no certificate. Names the template, `CreateActorTemplate` (an `AlreadyExists` is fine: the same name means the same template), the sandbox's name into the record (before the actor exists: the gateway takes the name from every snapshot), `CreateActor`, and the uid of the actor that the call made into the record. These two run in a task that keeps the turn of the name when the gateway drops the create: a delete of the sandbox waits until `CreateActor` answered. Then one `GetActor` for the actor's template and uid. An actor of another template fails the create with `AlreadyExists`. The actor of the read must be the one that this create made or, after an `AlreadyExists` of `CreateActor`, the one that the record names. For another actor the create fails with `FailedPrecondition` and sends no policy call and no resume: the same template does not show that the actor is the one of the sandbox. Then `CreateActorEgressPolicy` with the two rules (before the first resume: the egress caches a missing policy; on a retried create, `GetActorEgressPolicy` and `UpdateActorEgressPolicy` put these rules into the policy that exists), then a start (below) with the launch from `spec.launch_authentication`. Refused without launch authentication. |
-| `start_sandbox` | Takes the turn of the name. The same refusal for the CA of the agents. `GetActor` for the uid, the name into the record again, the launch of the new generation from the request's launch authentication, then a start: the launch into `tickets` for the agent of the actor, and `ResumeActor` with that uid as its guard, which boots the actor. A resume that lost each claim of a worker to another actor (`Aborted`, `concurrent update conflict`) goes again, four calls at most. One that finds no worker with room (`ResourceExhausted`) goes again each 2 s for 120 s; the resume of a create does not. A `RUNNING` or `SUSPENDING` actor gets `SuspendActor` first and a `CRASHED` or `REVERTING` one `RevertActor`: the agent takes a launch at its boot only, and each call finishes what an earlier one left under way. The driver ends the launch of the boot before it and withdraws its route. A report of an agent that comes before the end of the start fails it, with `FailedPrecondition` and the text of the report. The driver then reverts the boot that the resume of this start made, and no other boot of the actor. The record has that revert as a call that the driver owes before the driver sends it ([Loss and recovery](#loss-and-recovery)). The start fails with `Unavailable` when the agent did not take the launch of this start. A start that worked leaves the record with no cause and no explicit stop. |
-| `stop_sandbox` | Takes the turn of the name. Writes the stop to the record, then `GetActor`, then `SuspendActor` with synchronous durability: checkpoint, upload, free the worker, keep the snapshot. A `CRASHED` actor gets `RevertActor` instead, back to its last snapshot, and so does a `REVERTING` one, whose revert an earlier call left under way. Each write carries the uid and the version that the read saw, so Substrate refuses a call for an actor that changed. After `Aborted` the driver reads and decides one more time. Then it confirms the stop in the record and withdraws the route of the boot. See [An explicit stop](#an-explicit-stop). |
+| `create_sandbox` | Takes the turn of the name. Refuses with `FailedPrecondition` while the CA of the agents signs no certificate. Names the template, `CreateActorTemplate` (an `AlreadyExists` is fine: the same name means the same template), the sandbox's name into the record (before the actor exists: the gateway takes the name from every snapshot), `CreateActor`, and the uid of the actor that the call made into the record (`Registry::bind`). That actor is the one of the record from then on. When the record names another actor, the name was free for this create, so that actor is gone: the same write drops its launch, its cause and its stop, and the task ends that launch first, so the pool has the withdrawal of its route before the launch record goes. The gateway creates a sandbox again with the same id after a start that got `NotFound`, for example after a delete whose answer did not come. When that write fails, the task deletes the actor that it made, by its uid, and the create fails with the error of the record. When that delete fails too, the error ends with `, and the actor that the create made stays: <text>`. These two run in a task that keeps the turn of the name when the gateway drops the create: a delete of the sandbox waits until `CreateActor` answered. Then one `GetActor` for the actor's template and uid. An actor of another template fails the create with `AlreadyExists`. The actor of the read must be the one that this create made or, after an `AlreadyExists` of `CreateActor`, the one that the record names. For another actor the create fails with `FailedPrecondition` and sends no policy call and no resume: the same template does not show that the actor is the one of the sandbox. Then `CreateActorEgressPolicy` with the two rules (before the first resume: the egress caches a missing policy; on a retried create, `GetActorEgressPolicy` and `UpdateActorEgressPolicy` put these rules into the policy that exists), then a start (below) with the launch from `spec.launch_authentication`. Refused without launch authentication. |
+| `start_sandbox` | Takes the turn of the name. The same refusal for the CA of the agents. `GetActor` for the uid. A read that names no uid fails the start with `Unavailable` and changes no record. When the record names another uid, the start fails with `FailedPrecondition` and the text of a stop, retires the launch of the record and sends no other call. A record that names no actor, and a name with no record, do not stop the start. Then the name into the record again, the launch of the new generation from the request's launch authentication, then a start: the launch into `tickets` for the agent of the actor, and `ResumeActor` with that uid as its guard, which boots the actor. A resume that lost each claim of a worker to another actor (`Aborted`, `concurrent update conflict`) goes again, four calls at most. One that finds no worker with room (`ResourceExhausted`) goes again each 2 s for 120 s; the resume of a create does not. A `RUNNING` or `SUSPENDING` actor gets `SuspendActor` first and a `CRASHED` or `REVERTING` one `RevertActor`: the agent takes a launch at its boot only, and each call finishes what an earlier one left under way. The driver ends the launch of the boot before it and withdraws its route. A report of an agent that comes before the end of the start fails it. When `ResumeActor` fails, the error is the one of that call with the report after it, and the driver sends no revert. When `ResumeActor` returned Ok, the error is `FailedPrecondition` with the report, and the driver owes the revert of the boot that the resume of this start made, and of no other boot of the actor. The record has that revert before the driver sends it ([Loss and recovery](#loss-and-recovery)). The driver sends none when, for example, the answer of the resume names no activation of that boot. The start fails with `Unavailable` when the agent did not take the launch of this start. A start that worked clears the cause and the explicit stop of the record. When that write fails, the driver logs a warning, and the cause of the boot before it stays in the file as superseded: it has no effect on the new boot. |
+| `stop_sandbox` | Takes the turn of the name. Writes the stop to the record, then `GetActor`, then `SuspendActor` with synchronous durability: checkpoint, upload, free the worker, keep the snapshot. A `CRASHED` actor gets `RevertActor` instead, back to its last external snapshot, and so does a `REVERTING` one, whose revert an earlier call left under way. Each write carries the uid and the version that the read saw, so Substrate refuses a call for an actor that changed. After `Aborted` the driver reads and decides one more time. Then it confirms the stop in the record and withdraws the route of the boot. See [An explicit stop](#an-explicit-stop). |
 | `suspend_sandbox` | Unimplemented. |
-| `delete_sandbox` | Takes the turn of the name. `DeleteActor` with the uid that the record names (`DeleteOptions.uid`): the one of its launch, else of its cause, else of its stop, else the uid of the record itself. Substrate deletes from any state, and removes no later actor of the name. For a record that names no actor, and with no record, one `GetActor` gives the uid, and only for an actor of an `oshs-` template: an actor of another template stays, and the answer is `deleted: false`. A read with no uid is an `Internal` error. Substrate answers `Aborted` when the name has an actor of another uid. That answer goes to the gateway as it is, and the record and the later actor stay. When the call ends with no error, the driver ends the launch, withdraws its route, removes the record, and drops what `tickets` holds for the actor. The template stays; other actors may share it. |
+| `delete_sandbox` | Takes the turn of the name. `DeleteActor` with the uid that the record names (`DeleteOptions.uid`): the one of its launch, else of its cause, else of its stop, else the uid of the record itself. Substrate deletes from any state. With a uid from the record it removes no later actor of the name: it answers `Aborted` when the name has an actor of another uid. That answer goes to the gateway as it is, and the record and the later actor stay. Substrate also answers `Aborted` (`another operation is in progress for this actor`) while a `DeleteActor` before it still holds the lease of the actor: a delete that is sent again can get it with no later actor. For a record that names no actor, and with no record, one `GetActor` gives the uid, and only for an actor of an `oshs-` template: an actor of another template stays, and the answer is `deleted: false`. A read with no uid is an `Internal` error. Each retry of such a delete reads the name again, so a retry can remove the actor that the name has then, also a later one. That needs a second writer of the names of the driver's sandboxes, which the driver does not support. When the call ends with no error, the driver ends the launch, withdraws its route, removes the record, and drops what `tickets` holds for the actor. The template stays; other actors may share it. |
 | `get_sandbox`, `list_sandboxes` | `GetActor`; `ListActors` walked to the last page (1000 per page), keeping the actors of `oshs-` templates. The gateway's name for a sandbox comes from the record; the actor is named by the sandbox id. The driver reads the record before and after the read of the actor, and reads again when the record changed in between: `Unavailable` after three such reads. |
 | `watch_sandboxes` | Substrate has no watch RPC. The driver polls `ListActors` every 2 s, diffs against the last snapshot, and emits changed and deleted sandboxes. A sandbox whose actor has a new version is a changed one. A poll reads its notices before its list. A platform event goes out then, so a list that fails loses none. A delete notice counts for a list that began after it, and a notice that comes during a list waits for the next poll. A poll also ends the launch of each boot that Substrate ended with no call of the driver, and withdraws its route. It sends the platform events of the resumes under way, with the source `substrate`: `WaitingForRoom` when a start begins to wait for a worker with room, and `ClaimLost` when a resume lost the claim of a worker and goes again. The first report of an agent that the driver keeps for a start or for a boot is a platform event too, of type `Warning`, with the reason `NoChild` and the text of the report. So is the verdict of the watcher of a boot, with the reason `SupervisorFailed`. An instance that exited is an event of type `Normal`, with the reason `InstanceExited` and the exit code. The poll stops when the gateway drops the stream. |
 | `ensure_workspace` | `GetAtespace`, then `CreateAtespace` when it is missing, for the one configured atespace. The trait carries workspace identity only on create, so one atespace serves every workspace. |
@@ -237,9 +237,9 @@ The first row that matches counts:
 |---|---|---|
 | DELETING | `Ready=False` (ActorDeleting); the status `deleting` flag is set | Deleting |
 | UNSPECIFIED | `Ready=Unknown` (Unspecified) | No change of phase |
-| A stop that is not confirmed in the record, in each state; or a RUNNING actor whose launch is `stopping` | `Suspended=False` (PodNotTerminated for a RUNNING, CRASHED or RESUMING actor, else PodTerminating), and the row of the cause beside it when the record has one | Stopping while a gateway `stop` is under way. No row says Stopped before the record has the stop as confirmed |
-| A cause in the record, in each state, until a stop acknowledges it | `Ready=False`, the message with the cause. The reason is `WorkspaceValidationFailed` for OpenShell's fixed text for a working directory that the workload cannot use, `SupervisorFailed` for another verdict of the watcher, and `NoChild` for a report of the agent: a container of the actor has no child | Error. Substrate's state does not show a dead OpenShell process. A `stop` and a `start` run a new boot |
-| RUNNING, with no launch of its boot that is `launched` or `stopping` | `Ready=False` (NoLaunch), the message `the actor runs with no launch of its boot; stop the sandbox and start it again` | Error: the pool has no instance for the sandbox |
+| A stop that is not confirmed in the record, in each other state; or a RUNNING actor whose launch is `stopping` | `Suspended=False` (PodNotTerminated for a RUNNING, CRASHED or RESUMING actor, else PodTerminating), and the row of the cause beside it when the record has one | Stopping while a gateway `stop` is under way. No row says Stopped before the record has the stop as confirmed |
+| A cause in the record, in each other state, until a stop acknowledges it | `Ready=False`, the message with the cause. The reason is `WorkspaceValidationFailed` for OpenShell's fixed text for a working directory that the workload cannot use, `SupervisorFailed` for another verdict of the watcher, and `NoChild` for a report of the agent: a container of the actor has no child | Error. Substrate's state does not show a dead OpenShell process. A `stop` and a `start` run a new boot |
+| RUNNING, with no launch of its boot that is `launched` or `stopping` | `Ready=False` (NoLaunch), the message `the actor runs with no launch of its boot; stop the sandbox and start it again` | The driver has no matching launch for this boot. OpenShell normally shows Error. A Stopped sandbox stays Stopped, and an automatic restart keeps Starting |
 | RUNNING | `Ready=True` (ContainerRunning) | Ready |
 | SUSPENDING | `Suspended=False` (PodTerminating, the reason the gateway reads as a stop in flight) | Stopping while a gateway `stop` is under way, else Provisioning |
 | SUSPENDED, with a confirmed stop or with a snapshot | `Suspended=True`, `Ready=False` (ContainerStopped). The message is the text of the cause that the stop acknowledged, when there is one | Stopped, whoever suspended the actor: its next resume is a boot, and only a start of the gateway brings a launch |
@@ -302,9 +302,15 @@ order (`Driver::recover`):
    withdrawal that the process before it did not send goes now.
 2. It gives the pool the withdrawal of the route of each actor that is
    not in the list, when the launch of its record is not `retired`. Then it
-   removes the record of each such actor, each on its own. A record that it
-   cannot remove stays, with a warning in the log, and the next start
-   removes it.
+   tries to remove the record of each such actor, each on its own. After a
+   removal that fails, the driver logs a warning and goes on. The next
+   start tries again for a record that is still there and whose actor is
+   still not in the list, and that try can fail too. A removal can fail
+   after its file is gone: the sync of the directory comes after the
+   unlink. The launch of a record that stays is `retired` in the memory
+   of this process, with no write (`Registry::fence`), before the driver
+   serves a call. So the driver calls its route gone, and the record and
+   its uid stay for the removal at the next start.
 3. It looks at each record that stays. Each call that the driver owes for
    a failed boot goes on: a suspend, or the revert of the boot of a start
    that failed with a report. A `launching` launch is `retired`: no
@@ -396,8 +402,9 @@ tokens of the launch, the runtime descriptor, the main-process spec, the
 working directory, the image, and the certificate and the key of a proxy
 CA that the driver makes for this launch. The gateway places the instance
 on a member, which the driver calls the owner of the route, with an epoch.
-The driver withdraws the route when the boot is over, and the pool stops
-the instance.
+The driver withdraws the route when the boot is over, so that the owner
+of the route can stop the instance. A withdrawal that returns does not say
+that the instance stopped, and a route can have no owner then.
 
 The instance does for its sandbox what OpenShell's supervisor does: it
 authenticates the sandbox's token pair on the boundary, fetches the policy
@@ -548,7 +555,7 @@ fails, after the drop. When the drop fails, the agent ends.
   while the child of the agent runs, and 503 before it. A container with no
   child gets 503 until the driver has the agent's report, then 200: the
   activation ends, and the driver fails the start with the report and
-  reverts the boot of that start. Substrate
+  owes the revert of the boot of that start. Substrate
   asks again 1 ms later. So the agent holds a request for 100 ms before a
   503, and answers 200 when the child starts in that time. The agent sends
   nothing to the driver for a probe request.
@@ -675,7 +682,7 @@ stateDiagram-v2
     gateway phase Ready
     Ready=True (ContainerRunning)
     with a cause in the record: Error
-    with no launch of its boot: Error (NoLaunch)
+    with no matching launch of its boot: normally Error (NoLaunch)
   end note
   note left of SUSPENDED
     with a confirmed stop or a snapshot: Stopped
@@ -715,11 +722,17 @@ Nothing keeps the memory of a workload.
 The agent takes a launch at its boot only, and `ResumeActor` does nothing on
 an actor that runs. So a `start` of a `RUNNING` actor suspends it first. After
 the calls of a start the driver ends the start in one section of the lock
-of the tickets (`Start::end` in `src/tickets.rs`). The start fails when no
-agent took the launch of this start. A report of an agent comes before
-that section and fails the start, or after it and is of the boot that
-runs. A start that worked leaves the record with no cause and no explicit
-stop. The calls of one sandbox run one at a time, in the order in
+of the tickets (`Start::end` in `src/tickets.rs`). A report of an agent
+that comes before that section fails the start. The start fails too when
+its launch has no manifest then: no agent took the launch of this start.
+A start with no report closes its ticket in that section. A launch that
+comes back after it gets no manifest: the driver retires the record of
+that launch and withdraws its route. A report that comes after it is of
+the boot that runs. A start that worked also clears the cause and the
+explicit stop of the record (`Launches::replaced`). When that write fails, the
+driver logs a warning, and the cause of the boot before it stays in the
+file as superseded, with no effect on the new boot. The calls of one
+sandbox run one at a time, in the order in
 which they began to wait (`src/order.rs`), so a second `start_sandbox`
 waits for the first.
 
@@ -765,11 +778,15 @@ The record has the stop before the driver sends a call that changes the
 actor: a pending mark with the uid of the actor, and the state `stopping`
 on the launch of the boot. That write ends a revert that the driver owes
 for the cause. While the mark is pending the driver reports
-`Suspended=False`, in each state of the actor. The front keeps the
+`Suspended=False`, in each state of the actor but `DELETING` and
+`UNSPECIFIED`, whose rows come first. The front keeps the
 connections of a `stopping` route and gets no member for a new one, and the
 watcher of the boot counts no reading.
 
-The mark has a target (`src/lifecycle.rs`). It starts with none. A read
+The mark has a target (`src/lifecycle.rs`). A new mark names the boot of
+the cause of the actor, else the boot of its `launched` or `stopping`
+launch, when the record has the activation uid of that boot (`target` in
+`src/launches.rs`). Else it starts with none, and a read
 that shows the actor running gives it the boot of that read, by Substrate's
 activation uid. A read that shows a `CRASHED` or `REVERTING` actor makes it
 a revert. Each call names the version of its read. A read with no version,
@@ -920,7 +937,7 @@ test.
 | A member ends | The instance of each sandbox that it supervises, with its sessions and the files of its session directory. The connections of those sandboxes end | The actors, which run until the driver suspends them. The records. The instances of the other member | The watcher of each boot reads the pool once a second. An instance that failed, in two readings, or that no member hosts for 30 s, becomes the cause of the sandbox: the driver ends the launch, withdraws the route and suspends the actor, and the gateway shows Error. `stop`, then `start`, makes a new boot with a new instance. Whether the pool places an instance on the other member before that is OpenShell's rule, and the harness has no test of it |
 | A front ends | Each connection that it carried | The actors, the instances, the records, the connections of the other front | The relay makes a new connection for each new connection of `openshell-sandbox`, and the Service gives it to a front that is ready. Whether a sandbox goes on after the cut is OpenShell's rule for a lost boundary. When it does not, the row of a member that ends applies |
 | A worker pod is gone | The microVM and its memory. What the container wrote since the last stop | The snapshot of the last stop. The record | The actor is `CRASHED` and the gateway shows Error. A poll of the watch ends the launch and withdraws its route. `stop` reverts the actor, and `start` boots it on another worker (`gateway-test.sh`) |
-| `openshell-sandbox` ends in the actor | The workload, and then the instance of the sandbox in the pool | The actor, which runs until the driver suspends it. The record | The agent reports it. The driver writes the cause to the record, ends the launch, withdraws the route and suspends the actor, and the gateway shows Error. `stop`, then `start`, makes a new boot |
+| `openshell-sandbox` ends in the actor | The workload. The driver withdraws the route of the boot, so that its owner can stop the instance | The actor, which runs until the driver suspends it. The record | The agent reports it. The driver writes the cause to the record, ends the launch, withdraws the route and suspends the actor, and the gateway shows Error. `stop`, then `start`, makes a new boot |
 | A record of the driver is gone while its actor exists | The driver's name for the sandbox, the route of its boot and the hash of its certificate. The driver calls the route gone, so the front closes its connections | The actor. The gateway's own catalog | `start_sandbox` writes a new record and makes a new boot. The driver refuses `stop_sandbox` for a sandbox with no record. The driver does not withdraw the route of the lost record |
 | The Secret of the token is gone | The delivery of each later token to the members | The actors and the records | A write of the gateway fails with the text that the Secret does not exist, and goes again each 5 s. Create the Secret empty |
 | The CA of the agents ends | Each client certificate that it signed ends with it: the front refuses each new connection of a relay with such a certificate | The actors | A new CA in the trust of the front and in the driver's file, and a `stop` and a `start` of each sandbox of the old CA. The driver refuses a create and a start from 24 h before the end |
@@ -955,8 +972,8 @@ sequenceDiagram
 
 The watcher takes the turn of the actor and reads the instance one more
 time before it writes (`src/verdict.rs`). One write retires the launch and
-keeps the cause. Then the driver withdraws the route, so the pool stops the
-instance, and sends the event. It suspends the actor of a boot that the
+keeps the cause. Then the driver withdraws the route, so that its owner can
+stop the instance, and sends the event. It suspends the actor of a boot that the
 record names by Substrate's activation uid: a `GetActor`, then
 `SuspendActor` with synchronous durability, the uid and the version of
 that read. After `Aborted` it reads and sends one more time. A read that
@@ -977,9 +994,11 @@ the event `NoChild`, and a task suspends the actor with the turn of the
 actor, by the rules of the paragraph before. The agent gets 200 only when
 the record has the cause. A report of the boot whose cause the record has
 gets 200 and changes nothing. A report for a launch that is `stopping`
-gets 503, and the agent sends it again 1 s later. Each other report that
-comes while no start of the actor is under way gets 404, and the driver
-keeps no cause for it.
+gets 503, and so does a report whose cause the driver cannot write: the
+agent sends it again 1 s later. A report with the token of another actor
+of the name gets 403. A report that is of no start under way and of no
+boot that runs gets 404, and so does a report for a name that has no
+sandbox. The driver keeps no cause for these.
 
 The record names the call that the driver owes for a cause (`owes`). It is
 a suspend for a boot whose instance failed, and for a boot whose agent
@@ -1038,7 +1057,7 @@ NetworkPolicy.
 |---|---|---|---|
 | `no-ingress` | `openshell-supervisor` | each pod | no ingress, but for what the two ingress policies below allow |
 | `no-egress` | `openshell-supervisor` | each pod | no egress, but for what the two egress policies below allow |
-| `supervisor-egress` | `openshell-supervisor` | the members | egress to the DNS of the cluster, to the gateway pod on the gateway's port, to the model endpoint of the harness (pods `app: ollama` of the atespace, port 11434), and by TCP to each address outside IANA's special-purpose IPv4 ranges. No address of the cluster, of a node or of a private network is left |
+| `supervisor-egress` | `openshell-supervisor` | the members | egress to the DNS of the cluster, to the gateway pod on the gateway's port, to the model endpoint of the harness (pods `app: ollama` of the atespace, port 11434), and by TCP to each address outside IANA's special-purpose IPv4 ranges. No other address of the cluster, of a node or of a private network is left |
 | `front-egress` | `openshell-supervisor` | the front | egress to the DNS of the cluster, to the gateway pod on the port of the API for the front, and to the members on port 5500 |
 | `front-from-egress` | `openshell-supervisor` | the front | ingress from the pods `app: atenet-egress` of `ate-system`, on port 8443 |
 | `supervisor-from-front` | `openshell-supervisor` | the members | ingress from the front, on port 5500 |
@@ -1082,20 +1101,32 @@ What it can reach:
 
 - The hosts that the policy of its sandbox allows, from the binaries that
   the policy names, when `supervisor-egress` also lets a member dial them.
+- The gateway, when the policy of its sandbox names the host and the port
+  of the gateway. The text after the table says why.
 - Loopback inside its sandbox.
+
+Two limits hold two kinds of connection. A connection that a process of
+the actor makes itself passes Substrate's egress, and the `EgressPolicy`
+of the actor holds it: two rules, for the endpoint of the agents and for
+the front. A connection of the workload is of another kind. OpenShell
+decides it by the policy of the sandbox, and a member then makes it from
+its own Pod. There `supervisor-egress` decides what the member can dial:
+the DNS of the cluster, the gateway on its port, the model endpoint of the
+harness, and by TCP each address outside its excepted blocks.
 
 What it cannot reach, and what holds it back:
 
 | Target | What holds it back |
 |---|---|
 | A host that its policy does not allow | OpenShell: the sandbox brokers each `connect(2)`, and its supervisor refuses it |
-| An address of the cluster, of a node or of a private network, also when a policy allows it | `supervisor-egress`: a member cannot dial it. The model endpoint of the harness is the one exception |
+| An address of the cluster, of a node or of a private network that `supervisor-egress` does not name, also when the policy of the sandbox allows it | `supervisor-egress`: a member cannot dial it. The rule names the DNS of the cluster, the gateway on its port and the model endpoint of the harness, and a member can dial those |
 | The key of the agent, which seals a question to the driver | It is in the environment of the agent, which is not dumpable, so the workload cannot read it through `/proc`. The agent does not give it to its child |
 | The TLS key of the relay | It is in the memory of the agent only |
 | The bootstrap files of its sandbox | They are in a directory of mode 0700, and OpenShell's Landlock rules keep the workload out of it. `openshell-sandbox` unlinks its bootstrap after it read it. The agent and the workload have the same uid, so this rests on Landlock ([shortcomings.md](shortcomings.md), Security) |
 | The route of another sandbox | The front gets a member for a route only with the client certificate that the driver signed for the boot of that route. Another certificate gets `403` |
 | A member, by its address | The front gives a relay no member address. `supervisor-from-front` lets the front only reach the runtime port. The `EgressPolicy` of the actor has no rule for a member |
-| The gateway and the Kubernetes API | The `EgressPolicy` of the actor has two rules, and neither names them. A member and the front have no ServiceAccount token |
+| The gateway and the Kubernetes API, by a connection of the actor itself | The `EgressPolicy` of the actor has two rules, and neither names them |
+| The Kubernetes API, through a member | `supervisor-egress` has no rule for the API, so a member cannot dial it at an address in the excepted blocks ([shortcomings.md](shortcomings.md), Security 13). A member and the front have no ServiceAccount token |
 | The driver's API for the front | It asks for a client certificate of the front, and the actor has no egress rule for it |
 | The launch of another actor | The driver answers a question only when its box and its actor JWT name the same actor, and seals the answer for that actor |
 
@@ -1103,6 +1134,18 @@ The relay takes each connection from the actor's own address. So a process
 of the actor that is outside OpenShell's isolation can use the relay, and
 the relay shows the client certificate of the boot for it. With the route
 of the boot it reaches the member of its own route, and no other.
+
+The gateway is not in this table. `supervisor-egress` lets a member dial
+the gateway on its port, because a member has its session there, and the
+NetworkPolicy of the gateway takes that port from each member. OpenShell
+allows a private address for a host that the policy of a sandbox names
+exactly, and the port of the gateway is not one of the ports that it
+blocks. So a sandbox policy that names the host and the port of the
+gateway lets the workload reach the gateway through a member. The gateway
+of the harness asks a user for no authentication. So the harness is for
+sandbox policies that the operator trusts
+([shortcomings.md](shortcomings.md), Security 14). This is from the code.
+No test probes it.
 
 One limit is not in this table. A member supervises many sandboxes in one
 process, so it is one trust domain for all of them
