@@ -826,7 +826,7 @@ pub(crate) mod testing {
 pub(crate) mod tests {
     use std::net::UdpSocket;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc::{Receiver, channel};
+    use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
     use rcgen::{CertificateParams, Issuer, KeyPair};
     use rustls::server::WebPkiClientVerifier;
@@ -1384,14 +1384,33 @@ pub(crate) mod tests {
     #[test]
     fn a_front_that_does_not_listen_closes_the_connection_of_the_runtime() {
         let world = World::new();
-        let port = TcpListener::bind((LOCAL, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let (relay, said, _) = world.relay(port, LOCAL);
+        // With the kernel's defaults, a bind of port 0 on loopback does not
+        // get this port while the accepted connection is open.
+        let listener = TcpListener::bind((LOCAL, 0)).unwrap();
+        let silent = listener.local_addr().unwrap();
+        let _near = TcpStream::connect(silent).unwrap();
+        let _far = listener.accept().unwrap();
+        drop(listener);
+        // A process that another test starts has the listener until its exec.
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "a listener stays on {silent}");
+            match TcpStream::connect_timeout(&silent, left) {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused => break,
+                // The listener can go in the middle of a connect.
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+                Err(e) => panic!("the connect to {silent}: {e}"),
+            }
+        }
+        let (relay, said, _) = world.relay(silent.port(), LOCAL);
         let mut runtime = TcpStream::connect(relay.address()).unwrap();
-        assert!(matches!(runtime.read(&mut [0]), Ok(0) | Err(_)));
+        runtime.set_read_timeout(Some(LIMIT)).unwrap();
+        // A signal ends a read that has a limit: `read_exact` reads again.
+        let end = runtime.read_exact(&mut [0]).unwrap_err().kind();
+        let closed = matches!(end, ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset);
+        assert!(closed, "{end:?}");
         let lines = lines_to(&said, "upstream failed");
         let [failed] = &lines[..] else {
             panic!("{lines:?}");
@@ -1401,15 +1420,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn nothing_accepts_after_the_relay_goes() {
+    fn the_thread_of_the_listener_ends_with_the_relay() {
         let world = World::new();
-        let (port, _) = front(&world.front, end);
-        let (relay, _said, _) = world.relay(port, LOCAL);
-        let address = relay.address();
-        TcpStream::connect(address).unwrap();
+        // The relay refuses the test, so no connection has a thread: the
+        // thread of the listener has the only sender of the lines.
+        let (relay, said, _) = world.relay(443, Ipv4Addr::new(169, 254, 17, 2));
+        TcpStream::connect(relay.address()).unwrap();
+        let lines = lines_to(&said, "refused");
+        assert_eq!(lines, ["relay: c1 refused peer 127.0.0.1"]);
+        assert_eq!(said.try_recv(), Err(TryRecvError::Empty));
         drop(relay);
-        let refused = TcpStream::connect(address).unwrap_err();
-        assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
+        // The listener goes with the thread that has it.
+        assert_eq!(said.try_recv(), Err(TryRecvError::Disconnected));
     }
 
     #[test]
