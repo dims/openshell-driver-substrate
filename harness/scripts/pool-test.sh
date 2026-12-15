@@ -2,12 +2,18 @@
 # Sandboxes on a pool with no free worker, in three parts. The create race:
 # ROUNDS times, two more creates than the pool has workers at the same time.
 # One sandbox for each worker must reach Ready, and each other create must
-# fail with Substrate's no-room text. A start that waits for room: a stopped sandbox starts
-# while each worker runs a sandbox, and gets the worker of a sandbox that is
-# deleted FREE_AFTER seconds later. A start that finds no room: it fails
-# after two minutes with Substrate's text, the time and the count. Needs
-# gateway-up.sh, examples/helpdesk/build.sh, and a pool that runs no sandbox.
-# The last line printed is POOL_TEST_EXIT=<rc>.
+# fail with Substrate's no-room text and leave no actor and no record of the
+# driver: while the sandboxes of a round run, the driver has a record of
+# each, with a route of its own that it calls live, and no other record, and
+# the atespace has their actors and no other. The gateway can still have the
+# sandbox of a refused create in Deleting, and the test does not look at
+# which member of the pool has a route. A start that waits for room: a
+# stopped sandbox starts while each worker runs a sandbox, and gets the
+# worker of a sandbox that is deleted FREE_AFTER seconds later. A start that
+# finds no room: it fails after two minutes with Substrate's text, the time
+# and the count. The driver has no record after the last delete. Needs
+# gateway-up.sh, examples/helpdesk/build.sh, and a pool that runs no
+# sandbox. The last line printed is POOL_TEST_EXIT=<rc>.
 #
 #   harness/scripts/pool-test.sh
 #
@@ -26,19 +32,13 @@ ROUNDS=${ROUNDS:-3}
 FREE_AFTER=${FREE_AFTER:-20}
 export PATH=$WORK/bin:$PATH
 TMP=$(mktemp -d)
-rc=1 PF='' W=0
+rc=1 PF='' DRIVER_PF='' W=0
 # shellcheck source=harness/scripts/gateway-lib.sh
 . "$REPO/harness/scripts/gateway-lib.sh"
 
 create() {  # name: a sandbox of the helpdesk image
   os sandbox create --name "$1" --from "$SANDBOX_IMAGE" --policy "$TMP/policy.yaml" --detach \
     -- python3 /opt/helpdesk/agent.py </dev/null
-}
-actors() { kubectl-ate get actors -a "$ATESPACE" -o json | jq '[.actors[]?] | length'; }
-wait_no_actor() {  # seconds: the gateway deletes an actor after its answer
-  local i
-  for ((i = 0; i < $1; i++)); do [ "$(actors)" = 0 ] && return 0; sleep 1; done
-  return 1
 }
 driver_log() { kubectl -n "$ATESPACE" logs deploy/openshell-gateway --since-time="$1" 2>/dev/null; }
 diagnose() {
@@ -51,12 +51,13 @@ diagnose() {
 finish() {
   [ "$rc" -eq 0 ] || diagnose
   [ -z "$PF" ] || kill "$PF" 2>/dev/null
+  [ -z "$DRIVER_PF" ] || kill "$DRIVER_PF" 2>/dev/null
   rm -rf "$TMP"
   echo "POOL_TEST_EXIT=$rc"
 }
 trap finish EXIT
 
-for t in kubectl kubectl-ate openshell jq; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
+for t in kubectl kubectl-ate openshell jq curl; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
 [ -f "$REPO/out/helpdesk.env" ] || fail "no out/helpdesk.env: run examples/helpdesk/build.sh"
 # shellcheck source=/dev/null  # SANDBOX_IMAGE
 . "$REPO/out/helpdesk.env"
@@ -66,7 +67,8 @@ step "port-forward"; port_forward
 step "the pool"
 W=$(kubectl -n "$ATESPACE" get workerpool "$POOL" -o jsonpath='{.spec.replicas}') || fail "no WorkerPool $POOL in $ATESPACE"
 [[ $W =~ ^[1-9][0-9]*$ ]] || fail "the WorkerPool $POOL has replicas '$W'"
-[ "$(actors)" = 0 ] || fail "the atespace has an actor: the pool must run no sandbox"
+names=$(actor_names) || fail "no list of the actors"
+[ "$names" = '[]' ] || fail "the atespace has an actor: the pool must run no sandbox"
 echo "$W workers, no sandbox"
 
 K=$((W + 2))
@@ -81,12 +83,42 @@ for ((r = 1; r <= ROUNDS; r++)); do
     if wait "${pids[n]}"; then
       made+=("race-$r-$n")
       wait_phase "race-$r-$n" Ready 180 || faults=$((faults + 1))
-    elif ! flat < "$TMP/create-$n.out" | grep -q 'no worker has room for the actor'; then
+    # The gateway adds one of these to the text of a create when its cleanup did not end.
+    elif ! flat < "$TMP/create-$n.out" | grep 'no worker has room for the actor' |
+        grep -q -v -e 'cleanup after failed create' -e 'failed-create cleanup worker failed'; then
       faults=$((faults + 1))
       echo "race-$r-$n: $(flat < "$TMP/create-$n.out" | cut -c1-400)"
     fi
   done
   [ "${#made[@]}" -eq "$W" ] || { faults=$((faults + 1)); echo "round $r: ${#made[@]} sandboxes on $W workers"; }
+  # While the sandboxes of the round run, the driver has a record of each and
+  # no other, and the atespace has the actor of each and no other: a create
+  # that was refused left no record and no actor. The driver calls the route
+  # of each live, and no two have the same route.
+  ids=()
+  for name in "${made[@]}"; do
+    id=$(sandbox_id "$name" Ready) || fail "no id of $name in Ready"
+    ids+=("$id")
+  done
+  want=$(jq -c -n '$ARGS.positional | sort' --args "${ids[@]}")
+  for ((i = 0; i < 30; i++)); do
+    kept=$(records) || fail "no list of the records of the driver"
+    names=$(actor_names) || fail "no list of the actors"
+    [ "$(jq -c sort <<<"$kept")" = "$want" ] && [ "$(jq -c sort <<<"$names")" = "$want" ] && break
+    sleep 1
+  done
+  if [ "$i" -lt 30 ]; then
+    echo "round $r: the records and the actors are the ${#made[@]} sandboxes at look $((i + 1))"
+    routes=' '
+    for id in "${ids[@]}"; do
+      if ! live_route "$id"; then faults=$((faults + 1))
+      elif [[ $routes == *" $route "* ]]; then faults=$((faults + 1)); echo "$id has the route $route of another sandbox of the round"
+      else routes+="$route "; echo "$id has the route $route: $(jq -c --arg r "$route" '.[$r]' <<<"$terms")"; fi
+    done
+  else
+    faults=$((faults + 1))
+    echo "round $r: the sandboxes $want, the records $kept, the actors $names"
+  fi
   # A resume that lost a claim and went again is a line of the driver log.
   lost=$((lost + $(driver_log "$since" | grep -c 'lost the claim of a worker')))
   for name in "${made[@]}"; do os sandbox delete "$name" >/dev/null 2>&1; done
@@ -133,5 +165,6 @@ step "delete"
 os sandbox delete held || fail "delete held"
 for ((n = 1; n <= W; n++)); do os sandbox delete "fill-$n" || fail "delete fill-$n"; done
 wait_no_actor 120 || fail "an actor stays after the delete"
+wait_no_record 60 || fail "the records of the driver after the delete"
 kubectl-ate get workers 2>/dev/null
 rc=0

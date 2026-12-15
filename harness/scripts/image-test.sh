@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Four images that differ from the helpdesk image, each built on it. owned:
 # each directory belongs to uid 1000, as after a tool gave a root image to
-# another user. Its sandbox must reach Ready and run as uid 1000. workdir: the
-# image has a WORKDIR. Its workload must work there. rootdir: the WORKDIR
-# belongs to root. Its sandbox must show Error with OpenShell's reason
-# WorkspaceValidationFailed, or its create must fail with OpenShell's text
-# for it. broken: a file is at
-# /sandbox, so the root phase of the agent fails. Its create must fail with
-# the agent's text in less than a minute, and leave no actor. Needs
-# gateway-up.sh, examples/helpdesk/build.sh, docker, go and one free worker.
-# The last line printed is IMAGE_TEST_EXIT=<rc>.
+# another user. Its sandbox must reach Ready and run as uid 1000. workdir:
+# the image has a WORKDIR. Its workload must work there. rootdir: the
+# WORKDIR belongs to root. Its sandbox must show Error with OpenShell's
+# reason WorkspaceValidationFailed, or its create must fail with OpenShell's
+# text for it. broken: a file is at /sandbox, so the root phase of the agent
+# fails. Its create must fail with the agent's text in less than a minute,
+# and leave no actor and no record of the driver. At the end the atespace
+# has no actor and the driver has no record. Needs gateway-up.sh,
+# examples/helpdesk/build.sh, docker, go and one free worker. The last line
+# printed is IMAGE_TEST_EXIT=<rc>.
 #
 #   harness/scripts/image-test.sh
 #
@@ -40,12 +41,6 @@ create() {  # name image
   os sandbox create --name "$1" --from "$2" --policy "$TMP/policy.yaml" --detach \
     -- python3 /opt/helpdesk/agent.py </dev/null
 }
-actors() { kubectl-ate get actors -a "$ATESPACE" -o json | jq '[.actors[]?] | length'; }
-wait_no_actor() {  # seconds: the gateway deletes an actor after its answer
-  local i
-  for ((i = 0; i < $1; i++)); do [ "$(actors)" = 0 ] && return 0; sleep 1; done
-  return 1
-}
 diagnose() {
   echo "#### diagnostics"
   os sandbox list
@@ -73,7 +68,8 @@ for t in kubectl kubectl-ate openshell jq docker; do command -v "$t" >/dev/null 
 "$REPO/harness/scripts/render.sh" "$REPO/examples/helpdesk/data.yaml.tmpl" > "$TMP/policy.yaml"
 
 step "port-forward"; port_forward
-[ "$(actors)" = 0 ] || fail "the atespace has an actor"
+names=$(actor_names) || fail "no list of the actors"
+[ "$names" = '[]' ] || fail "the atespace has an actor"
 
 step "the four images"
 owned=$(build owned <<'EOF'
@@ -146,12 +142,19 @@ echo "the create failed after $took s"
 grep -q 'the root phase: /sandbox is not a directory' <<<"$out" || fail "the failure does not name the reason of the agent"
 [ "$took" -lt 60 ] || fail "the create failed after $took s: the report did not end the start"
 wait_no_actor 120 || fail "an actor stays after the failed create"
+wait_no_record 60 || fail "the records of the driver after the failed create"
 for ((i = 0; i < 60; i++)); do  # the gateway deletes the sandbox of a failed create itself
-  os sandbox list | grep -q -e '^owned ' -e '^workdir ' -e '^rootdir ' -e '^broken ' || break
+  now=$(sandboxes) || fail "no list of the sandboxes of the gateway"
+  left=$(jq -c '[.[].name | select(IN("owned", "workdir", "rootdir", "broken"))]' <<<"$now")
+  [ "$left" = '[]' ] && break
   sleep 1
 done
 os sandbox list
-[ "$i" -lt 60 ] || fail "a sandbox stays in the list of the gateway"
+[ "$i" -lt 60 ] || fail "these stay in the list of the gateway: $left"
 echo "the list is free of each after $i s"
+names=$(actor_names) || fail "no list of the actors"
+kept=$(records) || fail "no list of the records of the driver"
+[ "$names$kept" = '[][]' ] || fail "at the end the atespace has the actors $names and the driver has the records $kept"
+echo "no actor and no record of the driver at the end"
 kubectl-ate get workers 2>/dev/null
 rc=0

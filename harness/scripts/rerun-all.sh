@@ -57,4 +57,7 @@ run soak "^SOAK_PASS $SOAK_RUNS of $SOAK_RUNS;" "$REPO/harness/scripts/soak.sh" 
 if [ -n "$model" ]; then
   run model-up ' serves ' "$REPO/examples/helpdesk/model-up.sh"
   run gateway-test-model '^GATEWAY_TEST_EXIT=0$' env WITH_MODEL=1 "$REPO/harness/scripts/gateway-test.sh"
+  # Only a run with the model prints this line.
+  grep -q '^GATEWAY_TEST_MODEL ' "$LOGS/gateway-test-model.log" ||
+    { echo "no '^GATEWAY_TEST_MODEL ' in $LOGS/gateway-test-model.log" >&2; exit 1; }
 fi
