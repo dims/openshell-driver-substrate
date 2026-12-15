@@ -197,7 +197,17 @@ needs a change upstream and what to fix first here.
    of a cause the driver withdraws the route and suspends the actor. It
    owes that
    suspend only for a boot that the record names by Substrate's activation
-   uid. The actor of another boot holds its worker until that `stop`. A
+   uid. The actor of another boot holds its worker until that `stop`.
+   OpenShell at the pin removes the owner record of a withdrawn route
+   when the generation of its sandbox ended: the sandbox is gone, is
+   Stopped or Deleting, or has another generation. A sandbox in Error has
+   not ended its generation. For it a gateway removes the owner record
+   when its pool has seen the route with no assignment for at least 2
+   minutes (`WITHDRAWN_OWNER_RETENTION` in
+   `crates/openshell-server/src/supervisor_pool.rs`). That time is in
+   the memory of the gateway process: a restart of the gateway starts
+   it again. The route counts against the instance limit of its member
+   until that record goes. A
    report that comes before the end of a start fails that start (item 6).
    The cause is in the record and stays through a restart of the driver.
    An agent gets 200 for its report only when the record has the cause. A
@@ -217,8 +227,9 @@ needs a change upstream and what to fix first here.
    of the boot that the resume of that start made, and of no other boot of
    the actor: after that revert the actor is `SUSPENDED` at its last
    external snapshot and holds no worker, and the next `start` boots it.
-   When `ResumeActor` fails after a report, the error of that call carries
-   the report, and the driver sends no revert. After a
+   When `ResumeActor` fails, the driver sends no revert, and the error
+   of that call names the report when the driver has it at its check
+   after the failed resume. After a
    `create` that fails so, the gateway deletes the sandbox
    (`harness/scripts/image-test.sh`). What it shows after a `start` that
    fails so is not tested. The record has the revert as a call that the
@@ -307,10 +318,12 @@ needs a change upstream and what to fix first here.
     launch of this start` (`src/driver.rs`).
 13. **The verdict for a lost supervisor takes time, and has no time
     limit.** The watcher of a boot reads the pool once a second
-    (`src/verdict.rs`). An instance that failed needs two equal readings,
-    and one more with the turn of the actor. An
-    instance that no member hosts needs 30 s of such readings. A reading
-    that says neither starts both counts again, so the watcher has no last
+    (`src/verdict.rs`). An instance that failed needs two equal readings.
+    An instance that the watcher reads as absent needs 30 s of such
+    readings without a break. Each needs one more reading, with the turn
+    of the actor, that says the same. A reading that says neither starts
+    both counts again, and a route with no owner in the pool gives such a
+    reading. So the watcher has no last
     time: while the pool gives such readings, the driver reports the
     sandbox as Ready, and an `exec` can fail. After a verdict the user
     must `stop` and `start` the sandbox (item 5). A call that the driver
@@ -470,11 +483,16 @@ needs a change upstream and what to fix first here.
    one before it in the record, and the driver withdraws the old route
    after that write (`launch` in `src/launches.rs`). The instance of the
    old boot then stays in its member until the pool ends it.
-9. **Two cases of an actor that no sandbox names stay open, and the driver
+9. **An actor that no sandbox names can stay, and the driver
    assumes that it is the only writer of its names.**
    The record names the uid of the actor that a `CreateActor` of the
-   sandbox made last (`Registry::bind`): the gateway creates a sandbox
-   again with the same id after a start that got `NotFound`.
+   sandbox made (`Registry::bind`), and a create sends `CreateActor` only
+   for a record that names no actor. The gateway can send a create
+   with the same id when it recovers from a provisioning timeout, after
+   its start of the sandbox got `NotFound`. For a
+   record that names an actor, that create reads the name first. When the
+   actor is gone, it ends the launch of the record and makes the record
+   one of no actor (`Registry::unbind`).
    When the record names a uid, `delete_sandbox` names that uid.
    Substrate then answers `Aborted` for
    a later actor of the name and removes none (`src/driver.rs`,
@@ -483,32 +501,47 @@ needs a change upstream and what to fix first here.
    does not prove a later actor. When the record names no uid, a
    delete reads the name and names the uid of that read. Each retry of
    that delete reads the name again, so a retry can remove the actor that
-   the name has then, also a later one of an `oshs-` template. That needs a
-   second writer of the names of the driver's sandboxes, which the driver
-   does not support. Substrate's `CreateActorEgressPolicy` takes no uid of
+   the name has then, also a later one of an `oshs-` template. With one
+   writer that actor is of a `CreateActor` of the sandbox. With a second
+   writer of the names of the driver's sandboxes, which the driver does
+   not support, it can be an actor of that writer. Substrate's
+   `CreateActorEgressPolicy` takes no uid of
    the actor as a precondition either: an actor that takes the place of
    the one of a create, between the read of that create and its policy
-   write, gets the policy. Two cases are left with one writer. In the
-   first, a `CreateActor` gives the driver no answer, and
+   write, gets the policy. With one writer, a `CreateActor` that gives
+   the driver no answer, and that Substrate runs late, can leave such
+   an actor. In one case
    Substrate makes the actor after the read of a delete of the sandbox.
    The delete found no actor and removed the record. The actor is
    `SUSPENDED`, has an `oshs-` template and has no sandbox. The watch
    reports it under its name, as a new sandbox and again when its actor
    changes, and a delete of that name through
    the driver removes it. What the gateway does with such a sandbox is not
-   tested. In the second, a record names an actor that is gone, and the
-   name has a later actor. One writer reaches it with two answers that do
-   not come. A delete removes the actor of the record, and its answer
-   does not come. The gateway creates the sandbox again, Substrate makes
-   the new actor, and the answer of that `CreateActor` does not come
-   either. Then a delete names the uid of the
-   record and fails each time with Substrate's `Aborted`.
-   A stop and a start fail with `FailedPrecondition`: each compares the
+   tested. Two calls of the driver whose answers do not come leave a
+   record that names no actor. The `DeleteActor` of a `delete_sandbox`
+   removes the actor of the record, and its answer does not come. Then a
+   `create_sandbox` with the same id finds that actor gone and makes the
+   record one of no actor. Its `CreateActor` makes the new actor, and the
+   answer of that call does not come either. The next create gets
+   `AlreadyExists` from `CreateActor` and fails with `FailedPrecondition`
+   (`the actor <name> exists, and no create of the sandbox got it from
+   Substrate: delete the sandbox and create it again`). The delete of the
+   sandbox reads the name, removes the new actor by the uid of that read,
+   and removes the record. A record can also name one actor while the
+   name has a later one. A second writer gives that. One writer gives
+   it in a second case of a late `CreateActor`: the call gets no
+   answer, the next create makes an actor and the record names it, a
+   `DeleteActor` removes that actor and its answer does not come, and
+   only then Substrate makes the actor of the first call.
+   A stop and a start then fail with `FailedPrecondition`: each compares the
    uid that the record keeps with the uid of its first read (`the sandbox
    of <name> is of the actor with the uid <kept>, and the name has the
    actor with the uid <uid>`), retires the launch of the record and sends
-   no call to the later actor. A create gets `AlreadyExists` from
-   `CreateActor` and fails, with `AlreadyExists` for a
+   no call to the later actor. When the registry cannot write, the launch
+   is `retired` in the memory of the process, and the file can still
+   show the old launch until the next write. A create reads the name,
+   sends no `CreateActor`, ends the launch of the record in the same way
+   and fails, with `AlreadyExists` for a
    later actor of another template, and with `FailedPrecondition` for one
    of the same template. An operator deletes the
    later actor in Substrate by its name, and the delete of the sandbox
@@ -593,7 +626,8 @@ needs a change upstream and what to fix first here.
    `404`, and nothing changes. It can
    send a false report. One that names the generation of the boot that
    runs ends that boot: the driver shows the sandbox as Error, withdraws
-   the route and suspends the actor. One that is of a start under way
+   the route and suspends the actor by the rule of Lifecycle 5. One that
+   is of a start under way
    fails the start, and after a `ResumeActor` that returned Ok the driver
    owes the revert of the boot of that start. With
    a question key of mixed order it learns a few bits of the
@@ -769,9 +803,13 @@ needs a change upstream and what to fix first here.
     connection, and a member needs no ServiceAccount token for it. The
     gateway of the harness asks a user for no authentication (item 8). So
     the harness is for sandbox policies that the operator trusts. This is
-    from the code of the harness and of OpenShell at the pin. No test
-    probes it, and what a workload can do at the gateway over that
-    connection was not tried. A probe of it is a next step.
+    from the code of the harness and of OpenShell at the pin. One probe
+    by hand on a kind cluster of the harness agreed: a workload with
+    such a policy finished a TLS handshake with the gateway, and one
+    without it got a refusal. The probe sent no request, so what a
+    workload can do at the gateway over that connection was not tried.
+    The harness has no test of it. A test with a request is a next
+    step.
 
 ## Harness and portability
 
@@ -836,8 +874,8 @@ needs a change upstream and what to fix first here.
    ends, each sandbox that it supervises loses its supervisor instance.
    Unless the pool places the instance on the other member, which is
    OpenShell's rule, the sandbox shows Error after the verdict of its
-   watcher (Lifecycle 13), the driver suspends its actor, and the sandbox
-   needs a `stop` and a `start`. When a front
+   watcher (Lifecycle 13), the driver suspends its actor by the rule of
+   Lifecycle 5, and the sandbox needs a `stop` and a `start`. When a front
    ends, each connection that it carried ends. The limits of a front are of
    one process, so two fronts take twice the opens of one. No test ends a
    member or a front.
@@ -957,5 +995,5 @@ needs a change upstream and what to fix first here.
    route that is owed a withdrawal (Lifecycle 14, State 8).
 4. Fault tests that interrupt each phase, race a stop with a start, and
    recreate an actor under the same name (Tests 3).
-5. A probe of what a workload reaches at the gateway through a member
+5. A test of what a workload can do at the gateway through a member
    (Security 14).
