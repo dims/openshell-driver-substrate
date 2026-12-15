@@ -42,8 +42,7 @@ fn refused_and_left(f: &Fixture, ended: Result<(), Status>, later: &Launched) {
     assert_eq!((err.code(), err.message()), (Code::Aborted, LAUNCH_CHANGED));
     assert_eq!(f.launch("s1"), *later);
     assert!(!f.pooled.withdrawn(&later.route));
-    let report = f.tickets.failed("s1", &later.actor_uid);
-    assert_eq!(report.as_deref(), Some(CHILD_ENDED));
+    assert_eq!(cause_text(f).as_deref(), Some(CHILD_ENDED));
 }
 
 #[tokio::test]

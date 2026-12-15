@@ -41,7 +41,7 @@ use crate::jwt::{self, ActorJwtVerifier};
 use crate::launches::Launches;
 use crate::plan::Launch;
 use crate::registry::Registry;
-use crate::tickets::{self, Answer, Outcome, Reported, Tickets};
+use crate::tickets::{self, Answer, Cause, Outcome, Reported, Tickets};
 use crate::watch::{Notices, TEXT_LIMIT};
 use crate::{keys, leaf, plan};
 
@@ -205,6 +205,12 @@ const STOPPING: Refusal = (
     "the driver cannot take this report yet: send it again",
 );
 
+/// The agent says its report, or asks, again in 1 s.
+const UNKEPT: Refusal = (
+    StatusCode::SERVICE_UNAVAILABLE,
+    "the driver did not keep why the container has no child: send it again",
+);
+
 const NO_KEY: &str = "the question names no working directory or no key of a TLS client";
 const NO_WORKSPACE: &str = "the working directory of the container is no workspace";
 
@@ -293,13 +299,13 @@ impl Endpoint {
                 let keep = || self.keep_workdir(name, &workdir);
                 let tls_spki = tls_key.tls_spki();
                 let asked = self.tickets.ask(name, &uid, &workdir, &tls_spki, keep);
-                let mut outcome = match asked {
+                let (launch, mut outcome) = match asked {
                     Answer::First { launch, outcome } => {
                         let result = outcome.subscribe();
-                        self.boot(name, &uid, launch, workdir, tls_key, outcome);
-                        result
+                        self.boot(name, &uid, launch.clone(), workdir, tls_key, outcome);
+                        (launch, result)
                     }
-                    Answer::Known(outcome) => outcome,
+                    Answer::Known { launch, outcome } => (launch, outcome),
                     Answer::NoTicket => return Err(NO_START),
                     Answer::OtherActor => return Err(OTHER_ACTOR),
                     // The report is in the log already.
@@ -313,23 +319,32 @@ impl Endpoint {
                     }
                 };
                 let launched = tokio::time::timeout(HOLD, outcome.wait_for(Option::is_some)).await;
-                let manifest = match launched {
-                    Ok(Ok(launched)) => launched.clone(),
-                    _ => return Err(UNDER_WAY),
+                let launched = launched.map(|held| held.map(|launched| launched.clone()));
+                let Ok(Ok(Some(launched))) = launched else {
+                    return Err(UNDER_WAY);
                 };
-                match manifest {
-                    Some(Ok(manifest)) => {
+                let text = match launched {
+                    Ok(manifest) => {
                         tracing::info!(
                             actor = name,
                             generation = manifest.generation,
                             "manifest of a launch handed out"
                         );
-                        Ok(manifest.seal(&uid, &key, &self.key))
+                        return Ok(manifest.seal(&uid, &key, &self.key));
                     }
-                    // The report is in the log already.
-                    Some(Err(Reported::First | Reported::Known)) => {
+                    Err(text) => text,
+                };
+                // The launch gave no manifest: the report of its start.
+                // Each question keeps it for that launch, so one that
+                // comes after a write that failed keeps it then. The pool
+                // gets no other launch.
+                let kept = |cause: Cause<'_>, text: String| self.kept(name, &uid, cause, &text);
+                let keep = |text| self.tickets.launch_failed(name, &uid, &launch, text, kept);
+                match self.no_child(name, &text, false, keep) {
+                    Reported::First | Reported::Known => {
                         Err((StatusCode::CONFLICT, tickets::NO_CHILD))
                     }
+                    Reported::Unkept => Err(UNKEPT),
                     // The start of the launch ended, and the driver has no
                     // report: the agent asks again.
                     _ => Err(NO_START),
@@ -340,13 +355,14 @@ impl Endpoint {
             }) => {
                 let text = format!("the sandbox container: {text}");
                 let (tickets, about) = (&self.tickets, generation.as_deref());
-                let record = || self.registry.launch(name);
-                let keep = |text| tickets.report(name, &uid, about, text, record);
+                let kept = |cause: Cause<'_>, text: String| self.kept(name, &uid, cause, &text);
+                let keep = |text| tickets.report(name, &uid, about, text, kept);
                 // The wakeup probe of the agent gets its 200 after a 200
-                // here only.
+                // here only: the registry has the cause then.
                 match self.no_child(name, &text, false, keep) {
                     Reported::First | Reported::Known => Ok(Vec::new()),
                     Reported::Stopping => Err(STOPPING),
+                    Reported::Unkept => Err(UNKEPT),
                     Reported::NoBoot => Err(NO_BOOT),
                     Reported::OtherActor => Err(OTHER_ACTOR),
                 }
@@ -356,7 +372,8 @@ impl Endpoint {
             Err(err) => {
                 let text = format!("the agent's request: {err}");
                 self.no_child(name, &text, true, |text| {
-                    self.tickets.refused(name, &uid, text)
+                    let kept = |cause: Cause<'_>, text: String| self.kept(name, &uid, cause, &text);
+                    self.tickets.refused(name, &uid, text, kept)
                 });
                 Err((
                     StatusCode::BAD_REQUEST,
@@ -381,15 +398,23 @@ impl Endpoint {
         answer: &'static str,
     ) -> Refusal {
         let text = format!("the sandbox container: {why}");
+        let kept = |cause: Cause<'_>, text: String| self.kept(name, uid, cause, &text);
         let keep = |text| match of {
-            Some(launch) => self.tickets.launch_failed(name, uid, launch, text),
-            None => self.tickets.refused(name, uid, text),
+            Some(launch) => self.tickets.launch_failed(name, uid, launch, text, kept),
+            None => self.tickets.refused(name, uid, text, kept),
         };
         match self.no_child(name, &text, true, keep) {
             Reported::NoBoot => NO_START,
             Reported::OtherActor => OTHER_ACTOR,
+            Reported::Unkept => UNKEPT,
             _ => (StatusCode::CONFLICT, answer),
         }
+    }
+
+    /// `Launches::keep`: the registry has the cause that an agent of the
+    /// actor reports before the tickets and the answer to the agent do.
+    fn kept(&self, name: &str, uid: &str, cause: Cause<'_>, text: &str) -> Reported {
+        self.launches.keep(name, uid, cause, text)
     }
 
     /// The answer to a question whose key `leaf::spki_der` did not take.
@@ -408,9 +433,10 @@ impl Endpoint {
     }
 
     /// The launch of the boot of the actor `(name, uid)`, whose agent asked
-    /// first. A launch with no manifest is the report of its start, while
-    /// that start is under way. `outcome` gets the manifest, or what the
-    /// tickets did with that report.
+    /// first. `outcome` gets the manifest with the lock of the tickets
+    /// (`Launches::launch`). A launch with no manifest is the report of its
+    /// start, while that start is under way: `outcome` gets its text, and
+    /// each question that reads it keeps it.
     fn boot(
         self: &Arc<Self>,
         name: &str,
@@ -423,14 +449,13 @@ impl Endpoint {
         let (endpoint, name, uid) = (self.clone(), name.to_string(), uid.to_string());
         tokio::spawn(async move {
             let launches = &endpoint.launches;
-            let result = launches.launch(&name, &uid, &launch, &workdir, &key).await;
-            let result = result.map_err(|text| {
-                let tickets = &endpoint.tickets;
-                endpoint.no_child(&name, &text, false, |text| {
-                    tickets.launch_failed(&name, &uid, &launch, text)
-                })
-            });
-            outcome.send_replace(Some(result));
+            let publish = |manifest: &wire::Manifest| {
+                outcome.send_replace(Some(Ok(manifest.clone())));
+            };
+            let launched = launches.launch(&name, &uid, &launch, &workdir, &key, publish);
+            if let Err(text) = launched.await {
+                outcome.send_replace(Some(Err(text)));
+            }
         });
     }
 
@@ -451,10 +476,11 @@ impl Endpoint {
     }
 
     /// A container of the actor `name` has no child, and `text` says why.
-    /// `keep` gives it to the tickets. The watch loops get the first one
-    /// that the tickets keep for a start or for a boot.
+    /// `keep` gives it to the tickets, and the registry has it first. The
+    /// watch loops get the first one that the driver keeps for a start or
+    /// for a boot.
     ///
-    /// What the tickets do not keep is a warning, but for what an agent
+    /// What the driver does not keep is a warning, but for what an agent
     /// says again each second: a report during a stop of its boot, and a
     /// `question` that the driver refuses.
     fn no_child(
@@ -513,7 +539,7 @@ pub(crate) mod tests {
     use crate::launches::tests::{Pooled, pooled_with, running};
     use crate::leaf::tests::client_key;
     use crate::plan::tests::launch_of;
-    use crate::registry::LaunchState;
+    use crate::registry::{LaunchState, Launched};
     use crate::shape;
     use crate::tickets::Start;
     use crate::tickets::tests::manifest;
@@ -680,6 +706,13 @@ pub(crate) mod tests {
 
         /// A report of the agent of actor `ws/alice` about its child of
         /// `generation`.
+        /// Why the sandbox of the actor `u1` of `alice` failed, as the
+        /// registry has it.
+        fn cause(&self) -> Option<String> {
+            let view = self.registry.view("alice")?;
+            view.kept_cause("u1").map(|failed| failed.text.clone())
+        }
+
         async fn report_of(&self, generation: Option<&str>, text: &str) -> StatusCode {
             let request = Request::Failed {
                 generation: generation.map(str::to_string),
@@ -866,26 +899,98 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_question_of_the_boot_with_another_key_or_directory_is_refused() {
+    async fn a_question_that_the_driver_refuses_before_the_manifest_is_the_report_of_the_start() {
         let fixture = fixture().await;
-        let _start = fixture.start("g1");
-        let manifest = fixture.ask().await.unwrap();
+        // The keys of the IdP are there after it: the clock stops then.
+        fixture.ask().await.unwrap_err();
+        tokio::time::pause();
+        let delay = &fixture.pooled.placement.delay_ms;
+        delay.store(2_000, Ordering::Relaxed);
+        let start = fixture.start("g1");
+        // The first question waits for the launch of the boot.
+        let first = fixture.ask();
+        tokio::pin!(first);
+        let held = tokio::time::timeout(Duration::from_secs(1), &mut first).await;
+        assert!(held.is_err(), "{held:?}");
         let record = fixture.registry.launch("alice").unwrap();
+        assert_eq!(record.state, LaunchState::Launching);
 
         let other = client_key().1;
         assert_eq!(
             fixture.ask_with(Some("/app"), Some(&other)).await,
             refused(StatusCode::CONFLICT, tickets::OTHER_QUESTION)
         );
-        // The start fails with the reason.
-        assert_eq!(
-            fixture.tickets.failed("alice", "u1").unwrap(),
-            format!("the sandbox container: {}", tickets::OTHER_QUESTION)
-        );
-        // The launch of the boot is the one of the first question.
-        assert_eq!(fixture.registry.launch("alice"), Some(record));
+        // The start fails with the reason, which the registry has too. Its
+        // launch is over, and no manifest comes after the reason.
+        let reason = format!("the sandbox container: {}", tickets::OTHER_QUESTION);
+        assert_eq!(fixture.tickets.failed("alice", "u1"), Some(reason.clone()));
+        assert_eq!(fixture.cause(), Some(reason));
+        let over = Launched {
+            state: LaunchState::Retired,
+            ..record
+        };
+        assert_eq!(fixture.registry.launch("alice"), Some(over.clone()));
+        assert!(fixture.pooled.withdrawn(&over.route));
+        let no_child = refused(StatusCode::CONFLICT, tickets::NO_CHILD);
+        assert_eq!(first.await, no_child);
+        assert!(!start.taken());
+        assert_eq!(fixture.ask().await, no_child);
+        assert_eq!(fixture.registry.launch("alice"), Some(over));
+    }
+
+    #[tokio::test]
+    async fn a_question_that_the_driver_refuses_after_the_manifest_changes_nothing() {
+        let fixture = fixture().await;
+        let mut notices = fixture.notices.subscribe();
+        let start = fixture.start("g1");
+        let manifest = fixture.ask().await.unwrap();
         assert_eq!(manifest.relay.listen, crate::layout::CONTROL_ADDRESS);
-        // No question gets a manifest of a start with a report.
+        let record = fixture.registry.launch("alice").unwrap();
+        let no_start = refused(StatusCode::NOT_FOUND, "no start of the actor is under way");
+        let token = fixture.idp.token(&claims());
+
+        // Another key, another directory, a question that the driver
+        // refuses before it asks for the ticket, and a box that holds no
+        // request of this version.
+        let other = client_key().1;
+        for (workdir, tls_spki) in [
+            (Some("/app"), Some(other.as_str())),
+            (Some("/srv"), Some(fixture.spki.as_str())),
+            (None, Some(fixture.spki.as_str())),
+            (Some("/app"), Some("")),
+        ] {
+            let answered = fixture.ask_with(workdir, tls_spki).await;
+            assert_eq!(answered, no_start, "{workdir:?} {tls_spki:?}");
+        }
+        let sandbox = container_key(&fixture.key);
+        let no_request = manifest.seal("u1", &fixture.key.public(), &sandbox);
+        assert_eq!(
+            fixture.post(Some(&token), no_request).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        // No cause, and the boot is as it was. The same question gets the
+        // manifest again.
+        assert_eq!(fixture.tickets.failed("alice", "u1"), None);
+        assert_eq!(fixture.cause(), None);
+        assert_eq!(fixture.registry.launch("alice"), Some(record.clone()));
+        assert!(!fixture.pooled.withdrawn(&record.route));
+        assert!(notices.try_recv().is_err());
+        assert_eq!(fixture.ask().await, Ok(manifest.clone()));
+        assert!(start.taken());
+
+        // A report that names the generation of the manifest is the cause
+        // of the start still.
+        let about = Some(manifest.generation.as_str());
+        assert_eq!(
+            fixture.report_of(about, "the child ended").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            fixture.cause().unwrap(),
+            "the sandbox container: the child ended"
+        );
+        assert_eq!(fixture.pooled.state("alice"), LaunchState::Retired);
+        assert!(fixture.pooled.withdrawn(&record.route));
         assert_eq!(
             fixture.ask().await,
             refused(StatusCode::CONFLICT, tickets::NO_CHILD)
@@ -1046,6 +1151,43 @@ pub(crate) mod tests {
         assert!(fixture.pooled.withdrawn(&record.route));
     }
 
+    #[tokio::test]
+    async fn a_launch_with_no_manifest_is_the_report_of_each_question_until_the_registry_has_it() {
+        let fixture = fixture().await;
+        let mut notices = fixture.notices.subscribe();
+        let start = fixture.start("g1");
+        let placement = &fixture.pooled.placement;
+        *placement.refuse.lock().unwrap() = Some("no member has room".to_string());
+        // The registry has the launch, and writes no record of alice from
+        // then on.
+        let blocked = fixture._dir.path().join("alice.json.tmp");
+        *placement.hook.lock().unwrap() = Some(Box::new({
+            let blocked = blocked.clone();
+            move || std::fs::create_dir(&blocked).unwrap()
+        }));
+        let unkept = refused(StatusCode::SERVICE_UNAVAILABLE, UNKEPT.1);
+        assert_eq!(fixture.ask().await, unkept);
+        assert_eq!(fixture.ask().await, unkept);
+        assert_eq!(fixture.tickets.failed("alice", "u1"), None);
+        assert_eq!(fixture.cause(), None);
+        assert!(notices.try_recv().is_err());
+
+        // The same question keeps the cause of that launch. The pool, which
+        // refuses one launch only, gets no other one.
+        std::fs::remove_dir(&blocked).unwrap();
+        let over = refused(StatusCode::CONFLICT, tickets::NO_CHILD);
+        assert_eq!(fixture.ask().await, over);
+        let text = "the supervisor pool did not take the sandbox: no member has room";
+        assert_eq!(fixture.tickets.failed("alice", "u1").unwrap(), text);
+        assert_eq!(fixture.cause().unwrap(), text);
+        assert!(matches!(notices.try_recv(), Ok(Notice::Platform(_))));
+        assert!(!start.taken());
+        let record = fixture.registry.launch("alice").unwrap();
+        assert_eq!(record.state, LaunchState::Retired);
+        assert!(fixture.pooled.withdrawn(&record.route));
+        assert_eq!(fixture.ask().await, over);
+    }
+
     /// A start of `alice` ends while the pool has the launch of its boot.
     /// The clock of the test stands from then on. The result of that launch
     /// comes to what this returns.
@@ -1062,7 +1204,7 @@ pub(crate) mod tests {
         let asked = fixture
             .tickets
             .ask("alice", "u1", "/app", &fixture.spki, || Ok(()));
-        let Answer::Known(outcome) = asked else {
+        let Answer::Known { outcome, .. } = asked else {
             panic!("{asked:?}");
         };
         drop(start);
@@ -1070,12 +1212,12 @@ pub(crate) mod tests {
     }
 
     /// The launch of `a_start_that_ends_before_its_launch` came back with
-    /// no manifest, and the tickets kept no report: its task ended.
+    /// no manifest: its task ended.
     async fn came_back(mut outcome: watch::Receiver<Outcome>) {
         let result = outcome.wait_for(Option::is_some);
         let result = tokio::time::timeout(Duration::from_secs(60), result).await;
         let result = result.expect("the launch came back").unwrap();
-        assert_eq!(*result, Some(Err(Reported::NoBoot)));
+        assert!(matches!(*result, Some(Err(_))), "{result:?}");
     }
 
     #[tokio::test]
@@ -1309,7 +1451,7 @@ pub(crate) mod tests {
     async fn a_report_of_a_generation_is_of_the_start_of_that_launch_or_of_the_boot_that_runs() {
         let fixture = fixture().await;
         let mut notices = fixture.notices.subscribe();
-        let failed = || fixture.tickets.failed("alice", "u1");
+        let failed = || fixture.cause();
         let ended = "the sandbox container: the child ended";
         let (ok, no_boot) = (StatusCode::OK, StatusCode::NOT_FOUND);
 
@@ -1361,11 +1503,59 @@ pub(crate) mod tests {
         assert!(matches!(notices.try_recv(), Ok(Notice::Platform(_))));
         assert!(notices.try_recv().is_err());
 
-        // A driver that started again holds nothing for the actor.
+        // A driver that started again holds nothing for the actor: the
+        // registry knows the report.
         fixture.tickets.forget("alice");
-        assert_eq!(fixture.report_of(runs, "the child ended").await, ok);
+        assert_eq!(fixture.report_of(runs, "a later text").await, ok);
         assert_eq!(failed().unwrap(), ended);
-        assert!(matches!(notices.try_recv(), Ok(Notice::Platform(_))));
+        assert!(notices.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_report_that_the_registry_does_not_write_gets_a_503_and_comes_again() {
+        /// The agent reports for the generation `about`. With none, it
+        /// asks with no working directory, which is a report of the start.
+        async fn says(fixture: &Fixture, about: Option<&str>) -> StatusCode {
+            if about.is_some() {
+                return fixture.report_of(about, "the child ended").await;
+            }
+            let answered = fixture.ask_with(None, Some(&fixture.spki)).await;
+            answered.unwrap_err().0
+        }
+        for question in [false, true] {
+            let fixture = fixture().await;
+            let mut notices = fixture.notices.subscribe();
+            let _start = fixture.start("g1");
+            // A question is a report only before the manifest of the boot.
+            let generation = match question {
+                true => None,
+                false => Some(fixture.ask().await.unwrap().generation),
+            };
+            let about = generation.as_deref();
+            let record = fixture.registry.launch("alice");
+            // The registry writes no record of alice.
+            let blocked = fixture._dir.path().join("alice.json.tmp");
+            std::fs::create_dir(&blocked).unwrap();
+            assert_eq!(says(&fixture, about).await, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(fixture.tickets.failed("alice", "u1"), None);
+            assert_eq!(fixture.cause(), None);
+            assert_eq!(fixture.registry.launch("alice"), record);
+            assert!(notices.try_recv().is_err());
+
+            // The start has no report: its agent gets the manifest still,
+            // and the driver keeps the report that comes again.
+            std::fs::remove_dir(&blocked).unwrap();
+            if !question {
+                assert!(fixture.ask().await.is_ok());
+            }
+            let kept = match question {
+                true => StatusCode::CONFLICT,
+                false => StatusCode::OK,
+            };
+            assert_eq!(says(&fixture, about).await, kept);
+            assert!(fixture.cause().is_some());
+            assert!(matches!(notices.try_recv(), Ok(Notice::Platform(_))));
+        }
     }
 
     #[tokio::test]
@@ -1373,7 +1563,7 @@ pub(crate) mod tests {
         for runs_after in [true, false] {
             let fixture = fixture().await;
             let mut notices = fixture.notices.subscribe();
-            let failed = || fixture.tickets.failed("alice", "u1");
+            let failed = || fixture.cause();
             let start = fixture.start("g1");
             let generation = fixture.ask().await.unwrap().generation;
             drop(start);
@@ -1417,7 +1607,7 @@ pub(crate) mod tests {
         for suspend_fails in [true, false] {
             let fixture = fixture().await;
             let mut notices = fixture.notices.subscribe();
-            let failed = || fixture.tickets.failed("alice", "u1");
+            let failed = || fixture.cause();
             let start = fixture.start("g1");
             let generation = fixture.ask().await.unwrap().generation;
             drop(start);

@@ -28,7 +28,6 @@ use crate::driver::DRIVER_NAME;
 use crate::launches::Launches;
 use crate::registry::Registry;
 use crate::substrate::{self, ActorReader};
-use crate::tickets::Tickets;
 use crate::{ateapi, shape};
 
 /// The time between two polls.
@@ -123,7 +122,6 @@ pub(crate) fn stream(
     reader: Arc<dyn ActorReader>,
     atespace: String,
     registry: Arc<Registry>,
-    tickets: Arc<Tickets>,
     launches: Arc<Launches>,
     mut notices: broadcast::Receiver<Notice>,
     mut closing: watch::Receiver<bool>,
@@ -192,7 +190,7 @@ pub(crate) fn stream(
                     if !stable(name) {
                         return None;
                     }
-                    let sandbox = actor_to_driver_sandbox(a, &tickets, now.get(name));
+                    let sandbox = actor_to_driver_sandbox(a, now.get(name));
                     let version = metadata.map_or(0, |m| m.version);
                     Some((sandbox.id.clone(), (version, sandbox)))
                 })
@@ -281,8 +279,7 @@ mod tests {
 
     #[test]
     fn events_report_a_deleted_sandbox_no_poll_saw() {
-        let tickets = Tickets::default();
-        let listed = actor_to_driver_sandbox(&actor("listed"), &tickets, None);
+        let listed = actor_to_driver_sandbox(&actor("listed"), None);
         // What the watch loop holds once delete_sandbox named both.
         let named = |id: &str| {
             let named = DriverSandbox {

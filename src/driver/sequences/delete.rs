@@ -43,13 +43,13 @@ async fn a_delete_that_does_not_remove_the_registry_entry_keeps_the_report() {
     assert_eq!(err.code(), Code::Internal);
     assert_eq!(f.fake.take_calls(), ["DeleteActor s1"]);
     assert!(f.driver.registry.holds("s1"));
-    assert_eq!(f.tickets.failed("s1", "uid-1").unwrap(), "no child");
+    assert_eq!(cause_text(&f).unwrap(), "no child");
 
     // The gateway sends the delete again, and the actor is gone.
     std::fs::remove_dir(&file).unwrap();
     assert!(!f.delete("s1").await.unwrap());
     assert!(!f.driver.registry.holds("s1"));
-    assert_eq!(f.tickets.failed("s1", "uid-1"), None);
+    assert_eq!(cause_text(&f), None);
 }
 
 #[tokio::test]

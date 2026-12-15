@@ -27,7 +27,7 @@ use crate::config::Config;
 use crate::launches::{Launches, Seen, Since, Stop};
 use crate::plan::{self, Launch};
 use crate::substrate::ActorWriter;
-use crate::tickets::{NoStart, Tickets};
+use crate::tickets::{End, NoStart, Tickets};
 use crate::{ateapi, lifecycle, registry, shape, watch};
 
 mod stop;
@@ -137,12 +137,14 @@ impl SubstrateComputeDriver {
     /// first question puts the instance of the sandbox into the supervisor
     /// pool. `ResumeActor` returns when the agent runs the sandbox, or when
     /// it reported that the container has no child. A start with a report
-    /// fails and reverts the actor, which then holds no worker. A start
+    /// fails, and the driver reverts the boot that its resume made
+    /// (`Launches::revert_owed`): the actor then holds no worker. A start
     /// whose launch the agent did not take fails too. A failure carries
     /// what the agent reported. The resume waits `room` for a worker with
     /// room. The record of a launch that the agent took names the
     /// activation of the boot that the resume made (`activation`), also
-    /// when the start fails with a report.
+    /// when the start fails with a report. A start that worked leaves the
+    /// entry with no cause and no explicit stop (`Launches::replaced`).
     ///
     /// A start that failed ends the launch of its own boot only, which has
     /// the route of `launch`. After a resume that failed, one read of the
@@ -225,29 +227,44 @@ impl SubstrateComputeDriver {
                 }
             }
         }
-        if let Some(report) = self.tickets.failed(name, uid) {
-            let reverted = self.revert(actor, uid).await;
-            self.launches
-                .retire_launch(name, &route, "the start failed");
-            return Err(Status::failed_precondition(match reverted {
-                Ok(()) => format!(
-                    "actor {name} had no child in a container and is stopped again; an agent reported: {report}"
-                ),
-                Err(status) => format!(
-                    "actor {name} runs with no child in a container; an agent reported: {report}; RevertActor failed: {}",
-                    status.message()
-                ),
-            }));
-        }
-        // The resume was no boot, or the agent of the boot has the launch
-        // of an earlier start.
-        if !taken {
-            tracing::warn!(actor = name, "no agent took the launch of a start");
-            return Err(Status::unavailable(format!(
-                "actor {name} runs, and its agent did not take the launch of this start"
-            )));
-        }
-        Ok(())
+        // A report of an agent fails the start before the ticket closes,
+        // and is the one of the boot that runs after it.
+        let replaced = || self.launches.replaced(name, uid, &route, &generation);
+        let report = match start.end(replaced) {
+            End::Closed => return Ok(()),
+            // The resume was no boot, or the agent of the boot has the
+            // launch of an earlier start.
+            End::NotTaken => {
+                tracing::warn!(actor = name, "no agent took the launch of a start");
+                return Err(Status::unavailable(format!(
+                    "actor {name} runs, and its agent did not take the launch of this start"
+                )));
+            }
+            End::Failed(report) => report,
+        };
+        // The driver reverts the boot that this resume made, and no other
+        // boot of the actor.
+        let reverted = match activation(&answer, uid) {
+            Ok(activation) => {
+                let launches = &self.launches;
+                let owed = launches.revert_owed(name, uid, &route, &generation, activation);
+                owed.await
+            }
+            Err(why) => Err(why.to_string()),
+        };
+        self.launches
+            .retire_launch(name, &route, "the start failed");
+        Err(Status::failed_precondition(match reverted {
+            Ok(true) => format!(
+                "actor {name} had no child in a container, and that boot is over; an agent reported: {report}"
+            ),
+            Ok(false) => format!(
+                "actor {name} runs with no child in a container; an agent reported: {report}; the driver did not revert it, and tries again"
+            ),
+            Err(why) => format!(
+                "actor {name} runs with no child in a container; an agent reported: {report}; the driver reverts no boot: {why}"
+            ),
+        }))
     }
 
     /// The record of the launch `(uid, route, generation)` of a start
@@ -270,24 +287,6 @@ impl SubstrateComputeDriver {
                 tracing::warn!(actor, %err, "the driver has no activation for a launch: its write failed");
             }
         }
-    }
-
-    /// `RevertActor` for the actor of `uid` as it is now.
-    async fn revert(&self, actor: &ateapi::ObjectRef, uid: &str) -> Result<(), Status> {
-        let read = self
-            .control
-            .get_actor(ateapi::GetActorRequest {
-                actor: Some(actor.clone()),
-            })
-            .await?;
-        if read.metadata.as_ref().is_none_or(|m| m.uid != uid) {
-            return Err(Status::aborted(format!(
-                "the name {} has a later actor",
-                actor.name
-            )));
-        }
-        let sent = self.send(actor, &read, &[lifecycle::Call::Revert], Duration::ZERO);
-        sent.await.map(|_| ())
     }
 
     async fn read(&self, actor: &ateapi::ObjectRef) -> Result<ateapi::Actor, Status> {
@@ -732,7 +731,7 @@ impl ComputeDriver for SubstrateComputeDriver {
                 }
                 Ok(actor) => actor,
             };
-            let sandbox = actor_to_driver_sandbox(&actor, &self.tickets, view.as_ref());
+            let sandbox = actor_to_driver_sandbox(&actor, view.as_ref());
             return Ok(Response::new(GetSandboxResponse {
                 sandbox: Some(sandbox),
             }));
@@ -757,7 +756,7 @@ impl ComputeDriver for SubstrateComputeDriver {
                 .iter()
                 .map(|a| {
                     let name = a.metadata.as_ref().map_or("", |m| m.name.as_str());
-                    actor_to_driver_sandbox(a, &self.tickets, views.get(name))
+                    actor_to_driver_sandbox(a, views.get(name))
                 })
                 .collect();
             return Ok(Response::new(ListSandboxesResponse { sandboxes }));
@@ -1072,7 +1071,6 @@ impl ComputeDriver for SubstrateComputeDriver {
             self.control.clone(),
             self.config.substrate.atespace.clone(),
             self.registry.clone(),
-            self.tickets.clone(),
             self.launches.clone(),
             // Here and not in the watch's task: a delete can end before the
             // task runs.

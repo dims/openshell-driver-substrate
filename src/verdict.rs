@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The watcher of a boot: an instance that failed is the failure of the
-//! sandbox, and the driver then owes a suspend of the boot.
+//! Why the sandbox of a boot failed: the watcher of the boot reads its
+//! instance, and an agent of the actor reports a container with no child.
+//! The driver then owes a suspend of a boot that ran, or the revert of
+//! the boot of a start that failed.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,8 +15,10 @@ use tonic::Code;
 use crate::ateapi::{self, ActorState};
 use crate::launches::{Launches, activation, uid_and_state};
 use crate::lifecycle::another_boot;
-use crate::registry::{ExplicitStop, Failed, LaunchState, Launched, Owed, Target, View};
+use crate::plan::Launch;
+use crate::registry::{ExplicitStop, Failed, LaunchState, Launched, Owed, Source, Target, View};
 use crate::supervision::{Gone, gone};
+use crate::tickets::{Cause, Reported};
 
 /// The time between two readings of the instance of a boot.
 pub(crate) const VERDICT_POLL: Duration = Duration::from_secs(1);
@@ -41,6 +45,49 @@ enum Poll {
     End,
 }
 
+/// The cause of `view` is the one of the boot of `launch`.
+pub(crate) fn of_boot(view: &View, launch: &Launched) -> bool {
+    view.failed.as_ref().is_some_and(|failed| {
+        failed.actor_uid == launch.actor_uid
+            && failed.route == launch.route
+            && failed.generation == launch.generation
+    })
+}
+
+/// `view` after the boot of `launch`, its launch, failed with `text`, as
+/// `source` says: the boot is over. Its cause is the one of the sandbox,
+/// in the place of one that a later start superseded, of one of another
+/// actor and of one that a stop acknowledged. That confirmed stop goes,
+/// and a pending one stays. The driver owes a suspend for a boot whose
+/// launch names its activation. Any other cause is of a later start of the
+/// actor: it stays, with what the driver owes for it. True for a view
+/// with the cause of the boot.
+fn fenced(view: &View, launch: &Launched, text: &str, source: Source) -> (View, bool) {
+    let retired = Some(Launched {
+        state: LaunchState::Retired,
+        ..launch.clone()
+    });
+    if view.cause(&launch.actor_uid).is_some() {
+        let fenced = View {
+            launch: retired,
+            ..view.clone()
+        };
+        return (fenced, false);
+    }
+    let acknowledges = |stop: &ExplicitStop| stop.confirmed && stop.actor_uid == launch.actor_uid;
+    let fenced = View {
+        launch: retired,
+        failed: Some(Failed {
+            source,
+            owes: launch.activation_uid.as_ref().map(|_| Owed::Suspend),
+            ..Failed::of(launch, text.to_string())
+        }),
+        stop: view.stop.clone().filter(|stop| !acknowledges(stop)),
+        ..view.clone()
+    };
+    (fenced, true)
+}
+
 /// What the watcher of a boot does after its readings gave a verdict.
 enum Settled {
     /// The watcher ends.
@@ -52,16 +99,20 @@ enum Settled {
     Keep,
 }
 
-/// The cause in `view` that the driver owes a suspend for.
+/// The cause in `view` that the driver owes a call for.
 pub(crate) fn owed(view: &View) -> Option<&Failed> {
     let failed = view.failed.as_ref();
-    failed.filter(|failed| failed.owes == Some(Owed::Suspend) && failed.activation.is_some())
+    failed.filter(|failed| failed.owes.is_some() && failed.activation.is_some())
 }
 
-/// The suspend that the driver owes for `debt` can go: the launch of
-/// `view` is the one of the cause, and a pending stop has the boot of the
-/// cause as its target.
+/// The call that the driver owes for `debt` can go. A suspend: the launch
+/// of `view` is the one of the cause, and a pending stop has the boot of
+/// the cause as its target. A revert: no later start superseded the cause,
+/// and the entry has no explicit stop.
 fn due(view: &View, debt: &Failed) -> bool {
+    if debt.owes == Some(Owed::Revert) {
+        return !debt.superseded && view.stop.is_none();
+    }
     let launch = view.launch.as_ref();
     let own = launch.is_some_and(|launch| {
         launch.actor_uid == debt.actor_uid
@@ -76,11 +127,11 @@ fn due(view: &View, debt: &Failed) -> bool {
     own && aimed
 }
 
-/// What a read of the actor says for the suspend that the driver owes.
+/// What a read of the actor says for the call that the driver owes.
 enum Try {
     /// The actor is suspended or the boot is over, and why: no call.
     Paid(&'static str),
-    /// SuspendActor with this version.
+    /// The call, with this version.
     Send(i64),
     /// The read proves nothing: no call.
     Stays,
@@ -95,6 +146,11 @@ fn tried(debt: &Failed, read: Option<&ateapi::Actor>) -> Try {
     let (uid, state) = uid_and_state(read);
     let version = read.metadata.as_ref().map_or(0, |m| m.version);
     let names = activation(read);
+    // The state beside RUNNING in which Substrate takes the call.
+    let under_way = match debt.owes {
+        Some(Owed::Revert) => ActorState::Reverting,
+        _ => ActorState::Suspending,
+    };
     match state {
         _ if uid.is_empty() => Try::Stays,
         _ if uid != debt.actor_uid => Try::Paid("the name has a later actor"),
@@ -103,7 +159,10 @@ fn tried(debt: &Failed, read: Option<&ateapi::Actor>) -> Try {
         _ if another_boot(debt.activation.as_deref(), names) => {
             Try::Paid("the actor runs another boot")
         }
-        ActorState::Running | ActorState::Suspending if names.is_some() && version > 0 => {
+        _ if [ActorState::Running, under_way].contains(&state)
+            && names.is_some()
+            && version > 0 =>
+        {
             Try::Send(version)
         }
         _ => Try::Stays,
@@ -112,13 +171,11 @@ fn tried(debt: &Failed, read: Option<&ateapi::Actor>) -> Try {
 
 impl Launches {
     /// What the watcher of the boot of `route` does now, by the launch of
-    /// the current boot of the actor and the cause of its sandbox.
+    /// the current boot of the actor and the cause of that boot.
     fn watched(&self, actor: &str, route: &str, generation: &str) -> Poll {
         let view = self.registry.view(actor).unwrap_or_default();
         let launch = view.launch.as_ref().filter(|launch| {
-            launch.route == route
-                && launch.generation == generation
-                && view.cause(&launch.actor_uid).is_none()
+            launch.route == route && launch.generation == generation && !of_boot(&view, launch)
         });
         match launch.map(|launch| launch.state) {
             Some(LaunchState::Launched) => Poll::Read,
@@ -231,11 +288,15 @@ impl Launches {
                 Poll::Read | Poll::End => Settled::End,
             };
         };
-        tracing::warn!(sandbox = %actor, route = %route, text = %text, "supervisor verdict");
         self.withdraw(route, "the instance of the boot failed");
+        // The cause of the sandbox is the one of a later start.
+        let Some(failed) = failed else {
+            return Settled::End;
+        };
+        tracing::warn!(sandbox = %actor, route = %route, text = %text, "supervisor verdict");
         self.notices
             .event(actor, "Warning", VERDICT_REASON, text.to_string());
-        if failed.owes.is_some() && !self.suspend_owed(actor, &failed).await {
+        if failed.owes.is_some() && !self.try_owed(actor, &failed).await {
             drop(turn);
             tokio::spawn(self.clone().repair(actor.to_string(), failed));
         }
@@ -258,65 +319,238 @@ impl Launches {
     }
 
     /// The instance of the boot failed with `text`, and the launch of the
-    /// boot is `launched`: one write ends the boot and keeps the cause of
-    /// the sandbox, in the place of one that a later start superseded, of
-    /// one of another actor and of one that a stop acknowledged. That
-    /// confirmed stop goes, and a pending one stays. The driver owes a
-    /// suspend for a boot whose launch names its activation. The cause,
-    /// and nothing for another launch.
+    /// boot is `launched`: one write ends the boot (`fenced`). Nothing for
+    /// another launch. Else the cause, when it is the one of the sandbox.
     fn fail(
         &self,
         actor: &str,
         route: &str,
         generation: &str,
         text: &str,
-    ) -> std::io::Result<Option<Failed>> {
+    ) -> std::io::Result<Option<Option<Failed>>> {
+        let mut kept = false;
         let failed = self.registry.change(actor, |view| {
             let launch = view.launch.as_ref()?;
             let watched = launch.route == route
                 && launch.generation == generation
                 && launch.state == LaunchState::Launched
-                && view.cause(&launch.actor_uid).is_none();
-            let acknowledges =
-                |stop: &ExplicitStop| stop.confirmed && stop.actor_uid == launch.actor_uid;
-            watched.then(|| View {
-                launch: Some(Launched {
-                    state: LaunchState::Retired,
-                    ..launch.clone()
-                }),
-                failed: Some(Failed {
-                    owes: launch.activation_uid.as_ref().map(|_| Owed::Suspend),
-                    ..Failed::of(launch, text.to_string())
-                }),
-                stop: view.stop.clone().filter(|stop| !acknowledges(stop)),
-                ..view.clone()
-            })
+                && !of_boot(view, launch);
+            if !watched {
+                return None;
+            }
+            let (fenced, cause) = fenced(view, launch, text, Source::Supervisor);
+            kept = cause;
+            Some(fenced)
         })?;
-        Ok(failed.and_then(|view| view.failed))
+        Ok(failed.map(|view| view.failed.filter(|_| kept)))
     }
 
-    /// The suspend that the driver owes for `debt`, the cause of a failed
+    /// The cause `text` that an agent of the actor `(actor, uid)` reports,
+    /// for the sandbox: what the driver did with it. The caller has the
+    /// lock of the tickets.
+    pub(crate) fn keep(
+        self: &Arc<Self>,
+        actor: &str,
+        uid: &str,
+        cause: Cause<'_>,
+        text: &str,
+    ) -> Reported {
+        match cause {
+            Cause::Attempt(launch) => self.attempt_failed(actor, uid, launch, text),
+            Cause::Boot(generation) => self.boot_failed(actor, uid, generation, text),
+        }
+    }
+
+    /// The start of the actor `(actor, uid)` with `launch` failed with
+    /// `text`: the cause of the sandbox, with no call that the driver owes.
+    /// The same write ends the launch of that start and the explicit stop
+    /// of the entry. The pool stops the instance of that launch after it.
+    /// An entry that has the cause of this start knows the report.
+    fn attempt_failed(&self, actor: &str, uid: &str, launch: &Launch, text: &str) -> Reported {
+        let (mut route, mut known) = (None, false);
+        let written = self.registry.change(actor, |view| {
+            let of_attempt = |uid_of: &str, route: &str, generation: &str| {
+                uid_of == uid && route == launch.route && generation == launch.generation
+            };
+            let slot =
+                |f: &Failed| !f.superseded && of_attempt(&f.actor_uid, &f.route, &f.generation);
+            if view.failed.as_ref().is_some_and(slot) {
+                known = true;
+                return None;
+            }
+            let own = view
+                .launch
+                .as_ref()
+                .filter(|own| of_attempt(&own.actor_uid, &own.route, &own.generation));
+            let live = own.filter(|own| own.state != LaunchState::Retired);
+            route = live.map(|live| live.route.clone());
+            let retired = live.map(|live| Launched {
+                state: LaunchState::Retired,
+                ..live.clone()
+            });
+            Some(View {
+                launch: retired.or_else(|| view.launch.clone()),
+                failed: Some(Failed {
+                    actor_uid: uid.to_string(),
+                    route: launch.route.clone(),
+                    generation: launch.generation.clone(),
+                    text: text.to_string(),
+                    source: Source::Agent,
+                    activation: own.and_then(|own| own.activation_uid.clone()),
+                    owes: None,
+                    superseded: false,
+                }),
+                stop: None,
+                ..view.clone()
+            })
+        });
+        match written {
+            Err(err) => {
+                tracing::warn!(actor, %err, "the driver did not keep the cause of a start");
+                Reported::Unkept
+            }
+            Ok(None) if known => Reported::Known,
+            Ok(None) => Reported::NoBoot,
+            Ok(Some(_)) => {
+                if let Some(route) = route {
+                    self.withdraw(&route, "the start failed");
+                }
+                Reported::First
+            }
+        }
+    }
+
+    /// An agent reports that the boot of the launch `(uid, generation)` of
+    /// `actor` failed with `text`, and no start of the actor is under way.
+    /// A report of the boot of the cause that the entry has is known. A
+    /// launch that is `launched` ends as for a verdict of the supervisor
+    /// pool (`fenced`): the pool stops its instance, and a task suspends
+    /// the boot that the driver owes. A boot beside the cause of a later
+    /// start ends too, and its report is of no boot.
+    fn boot_failed(
+        self: &Arc<Self>,
+        actor: &str,
+        uid: &str,
+        generation: &str,
+        text: &str,
+    ) -> Reported {
+        let (mut reported, mut kept) = (Reported::NoBoot, false);
+        let written = self.registry.change(actor, |view| {
+            let known = |failed: &Failed| {
+                failed.actor_uid == uid && failed.generation == generation && !failed.superseded
+            };
+            if view.failed.as_ref().is_some_and(known) {
+                reported = Reported::Known;
+                return None;
+            }
+            let own =
+                |launch: &&Launched| launch.actor_uid == uid && launch.generation == generation;
+            let launch = view.launch.as_ref().filter(own)?;
+            match launch.state {
+                LaunchState::Launched => {}
+                LaunchState::Stopping => {
+                    reported = Reported::Stopping;
+                    return None;
+                }
+                LaunchState::Launching | LaunchState::Retired => return None,
+            }
+            let (fenced, cause) = fenced(view, launch, text, Source::Agent);
+            kept = cause;
+            Some(fenced)
+        });
+        let view = match written {
+            Err(err) => {
+                tracing::warn!(actor, %err, "the driver did not keep the report of an agent");
+                return Reported::Unkept;
+            }
+            Ok(None) => return reported,
+            Ok(Some(view)) => view,
+        };
+        if let Some(launch) = &view.launch {
+            self.withdraw(&launch.route, "an agent reported that the boot failed");
+        }
+        if !kept {
+            return Reported::NoBoot;
+        }
+        if let Some(debt) = owed(&view).cloned() {
+            let (launches, actor) = (self.clone(), actor.to_string());
+            tokio::spawn(async move {
+                let turn = launches.turn(&actor).await;
+                let paid = launches.try_owed(&actor, &debt).await;
+                drop(turn);
+                if !paid {
+                    launches.repair(actor, debt).await;
+                }
+            });
+        }
+        Reported::First
+    }
+
+    /// The start of the launch `(uid, route, generation)` of `actor` failed
+    /// with the report of an agent, and its resume made the boot
+    /// `activation`: the driver owes the revert of that boot. The entry
+    /// says so before a call. The caller has the turn of the actor, and
+    /// the first try has that turn. A task makes the later ones, also for
+    /// a caller that ends during the first one. True when the entry has no
+    /// such debt after the first try. An error says why the driver owes
+    /// nothing, and sends nothing: the entry has no cause of that start
+    /// that counts, it has an explicit stop, or the write failed.
+    pub(crate) async fn revert_owed(
+        self: &Arc<Self>,
+        actor: &str,
+        uid: &str,
+        route: &str,
+        generation: &str,
+        activation: &str,
+    ) -> Result<bool, String> {
+        let owed = self.registry.change(actor, |view| {
+            let slot = view.failed.as_ref().filter(|failed| {
+                failed.actor_uid == uid
+                    && failed.route == route
+                    && failed.generation == generation
+                    && !failed.superseded
+            })?;
+            if view.stop.is_some() {
+                return None;
+            }
+            Some(View {
+                failed: Some(Failed {
+                    activation: Some(activation.to_string()),
+                    owes: Some(Owed::Revert),
+                    ..slot.clone()
+                }),
+                ..view.clone()
+            })
+        });
+        let owed = owed.map_err(|err| format!("the driver did not keep its debt: {err}"))?;
+        let debt = owed.and_then(|view| view.failed);
+        let debt = debt.ok_or("the entry has no cause of this start, or it has a stop")?;
+        tokio::spawn(self.clone().repair(actor.to_string(), debt.clone()));
+        Ok(self.try_owed(actor, &debt).await)
+    }
+
+    /// The call that the driver owes for `debt`, the cause of a failed
     /// boot of `actor`, until the entry has no such debt: a try with the
-    /// turn of the actor (`suspend_owed`) after each wait.
+    /// turn of the actor (`try_owed`) after each wait.
     pub(crate) async fn repair(self: Arc<Self>, actor: String, debt: Failed) {
         let mut wait = REPAIR_WAIT;
         loop {
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(REPAIR_LIMIT);
             let _turn = self.turn(&actor).await;
-            if self.suspend_owed(&actor, &debt).await {
+            if self.try_owed(&actor, &debt).await {
                 return;
             }
         }
     }
 
-    /// One try of the suspend that the driver owes for `debt`, the cause
-    /// of a failed boot of `actor` (`owed`). The caller has the turn of the
-    /// actor. A call follows a fresh read, when the debt is due (`due`),
-    /// and names the uid and the version of that read. After ABORTED the
-    /// try reads and sends one more time. True when the entry has no such
-    /// debt after it.
-    async fn suspend_owed(&self, actor: &str, debt: &Failed) -> bool {
+    /// One try of the call that the driver owes for `debt`, the cause of a
+    /// failed boot of `actor` (`owed`): SuspendActor, or RevertActor. The
+    /// caller has the turn of the actor. A call follows a fresh read, when
+    /// the debt is due (`due`), and names the uid and the version of that
+    /// read. After ABORTED the try reads and sends one more time. True
+    /// when the entry has no such debt after it.
+    async fn try_owed(&self, actor: &str, debt: &Failed) -> bool {
         let object = ateapi::ObjectRef {
             atespace: self.control.atespace.clone(),
             name: actor.to_string(),
@@ -336,7 +570,7 @@ impl Launches {
                 Ok(read) => Some(read),
                 Err(status) if status.code() == Code::NotFound => None,
                 Err(status) => {
-                    tracing::warn!(actor, %status, "no read for the suspend of a failed boot");
+                    tracing::warn!(actor, %status, "no read for the call that a failed boot is owed");
                     return false;
                 }
             };
@@ -345,19 +579,30 @@ impl Launches {
                 Try::Stays => return false,
                 Try::Send(version) => version,
             };
-            let suspend = ateapi::SuspendActorRequest {
-                actor: Some(object.clone()),
-                options: Some(ateapi::SuspendOptions {
-                    mode: ateapi::DurabilityMode::Synchronous as i32,
-                    version,
-                    uid: debt.actor_uid.clone(),
-                }),
+            let (actor_of, uid) = (Some(object.clone()), debt.actor_uid.clone());
+            let sent = if debt.owes == Some(Owed::Revert) {
+                let options = ateapi::revert_actor_request::Options { version, uid };
+                let revert = ateapi::RevertActorRequest {
+                    actor: actor_of,
+                    options: Some(options),
+                };
+                self.control.client.revert_actor(revert).await
+            } else {
+                let suspend = ateapi::SuspendActorRequest {
+                    actor: actor_of,
+                    options: Some(ateapi::SuspendOptions {
+                        mode: ateapi::DurabilityMode::Synchronous as i32,
+                        version,
+                        uid,
+                    }),
+                };
+                self.control.client.suspend_actor(suspend).await
             };
-            match self.control.client.suspend_actor(suspend).await {
-                Ok(()) => return self.paid(actor, debt, "the driver suspended the actor"),
+            match sent {
+                Ok(()) => return self.paid(actor, debt, "the driver stopped the actor"),
                 Err(status) if status.code() == Code::Aborted => {}
                 Err(status) => {
-                    tracing::warn!(actor, %status, "the suspend of a failed boot failed");
+                    tracing::warn!(actor, %status, "the call that a failed boot is owed failed");
                     return false;
                 }
             }
@@ -365,8 +610,8 @@ impl Launches {
         false
     }
 
-    /// The driver owes no suspend for `debt` any more, and `why`. False
-    /// after a write that failed.
+    /// The driver owes no call for `debt` any more, and `why`. False after
+    /// a write that failed.
     fn paid(&self, actor: &str, debt: &Failed, why: &str) -> bool {
         let paid = self.registry.change(actor, |view| {
             let failed = view.failed.as_ref().filter(|failed| *failed == debt)?;
@@ -380,7 +625,7 @@ impl Launches {
         });
         match paid {
             Ok(_) => {
-                tracing::info!(actor, why, "the driver owes no suspend for the failed boot");
+                tracing::info!(actor, why, "the driver owes no call for the failed boot");
                 true
             }
             Err(err) => {

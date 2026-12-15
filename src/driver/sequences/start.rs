@@ -550,10 +550,6 @@ async fn a_start_ends_no_boot_for_a_ca_that_signs_nothing_since_the_check_of_the
     });
     f.create("s1").await.unwrap();
     let launch = f.launch("s1");
-    // The agent of the boot that runs reported: the driver has its text.
-    let text = "the sandbox container: the child ended";
-    let first = reported(&f.pooled.launches, Some(&launch.generation), text);
-    assert_eq!(first, Reported::First);
     f.fake.take_calls();
 
     // Two hours go by in the first read of the start.
@@ -568,8 +564,7 @@ async fn a_start_ends_no_boot_for_a_ca_that_signs_nothing_since_the_check_of_the
     assert_eq!(f.state("s1"), Some(ActorState::Running));
     assert_eq!(f.launch("s1"), launch);
     assert!(f.admits(&launch));
-    // The start made no ticket: the report of the boot is there still.
-    assert_eq!(f.tickets.failed("s1", "uid-1").as_deref(), Some(text));
+    // The start made no ticket.
     assert_eq!(generation_of(&f.tickets, "s1"), None);
 }
 
@@ -649,14 +644,9 @@ async fn the_cause_of_a_boot_shows_until_the_next_start_and_the_next_boot_has_it
     f.stop("s1").await.unwrap();
     stopped_with(&f.get("s1").await, WORKSPACE_VALIDATION_FAILED_MESSAGE);
 
-    // The boot of the next start works: the record keeps the text, and the
-    // sandbox does not show it.
+    // The boot of the next start works: the record has no cause.
     f.start("s1", "generation-2").await.unwrap();
-    let superseded = Failed {
-        superseded: true,
-        ..first
-    };
-    assert_eq!(kept(), Some(superseded));
+    assert_eq!(kept(), None);
     assert_eq!(ready().await[0], "True");
 
     // That boot fails: the cause is its own.
@@ -891,6 +881,84 @@ fn a_child_ends_at_the_next_boot(f: &Fixture, text: &'static str) -> Arc<Mutex<O
 }
 
 #[tokio::test]
+async fn the_report_of_a_start_is_in_the_registry_and_ends_its_launch_before_the_answer() {
+    const TEXT: &str = "the sandbox container: the child ended";
+    for asks in [true, false] {
+        let f = fixture();
+        f.create("s1").await.unwrap();
+        f.stop("s1").await.unwrap();
+        let before = f.driver.registry.view("s1").unwrap();
+        assert!(before.stop.is_some());
+        // What the registry has and what the pool stops when the agent
+        // has the answer to its report. The registry wrote no cause the
+        // first time.
+        let at_answer = Arc::new(Mutex::new(None));
+        let blocked = f._dir.path().join("sandboxes/s1.json.tmp");
+        f.fake.at_wakeup({
+            let (launches, tickets) = (f.pooled.launches.clone(), f.tickets.clone());
+            let (supervision, at_answer) = (f.pooled.supervision.clone(), at_answer.clone());
+            move |name, uid| {
+                let (launches, tickets) = (launches.clone(), tickets.clone());
+                let (supervision, at_answer) = (supervision.clone(), at_answer.clone());
+                let blocked = blocked.clone();
+                async move {
+                    let generation = match asks {
+                        true => agent(&launches, &tickets, &name, &uid).await,
+                        false => None,
+                    };
+                    std::fs::create_dir(&blocked).unwrap();
+                    let unkept = reported(&launches, generation.as_deref(), TEXT);
+                    assert_eq!(unkept, Reported::Unkept);
+                    assert_eq!(tickets.failed(&name, &uid), None);
+                    assert_eq!(cause_of(&launches), None);
+                    std::fs::remove_dir(&blocked).unwrap();
+                    let first = reported(&launches, generation.as_deref(), TEXT);
+                    assert_eq!(first, Reported::First);
+                    let view = launches.registry.view("s1").unwrap();
+                    let withdrawals = supervision.controller().pool_withdrawals();
+                    *at_answer.lock().unwrap() = Some((view, withdrawals));
+                }
+            }
+        });
+        f.start("s1", "generation-2").await.unwrap_err();
+        let (view, withdrawals) = at_answer.lock().unwrap().take().unwrap();
+        let launch = view.launch.clone().unwrap();
+        let failed = view.failed.clone().unwrap();
+        assert!(failed.generation.starts_with("generation-2-"), "{asks}");
+        let cause = Failed {
+            actor_uid: "uid-1".to_string(),
+            route: failed.route.clone(),
+            generation: failed.generation.clone(),
+            text: TEXT.to_string(),
+            source: Source::Agent,
+            activation: None,
+            owes: None,
+            superseded: false,
+        };
+        assert_eq!(failed, cause, "{asks}");
+        // The cause ends an older stop.
+        assert_eq!(view.stop, None, "{asks}");
+        if asks {
+            // The launch of the start is over, and the pool stops its
+            // instance.
+            let of_start = (launch.route == cause.route, &launch.generation);
+            assert_eq!(of_start, (true, &cause.generation));
+            assert_eq!(launch.state, LaunchState::Retired);
+            assert!(withdrawals.contains(&launch.route));
+        } else {
+            // The start has no launch: the one before it is as it was.
+            assert_eq!(Some(launch), before.launch);
+            assert!(!withdrawals.contains(&cause.route));
+        }
+    }
+}
+
+/// The cause that the registry of `launches` has for `s1`.
+fn cause_of(launches: &Launches) -> Option<Failed> {
+    launches.registry.view("s1").unwrap().failed
+}
+
+#[tokio::test]
 async fn a_start_with_a_report_fails_and_frees_the_worker() {
     let f = fixture();
     f.create("s1").await.unwrap();
@@ -902,7 +970,7 @@ async fn a_start_with_a_report_fails_and_frees_the_worker() {
     assert_eq!(err.code(), Code::FailedPrecondition);
     assert_eq!(
         err.message(),
-        "actor s1 had no child in a container and is stopped again; an agent reported: the sandbox container: the child ended"
+        "actor s1 had no child in a container, and that boot is over; an agent reported: the sandbox container: the child ended"
     );
     assert_eq!(
         f.fake.take_calls(),
@@ -937,6 +1005,44 @@ async fn a_start_with_a_report_fails_and_frees_the_worker() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_start_that_works_leaves_no_cause_and_a_report_after_it_is_the_one_of_its_boot() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    let failed = || f.driver.registry.view("s1").unwrap().failed;
+    // The first start fails with the report of its agent.
+    let text = "the sandbox container: the child ended";
+    let ended = a_child_ends_at_the_next_boot(&f, text);
+    f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(Some(failed().unwrap().generation), *ended.lock().unwrap());
+
+    // The second start works: the entry has no cause and no stop.
+    f.start("s1", "generation-3").await.unwrap();
+    let view = f.driver.registry.view("s1").unwrap();
+    assert_eq!((view.failed, view.stop), (None, None));
+    assert!(has(&f.get("s1").await, "Ready", "True"));
+
+    // The agent of the boot that runs reports after that start: the boot
+    // ends, and the driver suspends its actor.
+    let launch = f.launch("s1");
+    f.fake.take_calls();
+    let generation = Some(launch.generation.as_str());
+    let reported = reported(&f.pooled.launches, generation, text);
+    assert_eq!(reported, Reported::First);
+    let cause = failed().unwrap();
+    assert_eq!(Some(cause.generation.as_str()), generation);
+    assert_eq!(
+        (cause.source, cause.owes),
+        (Source::Agent, Some(Owed::Suspend))
+    );
+    assert!(f.is_over(&launch));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(f.fake.take_calls(), ["GetActor s1", "SuspendActor s1"]);
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+    assert_eq!(failed().unwrap().owes, None);
+}
+
 #[tokio::test]
 async fn a_start_with_a_report_says_so_when_the_revert_fails() {
     let f = fixture();
@@ -955,17 +1061,156 @@ async fn a_start_with_a_report_says_so_when_the_revert_fails() {
     assert_eq!(err.code(), Code::FailedPrecondition);
     assert_eq!(
         err.message(),
-        "actor s1 runs with no child in a container; an agent reported: the sandbox container: the child ended; RevertActor failed: no connection"
+        "actor s1 runs with no child in a container; an agent reported: the sandbox container: the child ended; the driver did not revert it, and tries again"
     );
     assert_eq!(f.state("s1"), Some(ActorState::Running));
-    // The agent took the launch before its report: the record names the
-    // boot of the start, from before the revert.
+    // The agent took the launch before its report, which ended it: the
+    // record names the boot of the start, from before the revert.
     let failed = f.launch("s1");
     assert_eq!(failed.state, LaunchState::Retired);
     assert_eq!(failed.activation_uid, Some(f.fake.activation("s1")));
     let at_revert = at_revert.lock().unwrap().take().unwrap();
-    assert_eq!(at_revert.state, LaunchState::Launched);
-    assert_eq!(at_revert.activation_uid, failed.activation_uid);
+    assert_eq!(at_revert, failed);
+}
+
+#[tokio::test]
+async fn the_revert_of_a_start_with_a_report_is_owed_in_the_registry_before_its_call() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    a_child_ends_at_the_next_boot(&f, "the sandbox container: the child ended");
+    let failed = {
+        let registry = f.driver.registry.clone();
+        move || registry.view("s1").unwrap().failed.unwrap()
+    };
+    // What the driver owes when the revert begins, and if it is for the
+    // boot that the actor runs then.
+    let at_revert = Arc::new(Mutex::new(None));
+    f.fake.before("RevertActor", {
+        let (failed, at_revert) = (failed.clone(), at_revert.clone());
+        move |fake| {
+            let failed = failed();
+            let of_boot = failed.activation == Some(fake.activation("s1"));
+            *at_revert.lock().unwrap() = Some((failed.owes, of_boot));
+        }
+    });
+    f.start("s1", "generation-2").await.unwrap_err();
+    let at_revert = at_revert.lock().unwrap().take();
+    assert_eq!(at_revert, Some((Some(Owed::Revert), true)));
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+    assert_eq!(failed().owes, None);
+}
+
+#[tokio::test]
+async fn a_start_with_a_report_reverts_no_later_boot_of_its_actor() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    a_child_ends_at_the_next_boot(&f, "the sandbox container: the child ended");
+    // The boot of the start ends, and the actor runs another one, before
+    // the read that the revert follows.
+    f.fake.before("ResumeActor", |fake| {
+        fake.before("GetActor", |fake| {
+            fake.set_actor_state("s1", ActorState::Suspended);
+            fake.set_actor_state("s1", ActorState::Running);
+        });
+    });
+    f.fake.take_calls();
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert_eq!(
+        f.fake.take_calls(),
+        [
+            "GetActor s1",
+            "GetActorEgressPolicy s1",
+            "ResumeActor s1",
+            "GetActor s1"
+        ]
+    );
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
+    let failed = f.driver.registry.view("s1").unwrap().failed.unwrap();
+    assert_eq!(failed.owes, None);
+    assert_ne!(failed.activation, Some(f.fake.activation("s1")));
+}
+
+#[tokio::test]
+async fn a_start_with_a_report_reverts_no_boot_that_its_resume_did_not_make() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    // Another caller resumes the actor before the resume of the start, and
+    // a container of that boot can start no child.
+    let launches = f.pooled.launches.clone();
+    f.fake.before("ResumeActor", move |fake| {
+        fake.set_actor_state("s1", ActorState::Running);
+        let text = "the sandbox container: not root";
+        assert_eq!(reported(&launches, None, text), Reported::First);
+    });
+    f.fake.take_calls();
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert_eq!(
+        err.message(),
+        "actor s1 runs with no child in a container; an agent reported: the sandbox container: not root; the driver reverts no boot: the resume made no boot"
+    );
+    assert_eq!(
+        f.fake.take_calls(),
+        ["GetActor s1", "GetActorEgressPolicy s1", "ResumeActor s1"]
+    );
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_revert_that_a_start_owes_goes_again_after_a_call_that_failed() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    a_child_ends_at_the_next_boot(&f, "the sandbox container: the child ended");
+    f.fake
+        .fail_next("RevertActor", Status::unavailable("no connection"));
+    f.start("s1", "generation-2").await.unwrap_err();
+    let owes = || f.driver.registry.view("s1").unwrap().failed.unwrap().owes;
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
+    assert_eq!(owes(), Some(Owed::Revert));
+    f.fake.take_calls();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(f.fake.take_calls(), ["GetActor s1", "RevertActor s1"]);
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+    assert_eq!(owes(), None);
+}
+
+#[tokio::test]
+async fn a_start_whose_debt_the_registry_does_not_write_sends_no_revert() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    // The registry has the report of the agent of the next boot, and writes
+    // no record of s1 from then on.
+    let no_file = f._dir.path().join("sandboxes/s1.json.tmp");
+    f.fake.at_wakeup({
+        let (launches, tickets) = (f.pooled.launches.clone(), f.tickets.clone());
+        move |name, uid| {
+            let (launches, tickets) = (launches.clone(), tickets.clone());
+            let no_file = no_file.clone();
+            async move {
+                let generation = agent(&launches, &tickets, &name, &uid).await.unwrap();
+                let text = "the sandbox container: the child ended";
+                let reported = reported(&launches, Some(&generation), text);
+                assert_eq!(reported, Reported::First);
+                std::fs::create_dir(no_file).unwrap();
+            }
+        }
+    });
+    f.fake.take_calls();
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    let begins = "actor s1 runs with no child in a container; an agent reported: the sandbox container: the child ended; the driver reverts no boot: the driver did not keep its debt: ";
+    assert!(err.message().starts_with(begins), "{}", err.message());
+    assert_eq!(
+        f.fake.take_calls(),
+        ["GetActor s1", "GetActorEgressPolicy s1", "ResumeActor s1"]
+    );
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
 }
 
 #[tokio::test]
@@ -1032,7 +1277,7 @@ async fn a_start_whose_launch_the_pool_does_not_take_fails_with_the_cause() {
     assert_eq!(err.code(), Code::FailedPrecondition);
     assert_eq!(
         err.message(),
-        "actor s1 had no child in a container and is stopped again; an agent reported: the supervisor pool did not take the sandbox: no member has room"
+        "actor s1 had no child in a container, and that boot is over; an agent reported: the supervisor pool did not take the sandbox: no member has room"
     );
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
     let launch = f.launch("s1");
@@ -1197,6 +1442,48 @@ async fn a_running_sandbox_whose_agent_reports_no_child_is_not_ready_until_its_n
     });
     f.start("s1", "generation-2").await.unwrap();
     assert!(has(&get().await, "Ready", "True"));
+}
+
+#[tokio::test]
+async fn a_sandbox_is_of_the_actor_and_the_view_of_one_read() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let read = |fake: &FakeControl| {
+        let mut actor = None;
+        fake.edit_actor("s1", |now| actor = Some(now.clone()));
+        actor.unwrap()
+    };
+    // A read of the first boot: the actor runs, and the sandbox has no cause.
+    let (actor, view) = (read(&f.fake), f.driver.registry.view("s1"));
+    f.stop("s1").await.unwrap();
+    let text = "the sandbox container: the child ended";
+    a_child_ends_at_the_next_boot(&f, text);
+    // The ticket of the next start has the report of its agent when that
+    // start reverts the actor.
+    let (registry, tickets) = (f.driver.registry.clone(), f.tickets.clone());
+    let at_revert = Arc::new(Mutex::new(None));
+    f.fake.before("RevertActor", {
+        let at_revert = at_revert.clone();
+        move |fake| {
+            assert_eq!(tickets.failed("s1", "uid-1").as_deref(), Some(text));
+            let before = actor_to_driver_sandbox(&actor, view.as_ref());
+            let now = actor_to_driver_sandbox(&read(fake), registry.view("s1").as_ref());
+            *at_revert.lock().unwrap() = Some((before, now));
+        }
+    });
+    f.start("s1", "generation-2").await.unwrap_err();
+    let (before, now) = at_revert.lock().unwrap().take().unwrap();
+    assert!(has(&before, "Ready", "True"), "{before:?}");
+    let conditions = &now.status.as_ref().unwrap().conditions;
+    let [cause] = conditions.as_slice() else {
+        panic!("{conditions:?}");
+    };
+    let row = (cause.r#type.as_str(), cause.status.as_str());
+    assert_eq!(row, ("Ready", "False"));
+    assert_eq!(
+        (cause.reason.as_str(), cause.message.as_str()),
+        ("NoChild", text)
+    );
 }
 
 #[tokio::test]

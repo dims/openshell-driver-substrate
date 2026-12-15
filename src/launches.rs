@@ -31,7 +31,7 @@ use crate::registry::{ExplicitStop, Failed, LaunchState, Launched, Owed, Registr
 use crate::substrate::ActorWriter;
 use crate::supervision::reading;
 use crate::tickets::Tickets;
-use crate::verdict::owed;
+use crate::verdict::{of_boot, owed};
 use crate::watch::Notices;
 
 /// After the pool took a launch, the reply to the agent waits this long
@@ -831,6 +831,31 @@ impl Launches {
         }
     }
 
+    /// The start of the launch `(uid, route, generation)` of `actor` worked:
+    /// the entry has no cause and no explicit stop from now on. Nothing
+    /// for another launch, and for one that is not `launched`. After a
+    /// write that failed the start worked all the same: its launch
+    /// superseded that cause and took the place of that stop.
+    pub(crate) fn replaced(&self, actor: &str, uid: &str, route: &str, generation: &str) {
+        let cleared = self.registry.change(actor, |view| {
+            let launch = view.launch.as_ref()?;
+            let own =
+                launch.actor_uid == uid && launch.route == route && launch.generation == generation;
+            let clear = view.failed.is_some() || view.stop.is_some();
+            if !own || launch.state != LaunchState::Launched || !clear {
+                return None;
+            }
+            Some(View {
+                failed: None,
+                stop: None,
+                ..view.clone()
+            })
+        });
+        if let Err(err) = cleared {
+            tracing::warn!(actor, %err, "the driver did not clear the cause of an earlier boot");
+        }
+    }
+
     /// The resume of a start of the actor `(actor, uid)` failed, and `read`
     /// is one read of the actor after it. `route` is the one of the launch
     /// of that start. The boot of an actor that is suspended, crashed, gone
@@ -902,6 +927,11 @@ impl Launches {
     /// the relay of the agent dials the front with. The record of the
     /// launch is on the disk before the pool gets the registration. A
     /// launch whose start ended changes no record and gives `OVER`.
+    ///
+    /// `publish` gives the manifest to the agents that wait for it. It
+    /// runs with the lock of the tickets, in the section that makes the
+    /// launch `launched`: a cause of the start comes before both or after
+    /// both.
     pub async fn launch(
         self: &Arc<Self>,
         actor: &str,
@@ -909,6 +939,7 @@ impl Launches {
         launch: &Launch,
         workdir: &str,
         key: &leaf::ClientKey,
+        publish: impl FnOnce(&Manifest),
     ) -> Result<Manifest, String> {
         let leaf = self
             .issuer
@@ -982,13 +1013,26 @@ impl Launches {
             route = %route,
             "launch"
         );
+        let manifest = launch.manifest(Relay {
+            listen: CONTROL_ADDRESS,
+            host: self.front.host.clone(),
+            port: self.front.port,
+            ca_pem: self.front.ca_pem.clone(),
+            cert_pem: leaf.pem,
+        });
         // The start of the boot goes on, and the boot is not over.
         let launched = self.tickets.while_held(actor, uid, &launch.generation, || {
             let launching = [LaunchState::Launching];
-            self.registry
-                .move_launch(actor, route, &launching, LaunchState::Launched)
+            let moved = self
+                .registry
+                .move_launch(actor, route, &launching, LaunchState::Launched);
+            let launched = matches!(moved, Ok(Some(_)));
+            if launched {
+                publish(&manifest);
+            }
+            launched
         });
-        if !matches!(launched, Some(Ok(Some(_)))) {
+        if launched != Some(true) {
             self.retire_route(actor, route, "the start of the boot ended");
             log("the boot is over");
             return Err(OVER.to_string());
@@ -1000,13 +1044,7 @@ impl Launches {
             launch.generation.clone(),
         ));
         log("launched");
-        Ok(launch.manifest(Relay {
-            listen: CONTROL_ADDRESS,
-            host: self.front.host.clone(),
-            port: self.front.port,
-            ca_pem: self.front.ca_pem.clone(),
-            cert_pem: leaf.pem,
-        }))
+        Ok(manifest)
     }
 
     /// The first reading that shows the instance of `sandbox` at its
@@ -1037,7 +1075,7 @@ impl Launches {
         }
         for (actor, launch) in self.registry.launches() {
             let view = self.registry.view(&actor).unwrap_or_default();
-            let failed = view.cause(&launch.actor_uid).is_some();
+            let failed = of_boot(&view, &launch);
             match launch.state {
                 LaunchState::Launching => {
                     self.retire_route(&actor, &launch.route, "the driver started again");
@@ -1229,7 +1267,10 @@ pub(crate) mod tests {
             let start = self.tickets.put(id, "u1", launch.clone(), || true).unwrap();
             start.arm();
             let key = leaf::spki_der(tls_spki).unwrap();
-            self.launches.launch(id, "u1", &launch, "/app", &key).await
+            let publish = |_: &Manifest| ();
+            self.launches
+                .launch(id, "u1", &launch, "/app", &key, publish)
+                .await
         }
 
         /// The record of a launch of the sandbox `id` that the pool took.
@@ -1500,7 +1541,7 @@ pub(crate) mod tests {
         start.arm();
         let launched = pooled
             .launches
-            .launch("s1", "u1", &second, "/app", &key)
+            .launch("s1", "u1", &second, "/app", &key, |_| ())
             .await;
         launched.unwrap();
         let record = pooled.registry.launch("s1").unwrap();
@@ -1511,7 +1552,7 @@ pub(crate) mod tests {
 
         let late = pooled
             .launches
-            .launch("s1", "u1", &first, "/app", &key)
+            .launch("s1", "u1", &first, "/app", &key, |_| ())
             .await;
         assert_eq!(late.unwrap_err(), OVER);
         assert_eq!(pooled.registry.launch("s1"), Some(record.clone()));

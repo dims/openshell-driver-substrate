@@ -22,6 +22,7 @@ use tokio_stream::StreamExt;
 use tonic::{Code, Request, Status};
 
 use crate::ateapi::{self, ActorState};
+use crate::conditions::actor_to_driver_sandbox;
 use crate::config::{self, Config};
 use crate::fake::{CRASH_MESSAGE, FakeControl};
 use crate::frontapi::Term;
@@ -29,8 +30,10 @@ use crate::launches::tests::{Pooled, pooled_of};
 use crate::launches::{Launches, Since};
 use crate::leaf::tests::{ca, ca_until, client_key};
 use crate::plan::tests::{launch_authentication, launch_of};
-use crate::registry::{ExplicitStop, Failed, LaunchState, Launched, Owed, Registry, Target, View};
-use crate::tickets::{Answer, Reported, Tickets};
+use crate::registry::{
+    ExplicitStop, Failed, LaunchState, Launched, Owed, Registry, Source, Target, View,
+};
+use crate::tickets::{Answer, Cause, Reported, Tickets};
 use crate::watch::{Notice, Notices, WatchStream};
 use crate::{SubstrateComputeDriver, plan, shape, startup, substrate};
 
@@ -150,11 +153,19 @@ async fn agent(
     let Answer::First { launch, outcome } = asked else {
         return None;
     };
-    let launched = launches.launch(name, uid, &launch, "/sandbox", &key).await;
-    let generation = launched.as_ref().ok().map(|m| m.generation.clone());
-    let launched = launched.map_err(|text| tickets.launch_failed(name, uid, &launch, text));
-    outcome.send_replace(Some(launched));
-    generation
+    let publish = |manifest: &wire::Manifest| {
+        outcome.send_replace(Some(Ok(manifest.clone())));
+    };
+    let launched = launches.launch(name, uid, &launch, "/sandbox", &key, publish);
+    match launched.await {
+        Ok(manifest) => Some(manifest.generation),
+        Err(text) => {
+            let kept = |cause: Cause<'_>, text: String| launches.keep(name, uid, cause, &text);
+            tickets.launch_failed(name, uid, &launch, text.clone(), kept);
+            outcome.send_replace(Some(Err(text)));
+            None
+        }
+    }
 }
 
 fn sandbox(id: &str) -> DriverSandbox {
@@ -371,12 +382,18 @@ fn generation_of(tickets: &Tickets, id: &str) -> Option<String> {
     }
 }
 
+/// The text of the cause that the registry has for `s1`.
+fn cause_text(f: &Fixture) -> Option<String> {
+    let view = f.driver.registry.view("s1")?;
+    view.failed.map(|failed| failed.text)
+}
+
 /// What the driver does with a report of the agent of the first actor of
 /// `s1`, as the endpoint gives it to the tickets.
-fn reported(launches: &Launches, about: Option<&str>, text: &str) -> Reported {
-    let record = || launches.registry.launch("s1");
+fn reported(launches: &Arc<Launches>, about: Option<&str>, text: &str) -> Reported {
+    let kept = |cause: Cause<'_>, text: String| launches.keep("s1", "uid-1", cause, &text);
     let tickets = &launches.tickets;
-    tickets.report("s1", "uid-1", about, text.to_string(), record)
+    tickets.report("s1", "uid-1", about, text.to_string(), kept)
 }
 
 /// What a hook of the fake reads of the launch of `s1` and of the pool: the

@@ -10,7 +10,6 @@ use crate::ateapi;
 use crate::launches::activation;
 use crate::lifecycle::another_boot;
 use crate::registry::{Failed, LaunchState, Source, View};
-use crate::tickets::Tickets;
 
 /// `Ready` reasons the gateway treats as transient. Any reason not on its
 /// allowlist (`is_terminal_failure_reason` in openshell-server) turns a
@@ -28,17 +27,12 @@ const REASON_NO_LAUNCH: &str = "NoLaunch";
 /// it is in `view` when the driver recorded one, and the gateway takes the
 /// name from every snapshot, so an actor with no recorded name shows under
 /// its id. `spec` is `None`: the gateway already has the spec it gave us at
-/// create time. `tickets` has what an agent of the actor reported since
-/// the last start. `view` is what the registry has of the sandbox at the
+/// create time. `view` is what the registry has of the sandbox at the
 /// moment of the read of `actor`: the caller took it before and after that
-/// read, and the two are equal. Nothing for an actor with no entry.
-pub(crate) fn actor_to_driver_sandbox(
-    actor: &ateapi::Actor,
-    tickets: &Tickets,
-    view: Option<&View>,
-) -> DriverSandbox {
+/// read, and the two are equal. Nothing for an actor with no entry. The
+/// sandbox is of that pair only: this reads no registry and no ticket.
+pub(crate) fn actor_to_driver_sandbox(actor: &ateapi::Actor, view: Option<&View>) -> DriverSandbox {
     let meta = actor.metadata.clone().unwrap_or_default();
-    let failed = tickets.failed(&meta.name, &meta.uid);
     let no_entry = View::default();
     let name = view.map(|view| view.name.as_str());
     DriverSandbox {
@@ -49,16 +43,12 @@ pub(crate) fn actor_to_driver_sandbox(
             .to_string(),
         namespace: meta.atespace.clone(),
         spec: None,
-        status: Some(actor_to_driver_status(
-            actor,
-            failed.as_deref().unwrap_or_default(),
-            view.unwrap_or(&no_entry),
-        )),
+        status: Some(actor_to_driver_status(actor, view.unwrap_or(&no_entry))),
         workspace: meta.atespace,
     }
 }
 
-fn actor_to_driver_status(actor: &ateapi::Actor, failed: &str, view: &View) -> DriverSandboxStatus {
+fn actor_to_driver_status(actor: &ateapi::Actor, view: &View) -> DriverSandboxStatus {
     let name = actor
         .metadata
         .as_ref()
@@ -76,7 +66,7 @@ fn actor_to_driver_status(actor: &ateapi::Actor, failed: &str, view: &View) -> D
         instance_id,
         agent_fd: String::new(),
         sandbox_fd: String::new(),
-        conditions: actor_state_conditions(actor, failed, view),
+        conditions: actor_state_conditions(actor, view),
         deleting: state == ateapi::ActorState::Deleting,
         resolved_identity: None,
         fence_evidence: None,
@@ -124,13 +114,12 @@ fn reason(cause: &Failed) -> &'static str {
 ///   stop as confirmed. The row of a `stopping` launch has no time limit:
 ///   only a stop or a start of the sandbox ends it.
 /// - The cause of the sandbox (`View::cause`): an Error with its text, in
-///   each state, until an explicit stop acknowledges it.
-/// - RUNNING is Ready. `failed` is the report of an agent: a container of
-///   the actor has no child. The actor still runs, so Substrate's state
-///   does not show it. It is an Error too, and the next start runs a new
-///   child. An actor that runs with no launch of its boot that is
-///   `launched` or `stopping` is an Error too: the pool has no instance
-///   for its sandbox.
+///   each state, until an explicit stop acknowledges it. The report of an
+///   agent is such a cause: a container of the actor has no child, and
+///   Substrate's state does not show it.
+/// - RUNNING is Ready. An actor that runs with no launch of its boot that
+///   is `launched` or `stopping` is an Error: the pool has no instance for
+///   its sandbox.
 /// - A suspended actor with a confirmed stop is Stopped: `Ready=False`
 ///   with `ContainerStopped`, and the text of the cause that the stop
 ///   acknowledged as its message. One with a snapshot is Stopped too,
@@ -140,11 +129,7 @@ fn reason(cause: &Failed) -> &'static str {
 ///   revert of a crash before its first stop. That one waits for a start.
 /// - A crashed actor is a deliberate Error: it needs `RevertActor`. Its
 ///   message carries Substrate's reason, when there is one.
-fn actor_state_conditions(
-    actor: &ateapi::Actor,
-    failed: &str,
-    view: &View,
-) -> Vec<DriverCondition> {
+fn actor_state_conditions(actor: &ateapi::Actor, view: &View) -> Vec<DriverCondition> {
     use ateapi::ActorState::{
         Crashed, Deleting, Resuming, Reverting, Running, Suspended, Suspending, Unspecified,
     };
@@ -197,12 +182,6 @@ fn actor_state_conditions(
             std::iter::once(progress).chain(cause).collect()
         }
         _ if cause.is_some() => cause.into_iter().collect(),
-        Running if !failed.is_empty() => vec![condition(
-            "Ready",
-            "False",
-            REASON_NO_CHILD,
-            &format!("a container of the actor has no child: {failed}"),
-        )],
         Running if launch.is_none() => vec![condition(
             "Ready",
             "False",
@@ -264,13 +243,8 @@ fn actor_state_conditions(
             "False",
             "ActorCrashed",
             &format!(
-                "actor crashed{}{crash}{}{failed}; it needs RevertActor before it can start",
+                "actor crashed{}{crash}; it needs RevertActor before it can start",
                 if crash.is_empty() { "" } else { ": " },
-                if failed.is_empty() {
-                    ""
-                } else {
-                    "; an agent reported: "
-                }
             ),
         )],
     }
@@ -510,21 +484,15 @@ mod tests {
             ),
         ];
 
-        let cases = states.iter().flat_map(|state| {
-            let reports = [
-                ("", true),
-                ("", false),
-                ("no child", true),
-                ("no child", false),
-            ];
-            reports.map(|(failed, snapshot)| (*state, failed, snapshot))
-        });
-        for (state, failed, snapshot) in cases {
+        let cases = states
+            .iter()
+            .flat_map(|state| [true, false].map(|snapshot| (*state, snapshot)));
+        for (state, snapshot) in cases {
             for (view, pending, confirmed, text, stopping) in &views {
                 let (pending, confirmed, stopping) = (*pending, *confirmed, *stopping);
                 let named = matches!(state, Running | Suspending | Reverting).then_some("x1");
-                let conds = actor_state_conditions(&actor(state, snapshot, named), failed, view);
-                let case = format!("{state:?} {failed:?} {snapshot} {view:?}: {conds:?}");
+                let conds = actor_state_conditions(&actor(state, snapshot, named), view);
+                let case = format!("{state:?} {snapshot} {view:?}: {conds:?}");
                 let has = |t: &str, s: &str| conds.iter().any(|c| c.r#type == t && c.status == s);
                 let is = |t: &str, s: &str, reason: &str| {
                     conds
@@ -595,14 +563,6 @@ mod tests {
                     // The cause is an Error in each state, and no row says
                     // Stopped beside it.
                     _ if shows_cause => assert_eq!(conds, [cause_row], "{case}"),
-                    // The actor runs and a container of it does not.
-                    Running if !failed.is_empty() => {
-                        assert!(
-                            is("Ready", "False", "NoChild") && conds.len() == 1,
-                            "{case}"
-                        );
-                        assert!(conds[0].message.ends_with(": no child"), "{case}");
-                    }
                     // The pool has no instance for the boot of the actor.
                     Running if !counts => {
                         assert!(
@@ -643,12 +603,6 @@ mod tests {
                     Crashed => {
                         assert!(
                             is("Ready", "False", "ActorCrashed") && conds.len() == 1,
-                            "{case}"
-                        );
-                        let message = &conds[0].message;
-                        assert_eq!(
-                            message.contains("an agent reported: no child"),
-                            !failed.is_empty(),
                             "{case}"
                         );
                     }
@@ -694,9 +648,8 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            let tickets = Tickets::default();
             let view = registry.view("a");
-            let sandbox = actor_to_driver_sandbox(&actor, &tickets, view.as_ref());
+            let sandbox = actor_to_driver_sandbox(&actor, view.as_ref());
             let condition = sandbox.status.unwrap().conditions.remove(0);
             (condition.status, condition.message)
         };

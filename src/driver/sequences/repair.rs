@@ -53,6 +53,22 @@ fn fenced(f: &Fixture) -> Launched {
     view.unwrap().unwrap().launch.unwrap()
 }
 
+/// `fenced`, for a driver that owes the revert of the boot.
+fn owes_revert(f: &Fixture) {
+    fenced(f);
+    let reverts = |view: &View| {
+        let failed = view.failed.clone()?;
+        Some(View {
+            failed: Some(Failed {
+                owes: Some(Owed::Revert),
+                ..failed
+            }),
+            ..view.clone()
+        })
+    };
+    f.driver.registry.change("s1", reverts).unwrap().unwrap();
+}
+
 const CALLS: [&str; 2] = ["GetActor s1", "SuspendActor s1"];
 
 #[tokio::test(start_paused = true)]
@@ -254,6 +270,40 @@ async fn a_driver_that_starts_again_suspends_the_boot_that_it_owes() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_driver_that_starts_again_reverts_the_boot_that_it_owes() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    owes_revert(&f);
+    let again = f.again().await;
+    f.fake.take_calls();
+    tokio::time::sleep(SECOND * 3 / 2).await;
+    assert_eq!(f.fake.take_calls(), ["GetActor s1", "RevertActor s1"]);
+    assert_eq!(owes(&again), None);
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+    tokio::time::sleep(Duration::from_secs(200)).await;
+    assert_eq!(f.fake.take_calls(), [""; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_revert_that_the_driver_owes_goes_to_an_actor_that_runs_or_reverts() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    owes_revert(&f);
+    // Substrate reverts no actor that suspends: the read sends nothing.
+    f.fake.set_actor_state("s1", ActorState::Suspending);
+    let again = f.again().await;
+    f.fake.take_calls();
+    tokio::time::sleep(SECOND * 3 / 2).await;
+    assert_eq!(f.fake.take_calls(), ["GetActor s1"]);
+    assert_eq!(owes(&again), Some(Owed::Revert));
+    f.fake.set_actor_state("s1", ActorState::Reverting);
+    tokio::time::sleep(SECOND * 2).await;
+    assert_eq!(f.fake.take_calls(), ["GetActor s1", "RevertActor s1"]);
+    assert_eq!(owes(&again), None);
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_suspend_of_a_failed_boot_waits_while_it_is_not_due() {
     // A pending stop on the revert path, and a launch of another boot
     // than the one of the cause.
@@ -336,18 +386,7 @@ async fn an_explicit_stop_that_is_confirmed_ends_the_suspend_that_the_driver_owe
 async fn the_mark_of_an_explicit_stop_ends_the_revert_that_the_driver_owes() {
     let f = fixture();
     f.create("s1").await.unwrap();
-    fenced(&f);
-    let reverts = |view: &View| {
-        let failed = view.failed.clone()?;
-        Some(View {
-            failed: Some(Failed {
-                owes: Some(Owed::Revert),
-                ..failed
-            }),
-            ..view.clone()
-        })
-    };
-    f.driver.registry.change("s1", reverts).unwrap().unwrap();
+    owes_revert(&f);
     // The stop has its mark before its first read, which fails.
     f.fake.fail_next("GetActor", no_connection());
     f.stop("s1").await.unwrap_err();
@@ -435,7 +474,7 @@ async fn the_cause_and_the_suspend_of_a_later_boot_take_the_place_of_the_ones_be
     f.start("s1", "generation-2").await.unwrap();
     let second = f.launch("s1");
     let boot = f.fake.activation("s1");
-    assert!(cause(&f).unwrap().superseded);
+    assert_eq!(cause(&f), None);
     assert!(has(&f.get("s1").await, "Ready", "True"));
     f.fake.take_calls();
     fails(&f, &second).await;
@@ -473,4 +512,166 @@ async fn an_actor_that_runs_with_no_launch_of_its_boot_is_not_ready() {
     // The start after it runs a boot with a launch.
     again.start("s1", "generation-2").await.unwrap();
     assert!(has(&again.get("s1").await, "Ready", "True"));
+}
+
+const CHILD_ENDED: &str = "the sandbox container: the child ended";
+
+#[tokio::test(start_paused = true)]
+async fn a_report_of_an_agent_ends_the_boot_that_runs_and_the_driver_suspends_its_actor() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let launch = f.launch("s1");
+    let about = Some(launch.generation.as_str());
+    f.fake.take_calls();
+    // A call of the actor has its turn: the boot ends before the answer
+    // to the agent, with no turn.
+    let turn = f.pooled.launches.turn("s1").await;
+    let first = reported(&f.pooled.launches, about, CHILD_ENDED);
+    assert_eq!(first, Reported::First);
+    assert!(f.is_over(&launch));
+    let failed = Failed {
+        source: Source::Agent,
+        owes: Some(Owed::Suspend),
+        ..Failed::of(&launch, CHILD_ENDED.to_string())
+    };
+    assert_eq!(cause(&f), Some(failed));
+    // A task suspends the actor after that call, and no call reverts it.
+    tokio::time::sleep(SECOND).await;
+    assert_eq!(f.fake.take_calls(), [""; 0]);
+    drop(turn);
+    f.fake
+        .fail_next("SuspendActor", Status::unavailable("no connection"));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(f.fake.take_calls(), CALLS);
+    assert_eq!(owes(&f), Some(Owed::Suspend));
+    tokio::time::sleep(SECOND).await;
+    assert_eq!(f.fake.take_calls(), CALLS);
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+    assert_eq!(owes(&f), None);
+
+    // The agent says it again, also to a driver that started again: the
+    // registry knows the report of that generation.
+    for f in [f.again().await, f] {
+        let launches = &f.pooled.launches;
+        assert_eq!(reported(launches, about, "a later text"), Reported::Known);
+        let other = reported(launches, Some("another generation"), CHILD_ENDED);
+        assert_eq!(other, Reported::NoBoot);
+        assert_eq!(cause(&f).unwrap().text, CHILD_ENDED);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_that_the_registry_does_not_write_changes_nothing_and_comes_again() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let launch = f.launch("s1");
+    let about = Some(launch.generation.as_str());
+    f.fake.take_calls();
+    let blocked = f._dir.path().join("sandboxes/s1.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let unkept = reported(&f.pooled.launches, about, CHILD_ENDED);
+    assert_eq!(unkept, Reported::Unkept);
+    tokio::time::sleep(SECOND).await;
+    assert_eq!(f.launch("s1"), launch);
+    assert!(f.admits(&launch) && !f.pooled.withdrawn(&launch.route));
+    assert_eq!(cause(&f), None);
+    assert_eq!(f.fake.take_calls(), [""; 0]);
+
+    std::fs::remove_dir(blocked).unwrap();
+    let first = reported(&f.pooled.launches, about, CHILD_ENDED);
+    assert_eq!(first, Reported::First);
+    assert!(f.is_over(&launch));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_of_no_boot_that_runs_changes_nothing() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let launch = f.launch("s1");
+    f.fake.take_calls();
+    let keep = |uid: &str, generation: &str| {
+        let cause = Cause::Boot(generation);
+        f.pooled.launches.keep("s1", uid, cause, CHILD_ENDED)
+    };
+    // Another generation, and another actor of the name.
+    assert_eq!(keep("uid-1", "another generation"), Reported::NoBoot);
+    assert_eq!(keep("uid-2", &launch.generation), Reported::NoBoot);
+    assert_eq!(f.launch("s1"), launch);
+    // A launch whose boot did not begin.
+    let launching = Launched {
+        state: LaunchState::Launching,
+        ..launch.clone()
+    };
+    f.driver
+        .registry
+        .put_launch("s1", launching.clone())
+        .unwrap();
+    assert_eq!(keep("uid-1", &launch.generation), Reported::NoBoot);
+    assert_eq!(f.launch("s1"), launching);
+    tokio::time::sleep(SECOND).await;
+    assert_eq!(cause(&f), None);
+    assert!(!f.pooled.withdrawn(&launch.route));
+    assert_eq!(f.fake.take_calls(), [""; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_boot_beside_the_cause_of_a_later_start_ends_and_that_cause_stays() {
+    for path in ["the watcher that runs", "recover", "a report"] {
+        let f = fixture();
+        f.create("s1").await.unwrap();
+        let launch = f.launch("s1");
+        let about = Some(launch.generation.as_str());
+        // A later start of the actor failed with no launch of its own:
+        // the entry has its cause, and the boot before it runs still.
+        let later = Failed {
+            route: "a-later-route".to_string(),
+            generation: "a-later-generation".to_string(),
+            activation: None,
+            ..Failed::of(&launch, "no room".to_string())
+        };
+        let slot = |failed: &Failed| {
+            let failed = Some(failed.clone());
+            let slot = move |view: &View| {
+                Some(View {
+                    failed: failed.clone(),
+                    ..view.clone()
+                })
+            };
+            f.driver.registry.change("s1", slot).unwrap();
+        };
+        if path == "recover" {
+            // No watcher reads the boot, as in a driver that started
+            // again: the one of this process ends at the cause of its
+            // boot, and `recover` starts one beside the later cause.
+            slot(&Failed::of(&launch, SUPERVISOR_FAILED.to_string()));
+            tokio::time::sleep(TWO_READINGS).await;
+            slot(&later);
+            f.pooled.launches.recover();
+        } else {
+            slot(&later);
+        }
+        f.fake.take_calls();
+
+        if path == "a report" {
+            let reported = reported(&f.pooled.launches, about, CHILD_ENDED);
+            assert_eq!(reported, Reported::NoBoot, "{path}");
+        } else {
+            fails(&f, &launch).await;
+        }
+        assert!(f.is_over(&launch), "{path}");
+        // The cause of the later start is as it was, and no call suspends
+        // the actor.
+        tokio::time::sleep(SECOND).await;
+        assert_eq!(cause(&f), Some(later.clone()), "{path}");
+        assert_eq!(f.fake.take_calls(), [""; 0], "{path}");
+
+        // The agent of the boot reports to a driver that started again.
+        let f = f.again().await;
+        f.fake.take_calls();
+        let reported = reported(&f.pooled.launches, about, CHILD_ENDED);
+        assert_eq!(reported, Reported::NoBoot, "{path}");
+        tokio::time::sleep(SECOND).await;
+        assert_eq!(cause(&f), Some(later), "{path}");
+        assert_eq!(f.fake.take_calls(), [""; 0], "{path}");
+    }
 }
