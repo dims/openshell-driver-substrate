@@ -154,6 +154,10 @@ spec:
           readinessProbe:
             tcpSocket:
               port: ready
+            # The first probe can come before the driver's answer. The next
+            # one comes soon, so that the Service has a new front in time
+            # for the sandboxes to connect again.
+            periodSeconds: 1
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
