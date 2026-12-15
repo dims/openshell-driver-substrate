@@ -65,7 +65,7 @@ fi
 # depend on GitHub.
 have=$(git -C "$SUBSTRATE" rev-parse -q --verify "$SUBSTRATE_REF^{commit}" || true)
 [ "$have" = "$SUBSTRATE_REF" ] || git -C "$SUBSTRATE" fetch -q upstream
-git -C "$SUBSTRATE" checkout -q --detach "$SUBSTRATE_REF"
+git -C "$SUBSTRATE" checkout -q --detach "$SUBSTRATE_REF^{commit}"
 REV=$(git -C "$SUBSTRATE" rev-parse --short HEAD)
 echo "substrate $(git -C "$SUBSTRATE" log -1 --format='%h %s')"
 (cd "$SUBSTRATE" && go build -o "$WORK/bin/kubectl-ate" ./cmd/kubectl-ate)
