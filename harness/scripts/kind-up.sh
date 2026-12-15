@@ -61,7 +61,10 @@ if [ ! -d "$SUBSTRATE/.git" ]; then
   git clone -q https://github.com/agent-substrate/substrate.git "$SUBSTRATE"
   git -C "$SUBSTRATE" remote rename origin upstream
 fi
-git -C "$SUBSTRATE" fetch -q upstream
+# A full commit id that the clone has needs no fetch, so a rerun does not
+# depend on GitHub.
+have=$(git -C "$SUBSTRATE" rev-parse -q --verify "$SUBSTRATE_REF^{commit}" || true)
+[ "$have" = "$SUBSTRATE_REF" ] || git -C "$SUBSTRATE" fetch -q upstream
 git -C "$SUBSTRATE" checkout -q --detach "$SUBSTRATE_REF"
 REV=$(git -C "$SUBSTRATE" rev-parse --short HEAD)
 echo "substrate $(git -C "$SUBSTRATE" log -1 --format='%h %s')"
