@@ -341,7 +341,11 @@ impl Registry {
         }
         let mut entries = self.lock();
         let entry = match entries.get(actor) {
-            Some(entry) if entry.name == name => return Ok(()),
+            // No write for an entry of that name that names an actor. An
+            // entry of no actor goes to the file again: the write of a uid
+            // can fail after its rename, and the file then names an actor
+            // that the map does not.
+            Some(entry) if entry.name == name && entry.view().uid().is_some() => return Ok(()),
             Some(entry) => Entry {
                 name: name.to_string(),
                 ..entry.clone()
@@ -361,15 +365,25 @@ impl Registry {
     }
 
     /// The sandbox of `actor` is of the actor `uid`, which a create of the
-    /// sandbox made now. The name was free for that create, so another
-    /// actor that the entry names is gone: its launch, its cause and its
-    /// stop go in the same write. The caller ends that launch first.
+    /// sandbox made now. A create sends `CreateActor` only for an entry
+    /// that names no actor, which has no launch, no cause and no stop.
     /// Nothing for an actor that runs no sandbox of this driver.
     pub fn bind(&self, actor: &str, uid: &str) -> std::io::Result<()> {
+        self.rebind(actor, Some(uid))
+    }
+
+    /// The sandbox of `actor` is of no actor: a read showed that the one
+    /// that the entry names is gone. Its launch, its cause and its stop
+    /// go in the same write. The caller ends that launch first. Nothing
+    /// for an entry of no actor.
+    pub fn unbind(&self, actor: &str) -> std::io::Result<()> {
+        self.rebind(actor, None)
+    }
+
+    /// The entry of `actor` names `uid` and has nothing of another actor.
+    fn rebind(&self, actor: &str, uid: Option<&str>) -> std::io::Result<()> {
         let mut entries = self.lock();
-        let other = entries
-            .get(actor)
-            .filter(|entry| entry.view().uid() != Some(uid));
+        let other = entries.get(actor).filter(|entry| entry.view().uid() != uid);
         let Some(entry) = other else {
             return Ok(());
         };
@@ -377,7 +391,7 @@ impl Registry {
             launch: None,
             failed: None,
             stop: None,
-            actor_uid: Some(uid.to_string()),
+            actor_uid: uid.map(str::to_string),
             ..entry.clone()
         };
         write_through(&self.dir, actor, &entry)?;

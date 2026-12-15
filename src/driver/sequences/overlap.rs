@@ -32,6 +32,24 @@ fn a_later_launch_before_the_next_read(f: &Fixture) -> Launched {
     later
 }
 
+/// As `a_later_launch_before_the_next_read`, at the second read of a
+/// create again: its first read is before what the create saw.
+fn a_later_launch_before_the_second_read(f: &Fixture) -> Launched {
+    let later = Launched {
+        route: "a-later-route".to_string(),
+        ..f.launch("s1")
+    };
+    f.fake.before("GetActor", {
+        let (registry, later) = (f.driver.registry.clone(), later.clone());
+        move |fake| {
+            fake.before("GetActor", move |_| {
+                drop(registry.put_launch("s1", later).unwrap());
+            });
+        }
+    });
+    later
+}
+
 const LAUNCH_CHANGED: &str = "a launch of actor s1 began or ended during this call";
 
 /// The driver refused a call: `ended`. The launch `later` is as the
@@ -67,7 +85,7 @@ async fn a_create_again_ends_no_launch_that_began_after_it_took_what_it_saw() {
     let f = fixture();
     f.create("s1").await.unwrap();
     child_ended(&f, f.launch("s1"));
-    let later = a_later_launch_before_the_next_read(&f);
+    let later = a_later_launch_before_the_second_read(&f);
     let created = f.create("s1").await;
     refused_and_left(&f, created, &later);
     assert_eq!(f.state("s1"), Some(ActorState::Running));

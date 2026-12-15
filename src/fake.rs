@@ -205,6 +205,14 @@ impl FakeControl {
         fake.actors.insert(name.to_string(), actor);
     }
 
+    /// The actor `name` is gone, with its policy: what Substrate does when
+    /// it ends a delete whose answer did not come.
+    pub fn remove_actor(&self, name: &str) {
+        let mut fake = self.state();
+        fake.policies.remove(name);
+        fake.actors.remove(name);
+    }
+
     /// `agents` runs at each wakeup of an actor, by its name and uid,
     /// before `ResumeActor` returns.
     pub fn at_wakeup<F, Fut>(&self, agents: F)

@@ -483,6 +483,47 @@ impl SubstrateComputeDriver {
         Ok(ours.then(|| read.metadata.unwrap_or_default().uid))
     }
 
+    /// Ok when `read`, the actor that the name has, is the actor of the
+    /// sandbox of `actor` with the template `template`: the answer of a
+    /// create for each read that returned Ok. A read that names another
+    /// uid than the entry proves a later actor of the name: the boot of
+    /// the actor of the entry is over (`is_of`), also for a later actor of
+    /// another template. A read with no uid, and the uid of the entry with
+    /// another template, prove nothing.
+    fn is_sandbox_of(
+        &self,
+        actor: &str,
+        template: &str,
+        read: &ateapi::Actor,
+    ) -> Result<(), Status> {
+        let view = self.registry.view(actor).unwrap_or_default();
+        let uid = uid_of(read);
+        let later = if uid.is_empty() {
+            Ok(())
+        } else {
+            self.is_of(actor, &view, uid)
+        };
+        // An actor of another template is somebody else's.
+        let existing = read.actor_template.as_ref().map_or("", |t| t.name.as_str());
+        if existing != template {
+            return Err(Status::already_exists(format!(
+                "actor {actor} exists with template {existing}, not {template}"
+            )));
+        }
+        // For an actor that was there, the same template is no proof.
+        if view.uid().is_none() {
+            return Err(Status::failed_precondition(format!(
+                "the actor {actor} exists, and no create of the sandbox got it from Substrate: delete the sandbox and create it again"
+            )));
+        }
+        if uid.is_empty() {
+            return Err(Status::unavailable(format!(
+                "a read of actor {actor} names no uid: the create sends no call for it"
+            )));
+        }
+        later
+    }
+
     /// Drop the registry entries of actors that no longer exist: a delete
     /// the driver did not see through, or a cluster rebuilt under the same
     /// state directory. `live` has the names of the actors of this driver.
@@ -807,6 +848,32 @@ impl ComputeDriver for SubstrateComputeDriver {
         self.registry
             .put(&actor_name, &sandbox.name)
             .map_err(|e| registry_error(&actor_name, &e))?;
+        // A create sends CreateActor only for an entry that names no actor:
+        // a delete of the sandbox finds the actor of a create whose answer
+        // did not come (`unbound`). For an entry that names an actor, one
+        // read says if that actor is gone: the entry is then of no actor.
+        let named = self.registry.view(&actor_name);
+        let mut named = named.and_then(|view| view.uid().map(str::to_string));
+        if named.is_some() {
+            let read = ateapi::GetActorRequest {
+                actor: Some(actor_ref.clone()),
+            };
+            match control.get_actor(read).await {
+                // The name has an actor: no CreateActor.
+                Ok(read) => self.is_sandbox_of(&actor_name, &template_name, &read)?,
+                Err(status) if status.code() == tonic::Code::NotFound => {
+                    self.launches
+                        .retire(&actor_name, "the actor of the sandbox is gone");
+                    self.registry
+                        .unbind(&actor_name)
+                        .map_err(|e| registry_error(&actor_name, &e))?;
+                    // As a delete: no report of the gone actor stays.
+                    self.tickets.forget(&actor_name);
+                    named = None;
+                }
+                Err(status) => return Err(status),
+            }
+        }
         let create = ateapi::CreateActorRequest {
             actor: Some(ateapi::Actor {
                 metadata: Some(ateapi::ResourceMetadata {
@@ -821,95 +888,80 @@ impl ComputeDriver for SubstrateComputeDriver {
                 ..Default::default()
             }),
         };
-        // In a task that has the turn: a create that the gateway drops
-        // keeps the turn until CreateActor answers, and the entry names
-        // the actor that the call made before a delete of the sandbox goes
-        // on.
-        let made = tokio::spawn({
-            let (writer, registry) = (self.control.clone(), self.registry.clone());
-            let (launches, name) = (self.launches.clone(), actor_name.clone());
-            let actor = Some(actor_ref.clone());
-            async move {
-                let made = match writer.create_actor(create).await {
-                    Ok(made) => {
-                        let uid = made.metadata.unwrap_or_default().uid;
-                        // The name was free: an actor that the entry names
-                        // is gone. Its boot is over before its launch goes.
-                        launches.retire(&name, "a create made a new actor of the name");
-                        match registry.bind(&name, &uid) {
-                            Ok(()) => Ok(uid),
-                            // No record names the new actor, and a delete
-                            // of the sandbox would name another: it goes.
-                            Err(e) => {
-                                let lost = registry_error(&name, &e);
-                                let options = Some(ateapi::DeleteOptions {
-                                    uid,
-                                    ..Default::default()
-                                });
-                                let request = ateapi::DeleteActorRequest { actor, options };
-                                match writer.delete_actor(request).await {
-                                    Ok(()) => Err(lost),
-                                    Err(status) => Err(Status::internal(format!(
-                                        "{}, and the actor that the create made stays: {}",
-                                        lost.message(),
-                                        status.message()
-                                    ))),
+        let _turn = match named {
+            Some(_) => turn,
+            None => {
+                // In a task that has the turn: a create that the gateway
+                // drops keeps the turn until CreateActor answers, and the
+                // entry names the actor that the call made before a delete
+                // of the sandbox goes on.
+                let made = tokio::spawn({
+                    let (writer, registry) = (self.control.clone(), self.registry.clone());
+                    let (name, actor) = (actor_name.clone(), Some(actor_ref.clone()));
+                    async move {
+                        let made = match writer.create_actor(create).await {
+                            Ok(made) => {
+                                let uid = made.metadata.unwrap_or_default().uid;
+                                match registry.bind(&name, &uid) {
+                                    Ok(()) => Ok(()),
+                                    // No record names the new actor: it goes.
+                                    Err(e) => {
+                                        let lost = registry_error(&name, &e);
+                                        let options = Some(ateapi::DeleteOptions {
+                                            uid,
+                                            ..Default::default()
+                                        });
+                                        let request = ateapi::DeleteActorRequest { actor, options };
+                                        match writer.delete_actor(request).await {
+                                            Ok(()) => Err(lost),
+                                            Err(status) => Err(Status::internal(format!(
+                                                "{}, and the actor that the create made stays: {}",
+                                                lost.message(),
+                                                status.message()
+                                            ))),
+                                        }
+                                    }
                                 }
                             }
-                        }
+                            Err(status) => Err(status),
+                        };
+                        (turn, made)
                     }
-                    Err(status) => Err(status),
-                };
-                (turn, made)
+                });
+                let (turn, made) = made
+                    .await
+                    .map_err(|e| Status::internal(format!("CreateActor of {actor_name}: {e}")))?;
+                match made {
+                    Ok(()) => turn,
+                    // No create of the sandbox got the actor of the name:
+                    // the entry names no actor, and the check below
+                    // refuses it.
+                    Err(status) if status.code() == tonic::Code::AlreadyExists => turn,
+                    Err(status) => return Err(status),
+                }
             }
-        });
-        let (_turn, made) = made
-            .await
-            .map_err(|e| Status::internal(format!("CreateActor of {actor_name}: {e}")))?;
-        // The actor of the sandbox: the one that this create made, else
-        // the one that the entry names. For an actor that was there, the
-        // same template is no proof.
-        let kept = match made {
-            Ok(uid) => Some(uid),
-            Err(status) if status.code() == tonic::Code::AlreadyExists => {
-                let kept = self.registry.view(&actor_name);
-                kept.and_then(|view| view.uid().map(str::to_string))
-            }
-            Err(status) => return Err(status),
         };
         let seen = self.launches.seen(&actor_name);
         // One read gives the template and the uid, so the resume is guarded
-        // to the actor whose template was checked. An actor of another
-        // template is somebody else's.
-        let actor = control
-            .get_actor(ateapi::GetActorRequest {
-                actor: Some(actor_ref.clone()),
-            })
-            .await?;
-        let existing = actor
-            .actor_template
-            .as_ref()
-            .map(|t| t.name.clone())
-            .unwrap_or_default();
-        if existing != template_name {
-            return Err(Status::already_exists(format!(
-                "actor {actor_name} exists with template {existing}, not {template_name}"
-            )));
-        }
-        let uid = actor.metadata.as_ref().map_or("", |m| m.uid.as_str());
-        match kept {
-            Some(kept) if kept == uid => {}
-            Some(kept) => {
-                return Err(Status::failed_precondition(format!(
-                    "the sandbox of {actor_name} is of the actor with the uid {kept}, and the name has the actor with the uid {uid}"
-                )));
+        // to the actor whose template was checked.
+        let read = ateapi::GetActorRequest {
+            actor: Some(actor_ref.clone()),
+        };
+        let actor = match control.get_actor(read).await {
+            Ok(actor) => actor,
+            Err(status) => {
+                // The actor of the entry is gone: its boot is over. The
+                // next create makes the entry one of no actor.
+                if status.code() == tonic::Code::NotFound {
+                    self.launches
+                        .retire(&actor_name, "the actor of the sandbox is gone");
+                }
+                return Err(status);
             }
-            None => {
-                return Err(Status::failed_precondition(format!(
-                    "the actor {actor_name} exists, and no create of the sandbox got it from Substrate: delete the sandbox and create it again"
-                )));
-            }
-        }
+        };
+        // The actor of the sandbox is the one that the entry names: the
+        // one that this create made, else the one of an earlier create.
+        self.is_sandbox_of(&actor_name, &template_name, &actor)?;
         // Before the first resume: the egress caches a missing policy.
         let rules = shape::egress_rules(&self.config);
         let policy = |metadata| ateapi::EgressPolicy {

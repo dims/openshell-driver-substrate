@@ -144,7 +144,8 @@ async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_acto
         f.fake.take_calls(),
         [
             format!("CreateActorTemplate {t}"),
-            "CreateActor s1".to_string(),
+            // The actor that the entry names is there: no CreateActor.
+            "GetActor s1".to_string(),
             "GetActor s1".to_string(),
             "CreateActorEgressPolicy s1".to_string(),
             "GetActorEgressPolicy s1".to_string(),
@@ -256,62 +257,18 @@ async fn create_again_refuses_an_actor_that_the_entry_does_not_name() {
             "the actor s1 exists, and no create of the sandbox got it from Substrate: delete the sandbox and create it again"
         };
         assert_eq!(err.message(), text);
-        // No policy and no resume for that actor, and the entry is as it was.
-        assert_eq!(f.fake.take_calls().last().unwrap(), "GetActor s1");
+        // No policy and no resume for that actor, and the entry names what
+        // it named. An entry that names an actor gets no CreateActor: its
+        // first read ends the create.
+        let calls: &[&str] = if names_an_actor {
+            &["GetActor s1"]
+        } else {
+            &["CreateActor s1", "GetActor s1"]
+        };
+        assert_eq!(calls_of_s1(&f), calls);
         assert_eq!(f.state("s1"), Some(ActorState::Suspended));
-        assert_eq!(f.driver.registry.view("s1"), before);
-    }
-}
-
-#[tokio::test]
-async fn a_create_that_makes_a_new_actor_of_the_name_ends_what_the_entry_has_of_the_actor_before() {
-    // The entry names the first actor, with a launch that goes on, then
-    // with a retired launch and an explicit stop.
-    for stopped in [false, true] {
-        let f = fixture();
-        f.create("s1").await.unwrap();
-        if stopped {
-            f.stop("s1").await.unwrap();
-        }
-        let before = f.launch("s1");
-        // That actor goes away with no delete of the sandbox, and the
-        // gateway creates the sandbox again. The create ends at its first
-        // call after CreateActor.
-        let request = ateapi::DeleteActorRequest {
-            actor: Some(ateapi::ObjectRef {
-                atespace: config().substrate.atespace,
-                name: "s1".to_string(),
-            }),
-            options: None,
-        };
-        substrate::ActorWriter::delete_actor(&*f.fake, request)
-            .await
-            .unwrap();
-        f.fake.fail_next("GetActor", no_connection());
-        f.create("s1").await.unwrap_err();
-
-        // The entry is of the actor that the create made, also on the disk.
-        let of_new = View {
-            name: "name-of-s1".to_string(),
-            actor_uid: Some("uid-3".to_string()),
-            ..View::default()
-        };
-        assert_eq!(
-            f.driver.registry.view("s1"),
-            Some(of_new.clone()),
-            "{stopped}"
-        );
-        let on_disk = Registry::open(f._dir.path().join("sandboxes")).unwrap();
-        assert_eq!(on_disk.view("s1"), Some(of_new), "{stopped}");
-        // The boot of the actor before is over.
-        assert!(f.pooled.withdrawn(&before.route), "{stopped}");
-        assert_eq!(f.term(&before), Term::Gone, "{stopped}");
-
-        // A delete of the sandbox names the new actor.
-        f.fake.take_calls();
-        assert!(f.delete("s1").await.unwrap(), "{stopped}");
-        assert_eq!(f.fake.take_calls(), ["DeleteActor s1"], "{stopped}");
-        assert_eq!(f.state("s1"), None, "{stopped}");
+        let uid = |view: Option<View>| view.and_then(|view| view.uid().map(str::to_string));
+        assert_eq!(uid(f.driver.registry.view("s1")), uid(before));
     }
 }
 
@@ -349,6 +306,7 @@ async fn a_delete_names_the_actor_of_a_create_that_came_after_a_delete_with_no_a
     assert_eq!(
         calls_of_s1(&f),
         [
+            "GetActor s1",
             "CreateActor s1",
             "GetActor s1",
             "CreateActorEgressPolicy s1"
@@ -389,7 +347,10 @@ async fn a_create_that_cannot_record_its_new_actor_deletes_that_actor() {
         assert!(text.starts_with("registry entry of s1: "), "{text}");
         let says = text.ends_with(", and the actor that the create made stays: no connection");
         assert_eq!(says, stays, "{text}");
-        assert_eq!(calls_of_s1(&f), ["CreateActor s1", "DeleteActor s1"]);
+        assert_eq!(
+            calls_of_s1(&f),
+            ["GetActor s1", "CreateActor s1", "DeleteActor s1"]
+        );
         // The new actor is gone, but for a delete that failed.
         let left = if stays {
             Some(ActorState::Suspended)
@@ -397,7 +358,8 @@ async fn a_create_that_cannot_record_its_new_actor_deletes_that_actor() {
             None
         };
         assert_eq!(f.state("s1"), left, "{stays}");
-        assert_eq!(f.driver.registry.view("s1").unwrap().uid(), Some("uid-1"));
+        // The entry is of no actor: a delete finds an actor that stays.
+        assert_eq!(f.driver.registry.view("s1").unwrap().uid(), None);
     }
 }
 
@@ -422,34 +384,283 @@ fn no_write_for_s1(f: &Fixture) {
 }
 
 #[tokio::test]
-async fn a_create_that_made_a_new_actor_ends_the_boot_of_the_actor_before_with_no_write() {
-    let f = fixture();
-    let before = live_after_a_delete_with_no_answer(&f).await;
-    no_write_for_s1(&f);
-    // The create makes a new actor, cannot record it, and deletes it.
-    let status = f.create("s1").await.unwrap_err();
-    assert_eq!(status.code(), Code::Internal);
-    assert_eq!(calls_of_s1(&f), ["CreateActor s1", "DeleteActor s1"]);
-    assert_eq!(f.state("s1"), None);
-    // Before a read or a list: the front gets no live route of the actor
-    // before.
-    assert_eq!(f.term(&before), Term::Gone);
-    assert!(f.pooled.withdrawn(&before.route));
-}
-
-#[tokio::test]
 async fn a_start_that_finds_a_later_actor_ends_the_boot_of_the_actor_before_with_no_write() {
     let f = fixture();
-    let before = live_after_a_delete_with_no_answer(&f).await;
-    // The create makes a new actor, and its answer does not come.
-    f.fake.lose_next_create_answer(no_connection());
-    let status = f.create("s1").await.unwrap_err();
-    assert_eq!(status.code(), Code::Unavailable);
+    f.create("s1").await.unwrap();
+    let before = f.launch("s1");
     assert!(matches!(f.term(&before), Term::Live { .. }));
+    // The name has a later actor, and the registry takes no write.
+    f.fake
+        .add_actor("s1", &template_name(), ActorState::Suspended);
     no_write_for_s1(&f);
     let status = f.start("s1", "generation-2").await.unwrap_err();
     assert_eq!(status.code(), Code::FailedPrecondition);
     assert_eq!(f.term(&before), Term::Gone);
     assert!(f.pooled.withdrawn(&before.route));
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+}
+
+const NO_CREATE_GOT_IT: &str = "the actor s1 exists, and no create of the sandbox got it from Substrate: delete the sandbox and create it again";
+
+#[tokio::test]
+async fn a_delete_finds_the_actor_of_a_create_with_no_answer_that_came_after_a_gone_actor() {
+    // The actor before ran or was stopped, and the driver goes on or
+    // starts again after the create.
+    for (live, again) in [(false, false), (false, true), (true, false), (true, true)] {
+        let f = fixture();
+        let before = if live {
+            live_after_a_delete_with_no_answer(&f).await
+        } else {
+            kept_after_a_delete_with_no_answer(&f).await;
+            f.launch("s1")
+        };
+        // The gateway starts the sandbox, gets NotFound, and creates it
+        // again with the same id. The answer of CreateActor does not come.
+        let status = f.start("s1", "generation-2").await.unwrap_err();
+        assert_eq!(status.code(), Code::NotFound, "{live} {again}");
+        f.fake.lose_next_create_answer(no_connection());
+        let status = f.create("s1").await.unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable, "{live} {again}");
+        assert_eq!(
+            calls_of_s1(&f),
+            ["GetActor s1", "GetActor s1", "CreateActor s1"]
+        );
+        // The entry is of no actor, and the boot of the actor before is
+        // over.
+        let of_none = View {
+            name: "name-of-s1".to_string(),
+            ..View::default()
+        };
+        assert_eq!(f.driver.registry.view("s1"), Some(of_none), "{live}");
+        assert_eq!(f.term(&before), Term::Gone, "{live} {again}");
+        assert!(f.pooled.withdrawn(&before.route), "{live} {again}");
+
+        // The next create names the way out, and the delete takes it.
+        let f = if again { f.again().await } else { f };
+        let status = f.create("s1").await.unwrap_err();
+        assert_eq!(
+            (status.code(), status.message()),
+            (Code::FailedPrecondition, NO_CREATE_GOT_IT),
+            "{live} {again}"
+        );
+        assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+        assert!(f.delete("s1").await.unwrap(), "{live} {again}");
+        assert_eq!(f.state("s1"), None, "{live} {again}");
+        assert!(!f.driver.registry.holds("s1"), "{live} {again}");
+    }
+}
+
+#[tokio::test]
+async fn a_create_that_cannot_unbind_a_gone_actor_sends_no_create_and_ends_its_boot() {
+    let f = fixture();
+    let before = live_after_a_delete_with_no_answer(&f).await;
+    no_write_for_s1(&f);
+    let status = f.create("s1").await.unwrap_err();
+    assert_eq!(status.code(), Code::Internal);
+    let text = status.message();
+    assert!(text.starts_with("registry entry of s1: "), "{text}");
+    assert_eq!(calls_of_s1(&f), ["GetActor s1"]);
+    assert_eq!(f.state("s1"), None);
+    assert_eq!(f.driver.registry.view("s1").unwrap().uid(), Some("uid-1"));
+    // The boot of the gone actor is over all the same.
+    assert_eq!(f.term(&before), Term::Gone);
+    assert!(f.pooled.withdrawn(&before.route));
+}
+
+#[tokio::test]
+async fn a_create_sends_no_create_when_the_read_of_the_actor_of_its_entry_fails() {
+    // A read that proves nothing: the first read fails, the second read
+    // fails, a read names no uid, the actor of the entry has another
+    // template. The boot of the entry goes on.
+    for case in 0..4 {
+        let f = fixture();
+        f.create("s1").await.unwrap();
+        let (before, launch) = (f.driver.registry.view("s1"), f.launch("s1"));
+        f.fake.take_calls();
+        match case {
+            0 => f.fake.fail_next("GetActor", no_connection()),
+            1 => f.fake.before("GetActor", |fake| {
+                fake.before("GetActor", |fake| {
+                    fake.fail_next("GetActor", no_connection());
+                });
+            }),
+            2 => f.fake.edit_actor("s1", |actor| {
+                actor.metadata.as_mut().unwrap().uid.clear();
+            }),
+            _ => f.fake.edit_actor("s1", |actor| {
+                actor.actor_template.as_mut().unwrap().name = "oshs-another".to_string();
+            }),
+        }
+        let status = f.create("s1").await.unwrap_err();
+        let code = if case == 3 {
+            Code::AlreadyExists
+        } else {
+            Code::Unavailable
+        };
+        assert_eq!(status.code(), code, "{case}");
+        let calls: &[&str] = if case == 1 {
+            &["GetActor s1", "GetActor s1"]
+        } else {
+            &["GetActor s1"]
+        };
+        assert_eq!(calls_of_s1(&f), calls, "{case}");
+        assert_eq!(f.driver.registry.view("s1"), before, "{case}");
+        assert!(matches!(f.term(&launch), Term::Live { .. }), "{case}");
+        assert!(!f.pooled.withdrawn(&launch.route), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_create_ends_the_boot_of_the_entry_for_a_later_actor_of_the_name() {
+    // The later actor is there at the first read of the create or at the
+    // second one, and has the template of the sandbox or another one. The
+    // registry takes no write.
+    for (second, ours) in [(false, true), (false, false), (true, true), (true, false)] {
+        let f = fixture();
+        f.create("s1").await.unwrap();
+        let launch = f.launch("s1");
+        f.fake.take_calls();
+        let template = if ours {
+            template_name()
+        } else {
+            "oshs-another".to_string()
+        };
+        let later = {
+            let template = template.clone();
+            move |fake: &FakeControl| fake.add_actor("s1", &template, ActorState::Suspended)
+        };
+        if second {
+            f.fake
+                .before("GetActor", |fake| fake.before("GetActor", later));
+        } else {
+            later(&f.fake);
+        }
+        no_write_for_s1(&f);
+
+        let err = f.create("s1").await.unwrap_err();
+        let refusal = if ours {
+            "the sandbox of s1 is of the actor with the uid uid-1, and the name has the actor with the uid uid-3".to_string()
+        } else {
+            format!(
+                "actor s1 exists with template {template}, not {}",
+                template_name()
+            )
+        };
+        let code = if ours {
+            Code::FailedPrecondition
+        } else {
+            Code::AlreadyExists
+        };
+        assert_eq!((err.code(), err.message()), (code, refusal.as_str()));
+        let calls: &[&str] = if second {
+            &["GetActor s1", "GetActor s1"]
+        } else {
+            &["GetActor s1"]
+        };
+        assert_eq!(calls_of_s1(&f), calls, "{second} {ours}");
+        // The boot of the actor of the entry is over before the create
+        // returns, and the entry names that actor still.
+        assert_eq!(f.term(&launch), Term::Gone, "{second} {ours}");
+        assert!(f.pooled.withdrawn(&launch.route), "{second} {ours}");
+        assert_eq!(f.driver.registry.view("s1").unwrap().uid(), Some("uid-1"));
+        assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+    }
+}
+
+#[tokio::test]
+async fn a_create_forgets_the_report_of_a_gone_actor() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    // A start fails with a report of the agent.
+    let launches = f.pooled.launches.clone();
+    let text = "the sandbox container: no child";
+    f.fake.before("ResumeActor", move |_| {
+        assert_eq!(reported(&launches, None, text), Reported::First);
+    });
+    f.fake.fail_next("ResumeActor", no_connection());
+    f.start("s1", "generation-2").await.unwrap_err();
+    // A delete that failed keeps the report for its retry.
+    f.fake.lose_next_delete_answer(no_connection());
+    f.delete("s1").await.unwrap_err();
+    assert_eq!(f.tickets.failed("s1", "uid-1").as_deref(), Some(text));
+    // The create ends before the ticket of a new actor.
+    f.fake.lose_next_create_answer(no_connection());
+    f.create("s1").await.unwrap_err();
+    assert_eq!(f.tickets.failed("s1", "uid-1"), None);
+}
+
+#[tokio::test]
+async fn a_create_sends_no_create_actor_for_an_entry_whose_actor_goes_after_its_read() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    let launch = f.launch("s1");
+    f.fake.take_calls();
+    // The actor of the entry is there at the first read of the create,
+    // and Substrate ends a delete of it before the next one.
+    f.fake.before("GetActor", |fake| {
+        fake.before("GetActor", |fake| fake.remove_actor("s1"));
+    });
+    let status = f.create("s1").await.unwrap_err();
+    assert_eq!(status.code(), Code::NotFound);
+    assert_eq!(calls_of_s1(&f), ["GetActor s1", "GetActor s1"]);
+    // The actor is gone: its boot is over before the create returns, and
+    // the entry names it still.
+    assert_eq!(f.term(&launch), Term::Gone);
+    assert!(f.pooled.withdrawn(&launch.route));
+    assert_eq!(f.driver.registry.view("s1").unwrap().uid(), Some("uid-1"));
+
+    // The next create finds no actor: the entry is of no actor before
+    // its CreateActor, and then of the actor that the call made.
+    f.create("s1").await.unwrap();
+    assert_eq!(
+        calls_of_s1(&f),
+        [
+            "GetActor s1",
+            "CreateActor s1",
+            "GetActor s1",
+            "CreateActorEgressPolicy s1",
+            "ResumeActor s1"
+        ]
+    );
+    assert_eq!(f.driver.registry.view("s1").unwrap().uid(), Some("uid-3"));
+    assert_eq!(f.state("s1"), Some(ActorState::Running));
+}
+
+#[tokio::test]
+async fn a_create_writes_an_entry_of_no_actor_again_before_its_create_actor() {
+    // The file takes the write, or it takes no write.
+    for blocked in [false, true] {
+        let f = fixture();
+        // The write of a uid ended after its rename: the file names an
+        // actor, which is gone, and the map names none.
+        f.driver.registry.put("s1", "name-of-s1").unwrap();
+        let file = f._dir.path().join("sandboxes/s1.json");
+        let mut on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        on_disk["actor_uid"] = "uid-gone".into();
+        std::fs::write(&file, serde_json::to_vec(&on_disk).unwrap()).unwrap();
+        let reopened = Registry::open(f._dir.path().join("sandboxes")).unwrap();
+        assert_eq!(reopened.view("s1").unwrap().uid(), Some("uid-gone"));
+        if blocked {
+            no_write_for_s1(&f);
+        }
+        f.fake.lose_next_create_answer(no_connection());
+        let status = f.create("s1").await.unwrap_err();
+        if blocked {
+            assert_eq!(status.code(), Code::Internal);
+            assert!(calls_of_s1(&f).is_empty());
+            assert_eq!(f.state("s1"), None);
+            continue;
+        }
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_eq!(calls_of_s1(&f), ["CreateActor s1"]);
+        // A driver that starts again has an entry of no actor, and its
+        // delete finds the actor that the create made.
+        let again = f.again().await;
+        assert_eq!(again.driver.registry.view("s1").unwrap().uid(), None);
+        assert!(again.delete("s1").await.unwrap());
+        assert_eq!(f.state("s1"), None);
+        assert!(!again.driver.registry.holds("s1"));
+    }
 }

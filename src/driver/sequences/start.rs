@@ -1445,7 +1445,7 @@ async fn the_calls_of_a_sandbox_have_their_turn_in_the_order_in_which_they_began
         f.fake.take_calls(),
         [
             format!("CreateActorTemplate {t}").as_str(),
-            "CreateActor s1",
+            "GetActor s1",
             "GetActor s1",
             "CreateActorEgressPolicy s1",
             "GetActorEgressPolicy s1",
