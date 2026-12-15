@@ -400,3 +400,56 @@ async fn a_create_that_cannot_record_its_new_actor_deletes_that_actor() {
         assert_eq!(f.driver.registry.view("s1").unwrap().uid(), Some("uid-1"));
     }
 }
+
+/// The sandbox `s1` keeps an actor that runs. Substrate deletes that actor,
+/// and the answer of the delete does not come: the entry names it still,
+/// with the launch of its boot, which this returns.
+async fn live_after_a_delete_with_no_answer(f: &Fixture) -> Launched {
+    f.create("s1").await.unwrap();
+    let before = f.launch("s1");
+    f.fake.lose_next_delete_answer(no_connection());
+    let status = f.delete("s1").await.unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(f.state("s1"), None);
+    assert!(matches!(f.term(&before), Term::Live { .. }));
+    f.fake.take_calls();
+    before
+}
+
+/// The registry takes no write for `s1` from now on.
+fn no_write_for_s1(f: &Fixture) {
+    std::fs::create_dir(f._dir.path().join("sandboxes/s1.json.tmp")).unwrap();
+}
+
+#[tokio::test]
+async fn a_create_that_made_a_new_actor_ends_the_boot_of_the_actor_before_with_no_write() {
+    let f = fixture();
+    let before = live_after_a_delete_with_no_answer(&f).await;
+    no_write_for_s1(&f);
+    // The create makes a new actor, cannot record it, and deletes it.
+    let status = f.create("s1").await.unwrap_err();
+    assert_eq!(status.code(), Code::Internal);
+    assert_eq!(calls_of_s1(&f), ["CreateActor s1", "DeleteActor s1"]);
+    assert_eq!(f.state("s1"), None);
+    // Before a read or a list: the front gets no live route of the actor
+    // before.
+    assert_eq!(f.term(&before), Term::Gone);
+    assert!(f.pooled.withdrawn(&before.route));
+}
+
+#[tokio::test]
+async fn a_start_that_finds_a_later_actor_ends_the_boot_of_the_actor_before_with_no_write() {
+    let f = fixture();
+    let before = live_after_a_delete_with_no_answer(&f).await;
+    // The create makes a new actor, and its answer does not come.
+    f.fake.lose_next_create_answer(no_connection());
+    let status = f.create("s1").await.unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable);
+    assert!(matches!(f.term(&before), Term::Live { .. }));
+    no_write_for_s1(&f);
+    let status = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert_eq!(f.term(&before), Term::Gone);
+    assert!(f.pooled.withdrawn(&before.route));
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
+}

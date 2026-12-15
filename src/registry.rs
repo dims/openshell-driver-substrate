@@ -604,9 +604,9 @@ impl Registry {
 
     /// The launch of `actor` is `retired` in this process, with no write.
     /// For an entry whose actor is gone and whose file `remove` did not
-    /// take away: the entry and its uid stay for the next removal, and no
-    /// reader of the registry gets a boot that goes on. The file, when it
-    /// is still there, says what it said.
+    /// take away, and for a launch that `Launches::retire` ended: the
+    /// entry and its uid stay, and no reader of the registry gets a boot
+    /// that goes on. The file, when it is still there, says what it said.
     pub fn fence(&self, actor: &str) {
         let mut entries = self.lock();
         let entry = entries.get_mut(actor);

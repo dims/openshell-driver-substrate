@@ -811,11 +811,14 @@ impl Launches {
     }
 
     /// The boot of `actor` with a launch is over, whatever its state: the
-    /// pool stops its instance.
+    /// pool stops its instance. The launch is `retired` in this process
+    /// also when the registry takes no write. The caller has the turn of
+    /// `actor`.
     pub fn retire(&self, actor: &str, why: &str) {
         let launch = self.registry.launch(actor);
         if let Some(launch) = launch.filter(|launch| launch.state != LaunchState::Retired) {
             self.retire_route(actor, &launch.route, why);
+            self.registry.fence(actor);
         }
     }
 
