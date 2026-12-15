@@ -159,6 +159,7 @@ pub(crate) mod testing {
                     process_id: PROCESS.to_string(),
                     runtime_address: ADDRESS.to_string(),
                     leaving: false,
+                    node: None,
                 });
             }
             let owner = InstanceOwner {
@@ -167,6 +168,7 @@ pub(crate) mod testing {
                 auth_epoch: request.auth_epoch,
                 supervisor_instance_id: None,
                 takeover: None,
+                pinned_node: None,
             };
             view.owners.insert(route.clone(), owner);
             view.desired.insert(route.clone());
@@ -221,7 +223,11 @@ pub(crate) mod testing {
             unused()
         }
 
-        fn record_recovered(&self, _: SandboxInstanceAssignment) -> PlacementFuture {
+        fn record_recovered(
+            &self,
+            _: SandboxInstanceAssignment,
+            _: Option<String>,
+        ) -> PlacementFuture {
             unused()
         }
     }

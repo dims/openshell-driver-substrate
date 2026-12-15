@@ -511,6 +511,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "crossbeam-queue"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1972,6 +1981,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics-util"
+version = "0.20.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdfb1365fea27e6dd9dc1dbc19f570198bc86914533ad639dae939635f096be4"
+dependencies = [
+ "crossbeam-epoch",
+ "crossbeam-utils",
+ "hashbrown 0.16.1",
+ "metrics",
+ "rand 0.9.4",
+ "rand_xoshiro",
+ "sketches-ddsketch",
+]
+
+[[package]]
 name = "miette"
 version = "7.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2201,7 +2225,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 [[package]]
 name = "openshell-core"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell?rev=2b9b535669d7348d109ca3193a8114eb30d53435#2b9b535669d7348d109ca3193a8114eb30d53435"
+source = "git+https://github.com/ai-openshell/openshell?rev=d8707611f8b611f9af376b3cd557d0cbbe03493e#d8707611f8b611f9af376b3cd557d0cbbe03493e"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2241,7 +2265,7 @@ dependencies = [
 [[package]]
 name = "openshell-crypto"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell?rev=2b9b535669d7348d109ca3193a8114eb30d53435#2b9b535669d7348d109ca3193a8114eb30d53435"
+source = "git+https://github.com/ai-openshell/openshell?rev=d8707611f8b611f9af376b3cd557d0cbbe03493e#d8707611f8b611f9af376b3cd557d0cbbe03493e"
 dependencies = [
  "aws-lc-rs",
  "jsonwebtoken",
@@ -2296,7 +2320,7 @@ dependencies = [
 [[package]]
 name = "openshell-extension-core"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell?rev=2b9b535669d7348d109ca3193a8114eb30d53435#2b9b535669d7348d109ca3193a8114eb30d53435"
+source = "git+https://github.com/ai-openshell/openshell?rev=d8707611f8b611f9af376b3cd557d0cbbe03493e#d8707611f8b611f9af376b3cd557d0cbbe03493e"
 dependencies = [
  "h2",
  "hyper",
@@ -2311,7 +2335,7 @@ dependencies = [
 [[package]]
 name = "openshell-isolation-interface"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell?rev=2b9b535669d7348d109ca3193a8114eb30d53435#2b9b535669d7348d109ca3193a8114eb30d53435"
+source = "git+https://github.com/ai-openshell/openshell?rev=d8707611f8b611f9af376b3cd557d0cbbe03493e#d8707611f8b611f9af376b3cd557d0cbbe03493e"
 dependencies = [
  "openshell-core",
  "serde",
@@ -2323,7 +2347,7 @@ dependencies = [
 [[package]]
 name = "openshell-ocsf"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell?rev=2b9b535669d7348d109ca3193a8114eb30d53435#2b9b535669d7348d109ca3193a8114eb30d53435"
+source = "git+https://github.com/ai-openshell/openshell?rev=d8707611f8b611f9af376b3cd557d0cbbe03493e#d8707611f8b611f9af376b3cd557d0cbbe03493e"
 dependencies = [
  "jiff 1.0.2",
  "serde",
@@ -2337,7 +2361,7 @@ dependencies = [
 [[package]]
 name = "openshell-otel"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell?rev=2b9b535669d7348d109ca3193a8114eb30d53435#2b9b535669d7348d109ca3193a8114eb30d53435"
+source = "git+https://github.com/ai-openshell/openshell?rev=d8707611f8b611f9af376b3cd557d0cbbe03493e#d8707611f8b611f9af376b3cd557d0cbbe03493e"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2347,6 +2371,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "metrics",
+ "metrics-util",
  "openshell-crypto",
  "openshell-ocsf",
  "opentelemetry",
@@ -2369,7 +2394,7 @@ dependencies = [
 [[package]]
 name = "openshell-policy-schema"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell?rev=2b9b535669d7348d109ca3193a8114eb30d53435#2b9b535669d7348d109ca3193a8114eb30d53435"
+source = "git+https://github.com/ai-openshell/openshell?rev=d8707611f8b611f9af376b3cd557d0cbbe03493e#d8707611f8b611f9af376b3cd557d0cbbe03493e"
 dependencies = [
  "miette",
  "noyalib",
@@ -2382,7 +2407,7 @@ dependencies = [
 [[package]]
 name = "openshell-sandbox-backend"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell?rev=2b9b535669d7348d109ca3193a8114eb30d53435#2b9b535669d7348d109ca3193a8114eb30d53435"
+source = "git+https://github.com/ai-openshell/openshell?rev=d8707611f8b611f9af376b3cd557d0cbbe03493e#d8707611f8b611f9af376b3cd557d0cbbe03493e"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2414,9 +2439,8 @@ dependencies = [
 [[package]]
 name = "openshell-spiffe"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell?rev=2b9b535669d7348d109ca3193a8114eb30d53435#2b9b535669d7348d109ca3193a8114eb30d53435"
+source = "git+https://github.com/ai-openshell/openshell?rev=d8707611f8b611f9af376b3cd557d0cbbe03493e#d8707611f8b611f9af376b3cd557d0cbbe03493e"
 dependencies = [
- "async-trait",
  "base64 0.22.1",
  "serde",
  "serde_json",
@@ -2435,7 +2459,7 @@ dependencies = [
 [[package]]
 name = "openshell-supervisor-control"
 version = "0.0.0"
-source = "git+https://github.com/ai-openshell/openshell?rev=2b9b535669d7348d109ca3193a8114eb30d53435#2b9b535669d7348d109ca3193a8114eb30d53435"
+source = "git+https://github.com/ai-openshell/openshell?rev=d8707611f8b611f9af376b3cd557d0cbbe03493e#d8707611f8b611f9af376b3cd557d0cbbe03493e"
 dependencies = [
  "openshell-core",
  "openshell-otel",
@@ -3091,6 +3115,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand_xoshiro"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f703f4665700daf5512dcca5f43afa6af89f09db47fb56be587f80636bda2d41"
+dependencies = [
+ "rand_core 0.9.5",
+]
+
+[[package]]
 name = "rcgen"
 version = "0.14.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3671,6 +3704,12 @@ dependencies = [
  "thiserror",
  "time",
 ]
+
+[[package]]
+name = "sketches-ddsketch"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c6f73aeb92d671e0cc4dca167e59b2deb6387c375391bc99ee743f326994a2b"
 
 [[package]]
 name = "slab"

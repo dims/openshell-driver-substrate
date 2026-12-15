@@ -18,9 +18,9 @@ publish = false
 [dependencies]
 # The gateway, unmodified, at the commit the driver pins. No default features:
 # they add anonymous telemetry.
-openshell-server = { git = "https://github.com/ai-openshell/openshell", rev = "2b9b535669d7348d109ca3193a8114eb30d53435", default-features = false }
-openshell-core = { git = "https://github.com/ai-openshell/openshell", rev = "2b9b535669d7348d109ca3193a8114eb30d53435", default-features = false }
-openshell-supervisor-control = { git = "https://github.com/ai-openshell/openshell", rev = "2b9b535669d7348d109ca3193a8114eb30d53435" }
+openshell-server = { git = "https://github.com/ai-openshell/openshell", rev = "d8707611f8b611f9af376b3cd557d0cbbe03493e", default-features = false }
+openshell-core = { git = "https://github.com/ai-openshell/openshell", rev = "d8707611f8b611f9af376b3cd557d0cbbe03493e", default-features = false }
+openshell-supervisor-control = { git = "https://github.com/ai-openshell/openshell", rev = "d8707611f8b611f9af376b3cd557d0cbbe03493e" }
 openshell-driver-substrate = { path = ".." }
 async-trait = "0.1"
 # As OpenShell has them.

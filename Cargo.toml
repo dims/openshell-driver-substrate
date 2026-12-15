@@ -21,13 +21,13 @@ members = ["wire"]
 # launch authentication (jwt). No default features: they add telemetry and an
 # HTTP client nothing here uses. No fork is needed: gateway/ links the driver
 # into OpenShell's gateway crates.
-openshell-core = { git = "https://github.com/ai-openshell/openshell", rev = "2b9b535669d7348d109ca3193a8114eb30d53435", default-features = false, features = ["jwt"] }
+openshell-core = { git = "https://github.com/ai-openshell/openshell", rev = "d8707611f8b611f9af376b3cd557d0cbbe03493e", default-features = false, features = ["jwt"] }
 # The boundary and descriptor types that a launch is made of.
-openshell-sandbox-backend = { git = "https://github.com/ai-openshell/openshell", rev = "2b9b535669d7348d109ca3193a8114eb30d53435" }
-openshell-isolation-interface = { git = "https://github.com/ai-openshell/openshell", rev = "2b9b535669d7348d109ca3193a8114eb30d53435" }
+openshell-sandbox-backend = { git = "https://github.com/ai-openshell/openshell", rev = "d8707611f8b611f9af376b3cd557d0cbbe03493e" }
+openshell-isolation-interface = { git = "https://github.com/ai-openshell/openshell", rev = "d8707611f8b611f9af376b3cd557d0cbbe03493e" }
 # The supervisor pool of the gateway: a launch registers the sandbox's
 # instance there.
-openshell-supervisor-control = { git = "https://github.com/ai-openshell/openshell", rev = "2b9b535669d7348d109ca3193a8114eb30d53435" }
+openshell-supervisor-control = { git = "https://github.com/ai-openshell/openshell", rev = "d8707611f8b611f9af376b3cd557d0cbbe03493e" }
 
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "fs", "net", "time", "sync"] }
 # rustls with aws-lc for the TLS to ate-api-server. The CA always comes from

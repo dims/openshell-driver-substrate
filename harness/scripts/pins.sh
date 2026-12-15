@@ -10,13 +10,14 @@ OPENSHELL_REV=$(grep -oE 'ai-openshell/openshell", rev = "[0-9a-f]{40}"' "$REPO/
 export SUBSTRATE_REV OPENSHELL_REV
 
 # version-text commit clone: the CLI with this version text is a build of the
-# commit. Such a build reports <next version>-dev.<n>+g<commit>, or the release
-# when a release tag of the OpenShell clone is on the commit.
+# commit. Such a build reports <next version>-dev.<n>+g<commit>, or the version
+# of a release tag or a pre-release tag (v0.1.13-pre.2) of the OpenShell clone
+# that is on the commit.
 built_at() {
   [[ $1 == *"+g${2:0:7}"* ]] && return
   local tag
   for tag in $(git -C "$3" tag --points-at "$2" 2>/dev/null || true); do
-    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $1 == *" ${tag#v}" ]] && return
+    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-pre\.[0-9]+)?$ && $1 == *" ${tag#v}" ]] && return
   done
   return 1
 }

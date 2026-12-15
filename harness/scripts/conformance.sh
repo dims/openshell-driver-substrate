@@ -22,7 +22,9 @@
 # and list.txt.
 # Environment: WORK (default $HOME/openshell-substrate), ATESPACE (default
 # ate-openshell-microvm), OPENSHELL_VERSION (a commit; default the one
-# Cargo.toml pins), GATEWAY_LOCAL_PORT (default 17670),
+# Cargo.toml pins), OPENSHELL_SUITE_REF (the commit of the suite to build and
+# run against that gateway and CLI, for example the head of a pull request;
+# default OPENSHELL_VERSION), GATEWAY_LOCAL_PORT (default 17670),
 # OPENSHELL_TEST_BASE_IMAGE and OPENSHELL_TEST_PYTHON_IMAGE (by digest;
 # default the image of out/conformance.env).
 set -u -o pipefail
@@ -32,6 +34,7 @@ export ATESPACE=${ATESPACE:-ate-openshell-microvm}
 # shellcheck source=harness/scripts/pins.sh
 . "$REPO/harness/scripts/pins.sh"
 OPENSHELL_VERSION=${OPENSHELL_VERSION:-$OPENSHELL_REV}
+OPENSHELL_SUITE_REF=${OPENSHELL_SUITE_REF:-$OPENSHELL_VERSION}
 GW_PORT=${GATEWAY_LOCAL_PORT:-17670}
 NAME=substrate-kind
 PKI=$WORK/gateway/pki
@@ -100,7 +103,8 @@ export OPENSHELL_TEST_UNSUPPORTED
 step "tools"
 for t in cargo git jq kubectl openssl python3 ssh ssh-keygen openshell; do command -v "$t" >/dev/null || fail "$t is not on PATH"; done
 [[ $OPENSHELL_VERSION =~ ^[0-9a-f]{40}$ ]] || fail "OPENSHELL_VERSION must be a commit, and it is $OPENSHELL_VERSION"
-# The suite tests the CLI of its own commit.
+[[ $OPENSHELL_SUITE_REF =~ ^[0-9a-f]{40}$ ]] || fail "OPENSHELL_SUITE_REF must be a commit, and it is $OPENSHELL_SUITE_REF"
+# The suite tests the CLI of the gateway's commit.
 built_at "$(openshell --version)" "$OPENSHELL_VERSION" "$SRC" ||
   fail "the openshell CLI on PATH is not $OPENSHELL_VERSION: run gateway-up.sh with that OPENSHELL_VERSION"
 [ -f "$PKI/ca.key" ] || fail "no $PKI/ca.key: run gateway-up.sh"
@@ -119,10 +123,11 @@ CONFORMANCE_RUN=$(openssl rand -hex 16) || fail "openssl made no id for the run"
 export HOST_GATEWAY_IP CONFORMANCE_RUN
 mkdir -p "$OUT"
 
-step "openshell-conformance at $OPENSHELL_VERSION"
+step "openshell-conformance at $OPENSHELL_SUITE_REF"
 [ -d "$SRC/.git" ] || git clone -q https://github.com/ai-openshell/openshell.git "$SRC" || fail "the clone of OpenShell"
-git -C "$SRC" cat-file -e "$OPENSHELL_VERSION^{commit}" 2>/dev/null || git -C "$SRC" fetch -q origin
-git -C "$SRC" checkout -q --detach "$OPENSHELL_VERSION" || fail "no commit $OPENSHELL_VERSION in $SRC"
+# By its hash: the head of a pull request is on no branch of the origin.
+git -C "$SRC" cat-file -e "$OPENSHELL_SUITE_REF^{commit}" 2>/dev/null || git -C "$SRC" fetch -q origin "$OPENSHELL_SUITE_REF"
+git -C "$SRC" checkout -q --detach "$OPENSHELL_SUITE_REF" || fail "no commit $OPENSHELL_SUITE_REF in $SRC"
 CONF=$SRC/tests/suites/conformance/target/debug/openshell-conformance
 # A build for a target that the environment names writes to another place.
 rm -f "$CONF"
@@ -195,3 +200,4 @@ step "run $*"
 "$CONF" run "$@" --junit "$OUT/junit.xml" 2>&1 | tee "$OUT/run.log"
 rc=${PIPESTATUS[0]}
 echo "report: $OUT/junit.xml"
+[ "$OPENSHELL_SUITE_REF" = "$OPENSHELL_VERSION" ] || echo "suite: $OPENSHELL_SUITE_REF, gateway and CLI: $OPENSHELL_VERSION"

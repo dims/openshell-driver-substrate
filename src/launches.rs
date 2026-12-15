@@ -1033,7 +1033,11 @@ impl Launches {
         );
         let registration = launch.registration(workdir);
         let persist = |_material| async { Ok::<(), Infallible>(()) };
-        let placed = self.supervision.launch(&registration, persist).await;
+        // No member and no time limit: the pool chooses the member.
+        let placed = self
+            .supervision
+            .launch(&registration, None, None, persist)
+            .await;
         drop(registration);
         // The pool forgets a withdrawal of the route when it takes the
         // launch, so one that came during the call goes again.
@@ -2081,6 +2085,7 @@ pub(crate) mod tests {
                     auth_epoch: 1,
                     supervisor_instance_id: None,
                     takeover: None,
+                    pinned_node: None,
                 };
                 view.owners.insert(launch.route.clone(), owner);
             });
