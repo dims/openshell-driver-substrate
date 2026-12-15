@@ -953,10 +953,11 @@ needs a change upstream and what to fix first here.
    shows Error. `stop`, then `start`, makes a new boot.
 6. **The connections to a front go through Substrate's egress, and end
    with it.** A scale-down or a rollout of the egress drains a pod before
-   it ends. The connections of that pod go on during the drain and close
-   at its end. `openshell-sandbox` then connects again through another
-   pod. When no new connection comes inside the 30 s of item 5, from that
-   close, the sandbox ends in the same way.
+   it ends. A connection of that pod can go on during the drain, and one
+   that is still open when the pod ends closes then. `openshell-sandbox`
+   connects again through another pod. When no new connection comes
+   inside the 30 s of item 5, from the failure that the member sees, the
+   sandbox ends in the same way.
 7. **The egress closes an idle connection after 300 s.** Substrate's egress
    closes a connection of a sandbox to a front that carried no byte for
    the idle timeout of its stream, 300 s with Substrate at the pin.
