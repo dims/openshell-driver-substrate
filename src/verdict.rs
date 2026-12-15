@@ -33,8 +33,8 @@ pub(crate) const NOT_HOSTED: &str = "the supervisor pool does not host the sandb
 
 /// The wait after the first try of a suspend that the driver owes. It
 /// doubles after each try, to `REPAIR_LIMIT` at most.
-const REPAIR_WAIT: Duration = Duration::from_secs(1);
-const REPAIR_LIMIT: Duration = Duration::from_secs(60);
+pub(crate) const REPAIR_WAIT: Duration = Duration::from_secs(1);
+pub(crate) const REPAIR_LIMIT: Duration = Duration::from_secs(60);
 
 /// What the watcher of a boot does at a poll.
 enum Poll {

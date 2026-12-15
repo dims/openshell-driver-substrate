@@ -74,6 +74,11 @@ pub struct Launched {
     /// whose write of it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activation_uid: Option<String>,
+    /// The driver found the launch `launching` when it started, and it
+    /// goes on with the resume of that boot until a read shows the actor
+    /// not RESUMING (`Launches::end_resume`). Only on a `retired` launch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_resume: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -762,6 +767,7 @@ pub(crate) mod tests {
             workdir: "/app".to_string(),
             state: LaunchState::Launching,
             activation_uid: None,
+            cut_resume: false,
         }
     }
 
@@ -1283,6 +1289,39 @@ pub(crate) mod tests {
         let registry = Registry::open(dir.path().to_path_buf()).unwrap();
         let launch = launched("a1", "rt-0000000000000001");
         assert_eq!(registry.launch("a1"), Some(launch));
+    }
+
+    #[test]
+    fn a_retired_launch_of_a_driver_before_cut_resume_loads_and_keeps_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = concat!(
+            r#"{"name":"alice","workdir":"/app","launch":{"sandbox_id":"a1","actor_uid":"u1","#,
+            r#""generation":"g1","route":"rt-0000000000000001","leaf_sha256":"aa","#,
+            r#""tls_spki":"3059","workdir":"/app","state":"retired","activation_uid":"x1"}}"#
+        );
+        let path = dir.path().join("a1.json");
+        std::fs::write(&path, file).unwrap();
+        let registry = Registry::open(dir.path().to_path_buf()).unwrap();
+        let retired = Launched {
+            state: LaunchState::Retired,
+            activation_uid: Some("x1".to_string()),
+            ..launched("a1", "rt-0000000000000001")
+        };
+        assert_eq!(registry.launch("a1"), Some(retired.clone()));
+        // A write of that launch names no `cut_resume`.
+        let same = |launch: &Launched| Some(launch.clone());
+        registry.change_launch("a1", same).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), file);
+
+        // `cut_resume` stays across reopen.
+        let cut = Launched {
+            cut_resume: true,
+            ..retired
+        };
+        let marked = |_: &Launched| Some(cut.clone());
+        registry.change_launch("a1", marked).unwrap();
+        let registry = Registry::open(dir.path().to_path_buf()).unwrap();
+        assert_eq!(registry.launch("a1"), Some(cut));
     }
 
     #[test]

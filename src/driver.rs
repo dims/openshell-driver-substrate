@@ -175,6 +175,13 @@ impl SubstrateComputeDriver {
         let uid = uid_of(read);
         let (route, generation) = (launch.route.clone(), launch.generation.clone());
         self.launches.can_launch()?;
+        // Only the task of that resume sends a call for the actor, until a
+        // read shows the resume over: this start gets no ticket.
+        if self.launches.ends_resume(name) {
+            return Err(Status::unavailable(format!(
+                "the driver ends a start of actor {name} that a restart of the driver cut: try again"
+            )));
+        }
         let still = || self.launches.since(name, seen, read) != Since::Changed;
         let start = self
             .tickets

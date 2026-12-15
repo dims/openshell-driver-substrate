@@ -12,9 +12,10 @@
 //! decision here reads it: a result that comes late changes nothing for a
 //! later boot.
 
+use std::collections::HashSet;
 use std::convert::Infallible;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use openshell_supervisor_control::{LaunchError, ObservedInstance, SharedSupervision};
@@ -31,7 +32,7 @@ use crate::registry::{ExplicitStop, Failed, LaunchState, Launched, Owed, Registr
 use crate::substrate::ActorWriter;
 use crate::supervision::reading;
 use crate::tickets::Tickets;
-use crate::verdict::{of_boot, owed};
+use crate::verdict::{REPAIR_LIMIT, REPAIR_WAIT, of_boot, owed};
 use crate::watch::Notices;
 
 /// After the pool took a launch, the reply to the agent waits this long
@@ -67,6 +68,10 @@ pub struct Launches {
     pub(crate) control: Control,
     pub(crate) boot: String,
     pub(crate) revision: AtomicU64,
+    /// The actors whose launch the driver found `launching` when it
+    /// started, while the registry did not take the write that ends that
+    /// launch (`end_resume`).
+    unwritten: Mutex<HashSet<String>>,
 }
 
 /// Why the boot of a launch is over after a read that shows its actor
@@ -94,6 +99,46 @@ fn boot(uid: &str, listed: Option<(&str, ActorState)>) -> Boot {
         Some((_, ActorState::Running)) => Boot::Runs,
         Some((_, state)) => Boot::Unsettled(state),
     }
+}
+
+/// What a read of the actor says for a resume that a restart of the
+/// driver cut.
+enum Cut {
+    /// The actor is not RESUMING, gone, or a later one of the name, and
+    /// why: no call.
+    Over(&'static str),
+    /// `ResumeActor`, with this version.
+    Resume(i64),
+    /// The read proves nothing: no call.
+    Unknown,
+}
+
+/// `Cut` for the resume of the actor `uid` and `read`, a read of the
+/// actor. Nothing for a name with no actor. A read with no uid, with no
+/// state or with no version proves nothing: a call with no version has no
+/// guard, and an actor that went from RESUMING to SUSPENDED after the read
+/// would get a boot.
+fn cut_of(uid: &str, read: Option<&ateapi::Actor>) -> Cut {
+    let listed = read.map(uid_and_state);
+    if listed.is_some_and(|(listed, _)| listed.is_empty()) {
+        return Cut::Unknown;
+    }
+    let metadata = read.and_then(|read| read.metadata.as_ref());
+    let version = metadata.map_or(0, |metadata| metadata.version);
+    match boot(uid, listed) {
+        Boot::Over(why) => Cut::Over(why),
+        Boot::Runs => Cut::Over("the actor runs"),
+        Boot::Unsettled(ActorState::Resuming) if version > 0 => Cut::Resume(version),
+        Boot::Unsettled(ActorState::Resuming | ActorState::Unspecified) => Cut::Unknown,
+        Boot::Unsettled(_) => Cut::Over("the actor is not RESUMING"),
+    }
+}
+
+/// `launch` is the launch of the boot of `boot`.
+fn same_boot(launch: &Launched, boot: &Launched) -> bool {
+    launch.actor_uid == boot.actor_uid
+        && launch.route == boot.route
+        && launch.generation == boot.generation
 }
 
 pub(crate) fn uid_and_state(actor: &ateapi::Actor) -> (&str, ActorState) {
@@ -589,6 +634,7 @@ impl Launches {
             control,
             boot: leaf::hex(&leaf::random::<8>()),
             revision: AtomicU64::new(0),
+            unwritten: Mutex::default(),
         })
     }
 
@@ -959,6 +1005,7 @@ impl Launches {
             workdir: workdir.to_string(),
             state: LaunchState::Launching,
             activation_uid: None,
+            cut_resume: false,
         };
         let log = |result: &str| {
             tracing::info!(sandbox = %sandbox, route = %route, result = %result, "launch result");
@@ -1067,9 +1114,14 @@ impl Launches {
     /// What the driver does with the launches of the registry when it
     /// starts. The pool did not answer for a launch that is `launching`,
     /// and no agent gets its manifest from this process: its boot is over.
-    /// A launch that is `stopping` stays so: a stop of the gateway ends it,
-    /// or makes it live again. The suspend that the driver owes for a
-    /// failed boot goes on (`repair`).
+    /// The process before this one can have ended in the resume of that
+    /// boot, and Substrate then keeps the actor RESUMING with its worker
+    /// until a ResumeActor goes on with it: a task does that
+    /// (`end_resume`), also for a `retired` launch with `cut_resume` of a
+    /// process before this one. No call goes from here. A launch that is
+    /// `stopping` stays so: a stop of the gateway ends it, or makes it
+    /// live again. The suspend that the driver owes for a failed boot goes
+    /// on (`repair`).
     pub fn recover(self: &Arc<Self>) {
         for (actor, view) in self.registry.views() {
             if let Some(debt) = owed(&view) {
@@ -1081,7 +1133,15 @@ impl Launches {
             let failed = of_boot(&view, &launch);
             match launch.state {
                 LaunchState::Launching => {
-                    self.retire_route(&actor, &launch.route, "the driver started again");
+                    if let Err(err) = self.cut(&actor, &launch) {
+                        tracing::warn!(actor = %actor, %err, "the driver did not keep the end of a launch");
+                        self.unwritten().insert(actor.clone());
+                    }
+                    self.withdraw(&launch.route, "the driver started again");
+                    tokio::spawn(self.clone().end_resume(actor, launch));
+                }
+                LaunchState::Retired if launch.cut_resume => {
+                    tokio::spawn(self.clone().end_resume(actor, launch));
                 }
                 LaunchState::Launched | LaunchState::Stopping if !failed => {
                     tokio::spawn(self.clone().watch(
@@ -1092,6 +1152,147 @@ impl Launches {
                     ));
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn unwritten(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.unwritten
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One write ends the launch `boot` of `actor`, which the driver
+    /// found `launching` when it started, and keeps that the driver goes
+    /// on with the resume of that boot. Nothing for another launch of the
+    /// entry, and for that launch in another state. True when the entry
+    /// has that launch with `cut_resume` after it.
+    fn cut(&self, actor: &str, boot: &Launched) -> std::io::Result<bool> {
+        self.registry.change_launch(actor, |launch| {
+            let launching = same_boot(launch, boot) && launch.state == LaunchState::Launching;
+            launching.then(|| Launched {
+                state: LaunchState::Retired,
+                cut_resume: true,
+                ..launch.clone()
+            })
+        })?;
+        let launch = self.registry.launch(actor);
+        Ok(launch.is_some_and(|launch| same_boot(&launch, boot) && launch.cut_resume))
+    }
+
+    /// True while the driver goes on with a resume of `actor` that a
+    /// restart of the driver cut (`end_resume`): the launch of the entry
+    /// has `cut_resume`, or it is `launching` from before that restart and
+    /// the write that ends it did not pass yet.
+    pub(crate) fn ends_resume(&self, actor: &str) -> bool {
+        let launch = self.registry.launch(actor);
+        launch.is_some_and(|launch| match launch.state {
+            LaunchState::Retired => launch.cut_resume,
+            LaunchState::Launching => self.unwritten().contains(actor),
+            LaunchState::Launched | LaunchState::Stopping => false,
+        })
+    }
+
+    /// The driver goes on with the resume of `boot`, the launch of `actor`
+    /// that it found `launching` when it started, until a read shows the
+    /// actor not RESUMING: a try with the turn of the actor
+    /// (`try_end_resume`), then a wait that doubles to `REPAIR_LIMIT`. No
+    /// agent gets the manifest of that boot from this process. A start of
+    /// the actor gets no ticket before this task ends (`ends_resume`).
+    pub(crate) async fn end_resume(self: Arc<Self>, actor: String, boot: Launched) {
+        let mut wait = REPAIR_WAIT;
+        loop {
+            let turn = self.turn(&actor).await;
+            let ended = self.try_end_resume(&actor, &boot).await;
+            drop(turn);
+            if ended {
+                return;
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(REPAIR_LIMIT);
+        }
+    }
+
+    /// One try of `end_resume`. The caller has the turn of the actor. The
+    /// write that ends the launch goes first, when it did not pass yet,
+    /// and nothing goes to Substrate before it is on the disk. Then a
+    /// fresh read of the actor (`cut_of`). `ResumeActor` goes only for an
+    /// actor that is RESUMING, and names the uid and the version of that
+    /// read: Substrate refuses it for an actor that changed after the
+    /// read. The result of the call ends nothing: the read of the next
+    /// try does. True when the entry has no such launch with `cut_resume`
+    /// after it: a read showed the resume over and the write of that
+    /// passed, the record is gone, or it has another launch.
+    async fn try_end_resume(&self, actor: &str, boot: &Launched) -> bool {
+        match self.cut(actor, boot) {
+            Ok(cut) => {
+                self.unwritten().remove(actor);
+                if !cut {
+                    return true;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(actor, %err, "the driver did not keep the end of a launch");
+                return false;
+            }
+        }
+        let object = ateapi::ObjectRef {
+            atespace: self.control.atespace.clone(),
+            name: actor.to_string(),
+        };
+        let get = ateapi::GetActorRequest {
+            actor: Some(object.clone()),
+        };
+        let read = match self.control.client.get_actor(get).await {
+            Ok(read) => Some(read),
+            Err(status) if status.code() == Code::NotFound => None,
+            Err(status) => {
+                tracing::warn!(actor, %status, "no read for a resume that a restart of the driver cut");
+                return false;
+            }
+        };
+        let version = match cut_of(&boot.actor_uid, read.as_ref()) {
+            Cut::Over(why) => return self.resume_ended(actor, boot, why),
+            Cut::Unknown => return false,
+            Cut::Resume(version) => version,
+        };
+        tracing::info!(
+            actor,
+            version,
+            "the driver goes on with a resume that a restart of the driver cut"
+        );
+        let uid = boot.actor_uid.clone();
+        let resume = ateapi::ResumeActorRequest {
+            actor: Some(object),
+            options: Some(ateapi::resume_actor_request::Options { version, uid }),
+        };
+        if let Err(status) = self.control.client.resume_actor(resume).await {
+            tracing::info!(actor, %status, "a resume that a restart of the driver cut failed");
+        }
+        false
+    }
+
+    /// A read showed the resume of `boot` over, and `why`: one write takes
+    /// `cut_resume` from the launch. False after a write that failed.
+    fn resume_ended(&self, actor: &str, boot: &Launched, why: &str) -> bool {
+        let ended = self.registry.change_launch(actor, |launch| {
+            (same_boot(launch, boot) && launch.cut_resume).then(|| Launched {
+                cut_resume: false,
+                ..launch.clone()
+            })
+        });
+        match ended {
+            Ok(_) => {
+                tracing::info!(
+                    actor,
+                    why,
+                    "the resume that a restart of the driver cut is over"
+                );
+                true
+            }
+            Err(err) => {
+                tracing::warn!(actor, %err, "the driver did not keep the end of a resume");
+                false
             }
         }
     }

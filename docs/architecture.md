@@ -316,18 +316,69 @@ order (`Driver::recover`):
 3. It looks at each record that stays. Each call that the driver owes for
    a failed boot goes on: a suspend, or the revert of the boot of a start
    that failed with a report. A `launching` launch is `retired`: no
-   agent gets its manifest from this process. A `launched` or `stopping`
+   agent gets its manifest from this process. The same write sets
+   `cut_resume` on that launch, and a task goes on with the resume of its
+   boot (the text after this list). A `retired` launch that has
+   `cut_resume` from a process before this one gets that task too. A
+   `launched` or `stopping`
    one gets a watcher again, unless the cause of the record is of its
    boot. A `stopping` one stays so, and
    so does a stop that is not confirmed: the next `stop_sandbox` or
    `start_sandbox` of the sandbox goes on from the record.
 
 A start that was under way at the restart has no ticket in the new process.
-An agent that had no manifest yet gets `404`, the resume ends at the probe
-timeout, and the actor is `CRASHED`: a `stop` and a `start` boot it. An
-agent that had its manifest runs on, and the launch of its boot is
+An agent that had its manifest runs on, and the launch of its boot is
 `launched` in the record. The new process holds no start, and takes a
 report of that boot by the generation that the report names.
+
+An agent that had no manifest yet gets `404` from the new process.
+Substrate runs a resume in the call of its caller. When the process that
+sent `ResumeActor` ends, the actor stays `RESUMING` with its worker, and
+no timer of Substrate ends that: only a new `ResumeActor` goes on with the
+resume. So the driver goes on with an interrupted resume itself
+(`Launches::end_resume`), in two cases only: it found a `launching` launch
+when it started, or it found the `cut_resume` that a process before it
+kept on a `retired` launch. The start of the driver sends no call for it.
+A task does, with the turn of the actor for each try, and with a wait
+between the tries that doubles from 1 s to 60 s.
+
+Each try reads the actor first:
+
+- The actor is gone, the name has a later actor, or the state is not
+  `RESUMING`: one write takes `cut_resume` from the launch, and the task
+  ends. It sends no call.
+- The read proves nothing (it failed, or it names no uid, no state or no
+  version): nothing changes, and the next try reads again.
+- The actor is `RESUMING`: the task sends `ResumeActor` with the uid and
+  the version of that read, so Substrate refuses the call for an actor
+  that changed after the read. The answer ends nothing. Only the read of
+  a later try does.
+
+The agent of that boot gets no manifest, so the probe of the resume fails.
+When Substrate writes `CRASHED` for a failed probe, it frees the worker in
+the same write. A resume that ends with a retryable error can leave the
+worker assignment, and the task tries again. A read that
+shows `RUNNING` ends the task, and proves no release of a worker. When the
+actor is `CRASHED` after the task, a `stop` and a `start` boot it.
+
+While the task goes on, the start of a `start_sandbox` or of a create gets
+`UNAVAILABLE`: it gets no ticket and sends no lifecycle call. Only the task
+takes `cut_resume` away. A stop and a delete are as before: they wait
+while a call of the task has the turn of the actor. A record that is gone
+ends the task. When the write at the start of the driver
+fails, the pool still gets the withdrawal of the route, and the launch
+stays `launching` in the record. The task then tries that write again
+before each read, and sends no `ResumeActor` before the write is on the
+disk.
+
+The uid and the version protect one read and its call. Substrate names no
+activation before `RUNNING`, so two `RESUMING` reads do not prove the same
+resume. The rule holds when no other writer of the lifecycle acts on the
+actor while the task goes on. A process that ends before it writes the
+`launching` launch, or after it writes `launched` and before the agent has
+its manifest, is outside this rule. The driver promises no `SUSPENDED`
+actor, and no sandbox that the gateway can delete
+([shortcomings.md](shortcomings.md), State and recovery 11).
 
 ### Template synthesis, `src/shape.rs`
 

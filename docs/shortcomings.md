@@ -389,7 +389,7 @@ needs a change upstream and what to fix first here.
    the routes of `retired` launches again, gives the pool the withdrawal of
    the route of each vanished actor and then removes its record, goes on
    with each call that it owes for a failed boot, retires a `launching`
-   launch and
+   launch, goes on with the resume of that boot (item 11) and
    starts the watchers again (`src/startup.rs`, `recover` in
    `src/driver.rs`). It tries to remove the records of vanished actors at
    its start only. After a removal that fails, the next start tries again
@@ -554,6 +554,24 @@ needs a change upstream and what to fix first here.
     the converted records. An older driver reads no cause from a converted
     record, so it does not report that failure. Going back to an older
     driver across such a change is not supported.
+11. **A gateway crash during a create leaves the sandbox record blocked.**
+    OpenShell keeps the record of a sandbox whose create was in flight
+    when the gateway ended with a pending driver operation. The gateway
+    then takes no delete and no retry for it, and OpenShell's docs say so.
+    The driver cannot change that. What the driver does is for the actor
+    and its worker. When it starts and finds the launch of that boot
+    `launching`, it goes on with the resume until a read shows the actor
+    not `RESUMING` (`Launches::end_resume`,
+    [architecture.md](architecture.md#what-a-restart-of-the-driver-does)).
+    The agent of that boot gets no manifest, so the resume fails. Substrate
+    frees the worker in the write that makes the actor `CRASHED`. The
+    actor stays under the name of the blocked sandbox. The driver does not
+    go on with a resume when the process ended before it wrote the
+    `launching` launch, or after it wrote `launched` and before the agent
+    had its manifest: such an actor can stay `RESUMING` with its worker
+    (Lifecycle 10). A read that shows the actor `RUNNING` ends the work of
+    the driver, and proves no release of the worker. No script tests this
+    work of the driver against a real Substrate.
 
 ## Security
 

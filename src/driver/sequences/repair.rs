@@ -487,7 +487,7 @@ async fn the_cause_and_the_suspend_of_a_later_boot_take_the_place_of_the_ones_be
     assert_eq!(f.fake.take_calls(), [""; 0]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_actor_that_runs_with_no_launch_of_its_boot_is_not_ready() {
     let f = fixture();
     f.create("s1").await.unwrap();
@@ -509,6 +509,12 @@ async fn an_actor_that_runs_with_no_launch_of_its_boot_is_not_ready() {
     assert_eq!(f.state("s1"), Some(ActorState::Running));
     let row = ["Ready", "False", "NoLaunch"];
     assert_eq!(rows(&again.get("s1").await), [row]);
+    // A start gets no ticket before the driver read the actor of that
+    // launch (`Launches::end_resume`). The read shows the actor running.
+    let early = again.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(early.code(), Code::Unavailable, "{early}");
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(!again.launch("s1").cut_resume);
     // The start after it runs a boot with a launch.
     again.start("s1", "generation-2").await.unwrap();
     assert!(has(&again.get("s1").await, "Ready", "True"));
