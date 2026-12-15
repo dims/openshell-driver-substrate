@@ -96,8 +96,8 @@ struct Boot {
 /// Nothing while the launch of the boot is under way.
 pub type Outcome = Option<Result<Manifest, String>>;
 
-/// A start under way. Its ticket ends at the `end` of a start that
-/// worked, and at the drop.
+/// A start under way. Its ticket ends at its `end` with no report of an
+/// agent, and at the drop.
 #[must_use]
 pub struct Start<'a> {
     tickets: &'a Tickets,
@@ -116,37 +116,33 @@ impl Start<'_> {
         }
     }
 
-    /// The agent of the boot asked, and the launch of this start has its
-    /// manifest.
-    pub fn taken(&self) -> bool {
-        let actors = self.tickets.lock();
-        let ticket = actors.get(&self.name).and_then(|a| a.ticket.as_ref());
-        ticket
-            .filter(|ticket| ticket.launch.generation == self.generation)
-            .is_some_and(Ticket::published)
-    }
-
     /// The end of the start, after its resume answered, in one section of
-    /// the lock of the tickets: a report of an agent comes before that
-    /// section and fails the start, or after the ticket, and is the one of
-    /// the boot that runs. `replaced` runs in that section for a start
-    /// that worked, after its ticket closed.
-    pub fn end(&self, replaced: impl FnOnce()) -> End {
+    /// the lock of the tickets: a manifest or a report of an agent comes
+    /// before that section and is the one of the start, or after it. A
+    /// launch gets no manifest after it, and a report after it is the one
+    /// of the boot that runs. `taken` runs in that section for a launch
+    /// that has its manifest, with true for a start that worked.
+    pub fn end(&self, taken: impl FnOnce(bool)) -> End {
         let mut actors = self.tickets.lock();
         let own = |ticket: &Ticket| ticket.launch.generation == self.generation;
         let actor = actors.get_mut(&self.name);
         let Some(actor) = actor.filter(|actor| actor.ticket.as_ref().is_some_and(own)) else {
             return End::NotTaken;
         };
+        let ticket = actor.ticket.as_ref();
+        let published = ticket.is_some_and(|ticket| ticket.armed && ticket.published());
+        if published {
+            taken(actor.failed.is_none());
+        }
         if let Some(report) = &actor.failed {
             return End::Failed(report.clone());
         }
-        let taken = |ticket: &mut Ticket| ticket.armed && ticket.published();
-        if actor.ticket.take_if(taken).is_none() {
-            return End::NotTaken;
+        actor.ticket = None;
+        if published {
+            End::Closed
+        } else {
+            End::NotTaken
         }
-        replaced();
-        End::Closed
     }
 }
 
@@ -156,8 +152,7 @@ pub enum End {
     /// An agent reported this: a container has no child. The ticket stays
     /// until the drop of the start.
     Failed(String),
-    /// The launch of the start has no manifest. The ticket stays until the
-    /// drop of the start.
+    /// The launch of the start has no manifest, and its ticket is closed.
     NotTaken,
     /// The start worked, and its ticket is closed.
     Closed,
@@ -512,6 +507,18 @@ pub(crate) mod tests {
 
     const SPKI: &str = "the key of a TLS client";
 
+    impl Start<'_> {
+        /// The agent of the boot asked, and the launch of this start has
+        /// its manifest.
+        pub(crate) fn taken(&self) -> bool {
+            let actors = self.tickets.lock();
+            let ticket = actors.get(&self.name).and_then(|a| a.ticket.as_ref());
+            ticket
+                .filter(|ticket| ticket.launch.generation == self.generation)
+                .is_some_and(Ticket::published)
+        }
+    }
+
     impl Tickets {
         /// The question of the agent of the actor `a` of uid `uid`. Its
         /// workload starts in `/app`.
@@ -623,34 +630,42 @@ pub(crate) mod tests {
     #[test]
     fn the_end_of_a_start_gives_its_report_or_closes_its_ticket() {
         let tickets = Tickets::default();
-        let replaced = std::cell::Cell::new(0);
-        let end = |start: &Start<'_>| start.end(|| replaced.set(replaced.get() + 1));
+        let taken = std::cell::RefCell::new(Vec::new());
+        let end = |start: &Start<'_>| start.end(|worked| taken.borrow_mut().push(worked));
         let text = "the child ended".to_string();
-        // A launch with no manifest: the ticket stays.
+        // A launch with no manifest: the ticket closes while the start is
+        // there, and that launch gets no manifest.
         let start = tickets.put("a", "u1", launch("g1"), || true).unwrap();
         start.arm();
-        let (generation, outcome) = first(tickets.asks("u1"));
+        let (generation, _outcome) = first(tickets.asks("u1"));
         assert_eq!(end(&start), End::NotTaken);
-        assert_eq!(known(tickets.asks("u1")), None);
+        assert!(!tickets.holds("a", "u1", &generation));
+        assert!(matches!(tickets.asks("u1"), Answer::NoTicket));
+        assert!(taken.borrow().is_empty());
+        drop(start);
+
         // A report of the agent that has its manifest: the start has it,
         // and the ticket stays.
+        let start = tickets.put("a", "u1", launch("g2"), || true).unwrap();
+        start.arm();
+        let (generation, outcome) = first(tickets.asks("u1"));
         outcome.send_replace(Some(Ok(manifest(&generation, "/bin/app"))));
         let about = Some(generation.as_str());
         let reported = tickets.report("a", "u1", about, text.clone(), self::kept);
         assert_eq!(reported, Reported::First);
         assert_eq!(end(&start), End::Failed(text.clone()));
         assert_eq!(refused(tickets.asks("u1")), NO_CHILD);
-        assert_eq!(replaced.get(), 0);
+        assert_eq!(*taken.borrow(), [false]);
         drop(start);
 
         // No report: the ticket closes, and a report after it is the one
         // of the boot that runs.
-        let start = tickets.put("a", "u1", launch("g2"), || true).unwrap();
+        let start = tickets.put("a", "u1", launch("g3"), || true).unwrap();
         start.arm();
         let (generation, outcome) = first(tickets.asks("u1"));
         outcome.send_replace(Some(Ok(manifest(&generation, "/bin/app"))));
         assert_eq!(end(&start), End::Closed);
-        assert_eq!(replaced.get(), 1);
+        assert_eq!(*taken.borrow(), [false, true]);
         assert!(matches!(tickets.asks("u1"), Answer::NoTicket));
         let of_boot = |cause: Cause<'_>, _text: String| match cause {
             Cause::Boot(of) if of == generation => Reported::First,
@@ -661,7 +676,7 @@ pub(crate) mod tests {
         assert_eq!(reported, Reported::First);
         assert_eq!(tickets.failed("a", "u1"), None);
         assert_eq!(end(&start), End::NotTaken);
-        assert_eq!(replaced.get(), 1);
+        assert_eq!(*taken.borrow(), [false, true]);
     }
 
     #[test]

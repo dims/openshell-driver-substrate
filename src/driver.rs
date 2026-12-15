@@ -213,9 +213,9 @@ impl SubstrateComputeDriver {
             }
         };
         // The record of a launch that the agent took names its boot, also
-        // when that agent reported after it.
-        let taken = start.taken();
-        if taken {
+        // when that agent reported after it. A start that worked replaces
+        // the cause of an earlier boot.
+        let taken = |worked: bool| {
             match activation(&answer, uid) {
                 Ok(activation) => self.bind(name, uid, &route, &generation, activation),
                 Err(why) => {
@@ -226,11 +226,13 @@ impl SubstrateComputeDriver {
                     );
                 }
             }
-        }
-        // A report of an agent fails the start before the ticket closes,
-        // and is the one of the boot that runs after it.
-        let replaced = || self.launches.replaced(name, uid, &route, &generation);
-        let report = match start.end(replaced) {
+            if worked {
+                self.launches.replaced(name, uid, &route, &generation);
+            }
+        };
+        // The end of the start decides one time: a manifest or a report
+        // of an agent after it is not the one of this start.
+        let report = match start.end(taken) {
             End::Closed => return Ok(()),
             // The resume was no boot, or the agent of the boot has the
             // launch of an earlier start.

@@ -1188,10 +1188,12 @@ pub(crate) mod tests {
         assert_eq!(fixture.ask().await, over);
     }
 
-    /// A start of `alice` ends while the pool has the launch of its boot.
-    /// The clock of the test stands from then on. The result of that launch
-    /// comes to what this returns.
-    async fn a_start_that_ends_before_its_launch(fixture: &Fixture) -> watch::Receiver<Outcome> {
+    /// The pool has the launch of the boot of a start of `alice`. The clock
+    /// of the test stands from then on. The result of that launch comes to
+    /// the receiver.
+    async fn a_start_whose_launch_is_held(
+        fixture: &Fixture,
+    ) -> (Start<'_>, watch::Receiver<Outcome>) {
         // The keys of the IdP are there after it: the clock stops then.
         fixture.ask().await.unwrap_err();
         tokio::time::pause();
@@ -1207,17 +1209,40 @@ pub(crate) mod tests {
         let Answer::Known { outcome, .. } = asked else {
             panic!("{asked:?}");
         };
+        (start, outcome)
+    }
+
+    /// A start of `alice` ends while the pool has the launch of its boot.
+    /// The result of that launch comes to what this returns.
+    async fn a_start_that_ends_before_its_launch(fixture: &Fixture) -> watch::Receiver<Outcome> {
+        let (start, outcome) = a_start_whose_launch_is_held(fixture).await;
         drop(start);
         outcome
     }
 
-    /// The launch of `a_start_that_ends_before_its_launch` came back with
-    /// no manifest: its task ended.
+    /// The launch of `a_start_whose_launch_is_held` came back with no
+    /// manifest: its task ended.
     async fn came_back(mut outcome: watch::Receiver<Outcome>) {
         let result = outcome.wait_for(Option::is_some);
         let result = tokio::time::timeout(Duration::from_secs(60), result).await;
         let result = result.expect("the launch came back").unwrap();
         assert!(matches!(*result, Some(Err(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_launch_that_comes_back_after_the_end_of_its_start_gets_no_manifest() {
+        let fixture = fixture().await;
+        let (start, launch) = a_start_whose_launch_is_held(&fixture).await;
+        // The resume answered, and the launch of the start has no manifest.
+        let end = start.end(|_| panic!("the launch has no manifest"));
+        assert_eq!(end, tickets::End::NotTaken);
+
+        // The start is there still.
+        came_back(launch).await;
+        let record = fixture.registry.launch("alice").unwrap();
+        assert_eq!(record.state, LaunchState::Retired);
+        assert!(fixture.pooled.withdrawn(&record.route));
+        drop(start);
     }
 
     #[tokio::test]
