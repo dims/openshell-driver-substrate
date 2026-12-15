@@ -11,6 +11,9 @@ async fn list_and_get_report_the_drivers_actors_under_the_gateways_names() {
     f.create("s1").await.unwrap();
     f.fake
         .add_actor("foreign", "another-template", ActorState::Running);
+    // An actor of the driver mode with a supervisor in each actor.
+    f.fake
+        .add_actor("old", "oshl-0123456789abcdef", ActorState::Running);
 
     let listed = f
         .driver
@@ -248,7 +251,12 @@ async fn watch_reports_a_new_a_changed_and_a_deleted_sandbox_of_the_driver() {
     let f = fixture();
     f.fake
         .add_actor("foreign", "another-template", ActorState::Running);
+    f.fake
+        .add_actor("old", "oshl-0123456789abcdef", ActorState::Running);
     let mut events = f.watch().await;
+    // No event for an actor that is not the driver's.
+    let quiet = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
+    assert!(quiet.is_err(), "{quiet:?}");
 
     f.create("s1").await.unwrap();
     let created = next_sandbox(&mut events).await;

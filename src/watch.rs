@@ -101,7 +101,7 @@ impl Notices {
     }
 }
 
-/// The actors of `oshl-` templates: this driver's.
+/// The actors of `oshs-` templates: this driver's.
 pub(crate) async fn driver_actors(
     reader: &dyn ActorReader,
     atespace: &str,

@@ -157,7 +157,7 @@ async fn create_again_updates_the_egress_policy_and_resumes_and_refuses_the_acto
     assert_eq!(f.fake.policy_rules("s1"), Some(rules));
 
     f.fake
-        .add_actor("s2", "oshl-another", ActorState::Suspended);
+        .add_actor("s2", "oshs-another", ActorState::Suspended);
     let err = f.create("s2").await.unwrap_err();
     assert_eq!(err.code(), Code::AlreadyExists);
     assert_eq!(f.fake.take_calls().last().unwrap(), "GetActor s2");

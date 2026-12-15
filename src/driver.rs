@@ -465,18 +465,12 @@ impl SubstrateComputeDriver {
 
     /// Drop the registry entries of actors that no longer exist: a delete
     /// the driver did not see through, or a cluster rebuilt under the same
-    /// state directory. The pool stops the instance of each. The number of
-    /// actors dropped.
-    pub async fn reap_orphans(&self) -> Result<usize, Status> {
-        let live: HashSet<String> =
-            watch::driver_actors(&*self.control, &self.config.substrate.atespace)
-                .await?
-                .into_iter()
-                .filter_map(|a| a.metadata.map(|m| m.name))
-                .collect();
+    /// state directory. `live` has the names of the actors of this driver.
+    /// The pool stops the instance of each. The number of actors dropped.
+    pub fn reap_orphans(&self, live: &HashSet<String>) -> Result<usize, Status> {
         let orphans = self
             .registry
-            .sweep(&live)
+            .sweep(live)
             .map_err(|e| Status::internal(format!("reaping registry entries: {e}")))?;
         for (_, launch) in &orphans {
             let live = launch
@@ -489,19 +483,21 @@ impl SubstrateComputeDriver {
         Ok(orphans.len())
     }
 
-    /// What the driver does with its records when it starts. The pool gets
-    /// the withdrawal of each `retired` route before `reap_orphans` removes
-    /// a record, and `Launches::recover` is for the launches that stay.
-    pub async fn recover(&self) {
+    /// What the driver does with its records when it starts. `live` has the
+    /// names of its actors, from the list of that start
+    /// (`startup::live_actors`). The pool gets the withdrawal of each
+    /// `retired` route before `reap_orphans` removes a record, and
+    /// `Launches::recover` is for the launches that stay.
+    pub fn recover(&self, live: &HashSet<String>) {
         self.launches.withdraw_retired();
-        match self.reap_orphans().await {
+        match self.reap_orphans(live) {
             Ok(0) => {}
             Ok(n) => tracing::info!(
                 count = n,
                 "removed the state of actors that no longer exist"
             ),
             Err(status) => {
-                tracing::warn!(%status, "could not check the state directory against Substrate; keeping it");
+                tracing::warn!(%status, "could not remove the state of actors that no longer exist");
             }
         }
         self.launches.recover();

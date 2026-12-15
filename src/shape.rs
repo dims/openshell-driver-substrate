@@ -26,7 +26,7 @@ use crate::config::Config;
 use crate::limits::{self, Size};
 use crate::{ateapi, keys, layout};
 
-const NAME_PREFIX: &str = "oshl-";
+const NAME_PREFIX: &str = "oshs-";
 
 const AGENT_VOLUME: &str = "agent";
 const RUNTIME_VOLUME: &str = "runtime";
@@ -540,8 +540,10 @@ pub(crate) mod tests {
     fn name_is_stable_and_dns_safe_and_covers_each_input() {
         let config = example();
         let base = name(&template(&config, &key(), IMAGE, config.size.default));
-        assert_eq!(base, "oshl-100559d3458249ac");
+        assert_eq!(base, "oshs-100559d3458249ac");
         assert!(is_ours(&base));
+        // The name of the driver mode with a supervisor in each actor.
+        assert!(!is_ours(&base.replace("oshs-", "oshl-")));
         assert!(
             base.chars()
                 .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')

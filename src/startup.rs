@@ -4,6 +4,7 @@
 //! The start of the driver from its configuration file. A gateway that
 //! links the driver calls it.
 
+use std::collections::HashSet;
 use std::future::{Future, IntoFuture};
 use std::path::Path;
 use std::sync::Arc;
@@ -13,12 +14,16 @@ use tokio_rustls::rustls::pki_types::CertificateDer;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 
 use crate::launches::{Control, Front, Launches};
+use crate::substrate::{self, ActorReader, ActorWriter};
 use crate::{
     ApiControl, Notices, SubstrateComputeDriver, config, endpoint, frontapi, jwt, leaf, plan,
-    registry, tickets,
+    registry, shape, tickets,
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// The prefix of a template of the driver mode with a supervisor in each actor.
+const SUPERVISOR_IN_ACTOR: &str = "oshl-";
 
 fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
@@ -133,10 +138,52 @@ async fn listeners(config: &config::Config) -> Result<Listeners, Error> {
     })
 }
 
+/// The names of the actors of this driver in `atespace`, from one list of
+/// the whole atespace. An atespace has one driver mode: an error for one
+/// with actors of the other mode, which this driver does not run. A list
+/// that failed is an error too: a driver that starts with no list can serve
+/// beside such actors, and its sweep drops their records.
+pub(crate) async fn live_actors(
+    control: &dyn ActorReader,
+    atespace: &str,
+) -> Result<HashSet<String>, String> {
+    let actors = substrate::list_atespace_actors(control, atespace)
+        .await
+        .map_err(|status| format!("atespace {atespace}: ListActors failed: {status}"))?;
+    let (mut live, mut other) = (HashSet::new(), Vec::new());
+    for actor in actors {
+        let template = actor.actor_template.map(|t| t.name).unwrap_or_default();
+        let name = actor.metadata.map(|m| m.name).unwrap_or_default();
+        if template.starts_with(SUPERVISOR_IN_ACTOR) {
+            other.push(name);
+        } else if shape::is_ours(&template) {
+            live.insert(name);
+        }
+    }
+    if other.is_empty() {
+        return Ok(live);
+    }
+    // The error names three of them at most.
+    let (count, named) = (other.len(), other.len().min(3));
+    let more = match count - named {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    // With another atespace and the same state_dir, the sweep of the start
+    // drops the records of the other mode.
+    Err(format!(
+        "atespace {atespace} has actors of the driver mode with a supervisor in each actor: \
+         {count} ({}{more}); delete them, or give this driver another atespace and another \
+         state_dir",
+        other[..named].join(", ")
+    ))
+}
+
 /// The driver and the server of its two listeners: the endpoint of the
-/// agents, and the answers to the front of the supervisor pool. The
-/// listeners are bound and the state directory is checked against
-/// Substrate. The caller runs the server: a start needs it, and it ends
+/// agents, and the answers to the front of the supervisor pool. The start
+/// lists the atespace first (`live_actors`), and fails with no list. The
+/// listeners are bound and the state directory is checked against that
+/// list. The caller runs the server: a start needs it, and it ends
 /// only on a failure. `supervision` is the supervisor pool of the gateway
 /// that hosts the driver: each launch puts an instance into it.
 pub async fn start(
@@ -151,6 +198,26 @@ pub async fn start(
 > {
     let config = config::parse(&read(config_file)?)
         .map_err(|e| format!("{}: {e}", config_file.display()))?;
+    let control = Arc::new(ApiControl::new(&config.control)?);
+    start_with(config, control, supervision).await
+}
+
+/// `start` with the configuration `config`, and with `control` for the
+/// calls to Substrate.
+async fn start_with(
+    config: config::Config,
+    control: Arc<dyn ActorWriter>,
+    supervision: SharedSupervision,
+) -> Result<
+    (
+        SubstrateComputeDriver,
+        impl Future<Output = std::io::Result<()>> + Send + use<>,
+    ),
+    Error,
+> {
+    // The first step: a start that fails here read no record and bound no
+    // port.
+    let live = live_actors(&*control, &config.substrate.atespace).await?;
     let network = &config.network;
     let gateway = plan::Gateway {
         host_gateway_ip: network.host_gateway_ip.map(Into::into),
@@ -187,7 +254,6 @@ pub async fn start(
     if let Err(err) = issuer.check() {
         tracing::warn!(%err, "no sandbox starts: the CA of the agents signs no certificate");
     }
-    let control = Arc::new(ApiControl::new(&config.control)?);
     // The last step that can fail: a start that fails keeps no listener.
     let listeners = listeners(&config).await?;
     let launches = Launches::new(
@@ -217,7 +283,7 @@ pub async fn start(
     });
 
     let driver = SubstrateComputeDriver::new(config, gateway, key, control, launches.clone());
-    driver.recover().await;
+    driver.recover(&live);
     let endpoint_server = axum::serve(listeners.endpoint, endpoint::router(endpoint)).into_future();
     let api_server = axum::serve(listeners.api, frontapi::router(launches)).into_future();
     let servers = async move {
@@ -250,6 +316,8 @@ mod tests {
     };
 
     use super::*;
+    use crate::ateapi::{self, ActorState};
+    use crate::fake::FakeControl;
     use crate::frontapi::tests::{FRONT, agent_of, for_client, front_of, identity, signed};
     use crate::leaf::tests::ca;
 
@@ -763,11 +831,14 @@ mod tests {
             let [launch, api] = ports.map(|port| port.to_string());
             let config = &mut deployment.config;
             (config.network.launch_listen, config.relay.api_listen) = (launch.clone(), api.clone());
-            let file = config_file(&deployment);
+            let config = config::parse(&read(&config_file(&deployment)).unwrap()).unwrap();
+            // Substrate has no actor.
+            let substrate = Arc::new(FakeControl::default());
             // From here to the bind of the start, another test can take a
             // port. The start then fails at that port: the test starts again.
             drop(held);
-            let started = timeout(limit, start(&file, SharedSupervision::new())).await;
+            let started = start_with(config, substrate, SharedSupervision::new());
+            let started = timeout(limit, started).await;
             match started.expect("the start ends") {
                 Ok((driver, server)) => break (ports, driver, server),
                 Err(err) => {
@@ -867,6 +938,113 @@ mod tests {
             err.to_string().contains(&missing.display().to_string()),
             "{err}"
         );
+    }
+
+    /// A template of the driver mode with a supervisor in each actor.
+    const OTHER_MODE: &str = "oshl-0123456789abcdef";
+
+    /// The record of the actor `old`, as the driver mode with a supervisor
+    /// in each actor wrote it. Its file and its bytes.
+    fn record_of_the_other_mode(config: &config::Config) -> (PathBuf, Vec<u8>) {
+        let dir = config.state_dir.join("sandboxes");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, bytes) = (dir.join("old.json"), br#"{"name":"n","workdir":"/w"}"#);
+        std::fs::write(&file, bytes).unwrap();
+        (file, bytes.to_vec())
+    }
+
+    /// The one call that a start that failed at its list sent.
+    fn one_list(config: &config::Config) -> [String; 1] {
+        [format!(
+            "ListActors {} 1000 \"\"",
+            config.substrate.atespace
+        )]
+    }
+
+    #[tokio::test]
+    async fn a_start_refuses_an_atespace_with_actors_of_the_other_mode() {
+        let mut deployment = deployment();
+        // The test has both ports for the start that the driver refuses: a
+        // start that binds before its list fails at a port.
+        let held = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let [launch, api] = held
+            .each_ref()
+            .map(|held| held.local_addr().unwrap().to_string());
+        let config = &mut deployment.config;
+        (config.network.launch_listen, config.relay.api_listen) = (launch, api);
+        let (record, bytes) = record_of_the_other_mode(&deployment.config);
+        let substrate = Arc::new(FakeControl::default());
+        let others = ["old", "old-2", "old-3", "old-4"];
+        for name in others {
+            substrate.add_actor(name, OTHER_MODE, ActorState::Running);
+        }
+        substrate.add_actor("foreign", "another-template", ActorState::Running);
+        let start_on = async |config: &config::Config| {
+            start_with(config.clone(), substrate.clone(), SharedSupervision::new()).await
+        };
+
+        let refused = start_on(&deployment.config).await;
+        let err = refused.err().expect("a start beside the other mode");
+        assert_eq!(
+            err.to_string(),
+            "atespace ate-openshell-microvm has actors of the driver mode with a supervisor in \
+             each actor: 4 (old, old-2, old-3 and 1 more); delete them, or give this driver \
+             another atespace and another state_dir"
+        );
+        // The start sent the list only, and the record is as it was.
+        assert_eq!(substrate.take_calls(), one_list(&deployment.config));
+        assert_eq!(std::fs::read(&record).unwrap(), bytes);
+
+        // The operator deleted the actors: the start goes on, and the
+        // record of an actor that is gone goes as each one does.
+        for name in others {
+            let actor = Some(ateapi::ObjectRef {
+                atespace: deployment.config.substrate.atespace.clone(),
+                name: name.to_string(),
+            });
+            let request = ateapi::DeleteActorRequest {
+                actor,
+                options: None,
+            };
+            substrate.delete_actor(request).await.unwrap();
+        }
+        drop(held);
+        let config = &mut deployment.config;
+        config.network.launch_listen = "127.0.0.1:0".to_string();
+        config.relay.api_listen = "127.0.0.1:0".to_string();
+        let _started = start_on(&deployment.config).await.unwrap();
+        assert!(!record.exists());
+    }
+
+    #[tokio::test]
+    async fn a_start_whose_list_of_the_atespace_fails_changes_no_record() {
+        let deployment = deployment();
+        let (record, bytes) = record_of_the_other_mode(&deployment.config);
+        let substrate = Arc::new(FakeControl::default());
+        // A second list has the actor: no start gets to it.
+        substrate.add_actor("old", OTHER_MODE, ActorState::Running);
+        substrate.fail_next("ListActors", tonic::Status::unavailable("no connection"));
+
+        let config = deployment.config.clone();
+        let failed = start_with(config, substrate.clone(), SharedSupervision::new()).await;
+        let err = failed.err().expect("a start with no list").to_string();
+        let at_list = "atespace ate-openshell-microvm: ListActors failed: ";
+        assert!(
+            err.starts_with(at_list) && err.contains("no connection"),
+            "{err}"
+        );
+        assert_eq!(substrate.take_calls(), one_list(&deployment.config));
+        assert_eq!(std::fs::read(&record).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn a_start_with_no_answer_of_substrate_fails_before_it_opens_the_registry() {
+        let deployment = deployment();
+        let started = start(&config_file(&deployment), SharedSupervision::new()).await;
+        let err = started.err().expect("a start with no Substrate");
+        assert!(err.to_string().contains(": ListActors failed: "), "{err}");
+        // `Registry::open` makes the directory.
+        assert!(!deployment.config.state_dir.exists());
     }
 
     #[tokio::test]

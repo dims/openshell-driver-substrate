@@ -4,6 +4,7 @@
 //! The driver's sequences against the fake Substrate: the calls a gateway
 //! request makes, their order, and what the driver keeps.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -31,7 +32,7 @@ use crate::plan::tests::{launch_authentication, launch_of};
 use crate::registry::{ExplicitStop, Failed, LaunchState, Launched, Owed, Registry, Target, View};
 use crate::tickets::{Answer, Reported, Tickets};
 use crate::watch::{Notice, Notices, WatchStream};
-use crate::{SubstrateComputeDriver, plan, shape, substrate};
+use crate::{SubstrateComputeDriver, plan, shape, startup, substrate};
 
 mod create;
 mod delete;
@@ -222,8 +223,15 @@ impl Fixture {
             ca("agents"),
             SystemTime::now,
         );
-        again.driver.recover().await;
+        again.driver.recover(&self.live().await);
         again
+    }
+
+    /// The names of the actors of the driver, as its start lists them.
+    async fn live(&self) -> HashSet<String> {
+        let atespace = config().substrate.atespace;
+        let live = startup::live_actors(&*self.fake, &atespace).await;
+        live.unwrap()
     }
 
     async fn create(&self, id: &str) -> Result<(), Status> {

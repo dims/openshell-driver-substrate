@@ -25,12 +25,7 @@ async fn reap_orphans_drops_the_entry_of_an_actor_that_is_gone() {
     .await
     .unwrap();
 
-    f.fake
-        .fail_next("ListActors", Status::unavailable("no connection"));
-    f.driver.reap_orphans().await.unwrap_err();
-    assert!(f.driver.registry.holds("s2"), "a failed list drops nothing");
-
-    assert_eq!(f.driver.reap_orphans().await.unwrap(), 1);
+    assert_eq!(f.driver.reap_orphans(&f.live().await).unwrap(), 1);
     let names = f.driver.registry.names();
     assert_eq!(names.keys().collect::<Vec<_>>(), ["s1"]);
     // The pool ends the instance of the actor that is gone.
