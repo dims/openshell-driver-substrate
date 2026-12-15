@@ -260,43 +260,128 @@ async fn a_question_during_the_stop_of_a_start_gets_no_launch() {
 }
 
 #[tokio::test]
-async fn a_start_sends_no_call_of_its_stop_to_a_later_actor_of_the_name() {
+async fn a_start_sends_no_call_to_a_later_actor_of_the_name_that_runs() {
     let f = fixture();
     f.create("s1").await.unwrap();
     let launch = f.launch("s1");
+    f.take_took();
     // A later actor has the name, and it runs.
     f.fake
         .add_actor("s1", &template_name(), ActorState::Running);
     f.fake.take_calls();
+    // The second start is one of the same record: the launch that the
+    // first one ended still names the actor of the sandbox.
+    for _ in 0..2 {
+        let err = f.start("s1", "generation-2").await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                Code::FailedPrecondition,
+                "the sandbox of s1 is of the actor with the uid uid-1, and the name has the actor with the uid uid-3"
+            )
+        );
+        // The first read of the start shows the later actor: no other
+        // call, and no launch for an agent.
+        assert_eq!(f.fake.take_calls(), ["GetActor s1"]);
+        assert_eq!(f.state("s1"), Some(ActorState::Running));
+        assert!(f.take_took().is_empty());
+        // The boot of the launch is over, and the record keeps its actor.
+        let kept = f.launch("s1");
+        assert_eq!(
+            (kept.state, kept.actor_uid.as_str(), kept.route.as_str()),
+            (LaunchState::Retired, "uid-1", launch.route.as_str())
+        );
+        assert!(f.pooled.withdrawn(&launch.route));
+    }
+}
+
+#[tokio::test]
+async fn a_start_resumes_no_later_actor_of_the_name_that_is_suspended() {
+    // The entry names the actor of the sandbox with a retired launch, or
+    // with no launch. Each case also in a driver that starts again.
+    for (launched, again) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("launched {launched}, again {again}");
+        let f = fixture();
+        if launched {
+            f.create("s1").await.unwrap();
+            f.stop("s1").await.unwrap();
+            assert_eq!(f.launch("s1").state, LaunchState::Retired, "{case}");
+        } else {
+            // The create ended after CreateActor.
+            f.fake.fail_next("GetActor", no_connection());
+            f.create("s1").await.unwrap_err();
+            assert_eq!(f.driver.registry.launch("s1"), None, "{case}");
+        }
+        f.take_took();
+        // A start has only a resume for a suspended actor.
+        f.fake
+            .add_actor("s1", &template_name(), ActorState::Suspended);
+        let later = if launched { "uid-3" } else { "uid-2" };
+        let f = if again { f.again().await } else { f };
+        let before = f.driver.registry.view("s1");
+        assert_eq!(before.as_ref().unwrap().uid(), Some("uid-1"), "{case}");
+        f.fake.take_calls();
+
+        let err = f.start("s1", "generation-2").await.unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition, "{case}: {err}");
+        assert_eq!(
+            err.message(),
+            format!(
+                "the sandbox of s1 is of the actor with the uid uid-1, and the name has the actor with the uid {later}"
+            ),
+            "{case}"
+        );
+        assert_eq!(f.fake.take_calls(), ["GetActor s1"], "{case}");
+        assert_eq!(f.state("s1"), Some(ActorState::Suspended), "{case}");
+        assert!(f.take_took().is_empty(), "{case}");
+        assert_eq!(f.driver.registry.view("s1"), before, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_start_changes_no_record_for_a_read_that_names_no_uid() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    with_uid(&f.fake, "");
+    let before = f.driver.registry.view("s1");
+    f.fake.take_calls();
     let err = f.start("s1", "generation-2").await.unwrap_err();
     assert_eq!(
         (err.code(), err.message()),
-        (Code::Aborted, "the name s1 has a later actor")
+        (
+            Code::Unavailable,
+            "a read of actor s1 names no uid: the start sends no call for it"
+        )
     );
-    // The read of the start shows the later actor: no other read.
-    assert_eq!(
-        f.fake.take_calls(),
-        ["GetActor s1", "GetActorEgressPolicy s1"]
-    );
-    assert_eq!(f.state("s1"), Some(ActorState::Running));
-    // The boot of the launch is over.
-    assert_eq!(f.launch("s1").state, LaunchState::Retired);
-    assert!(f.pooled.withdrawn(&launch.route));
+    assert_eq!(f.fake.take_calls(), ["GetActor s1"]);
+    assert_eq!(f.driver.registry.view("s1"), before);
+}
 
-    // The next start has no launch to end, and it is one of the later actor.
-    f.start("s1", "generation-2").await.unwrap();
+#[tokio::test]
+async fn a_start_resumes_no_actor_that_takes_the_name_after_its_read() {
+    let f = fixture();
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    f.fake.take_calls();
+    // The ticket of a start is bound to the actor that it read.
+    let t = template_name();
+    f.fake.before("ResumeActor", move |fake| {
+        fake.add_actor("s1", &t, ActorState::Suspended);
+    });
+    let err = f.start("s1", "generation-2").await.unwrap_err();
+    assert_eq!(err.code(), Code::Aborted, "{err}");
+    // One read after the resume that failed.
     assert_eq!(
         f.fake.take_calls(),
         [
             "GetActor s1",
             "GetActorEgressPolicy s1",
-            "SuspendActor s1",
-            "ResumeActor s1"
+            "ResumeActor s1",
+            "GetActor s1"
         ]
     );
-    let later = f.launch("s1");
-    assert_eq!(later.state, LaunchState::Launched);
-    assert_ne!(later.actor_uid, launch.actor_uid);
+    assert_eq!(f.state("s1"), Some(ActorState::Suspended));
 }
 
 #[tokio::test]

@@ -1832,21 +1832,11 @@ async fn a_stop_sends_no_call_to_a_later_actor_of_the_name_and_a_start_fails_for
     assert_eq!(f.fake.take_calls(), ["GetActor s1"]);
     assert_eq!(f.mark(), pending(target));
 
-    // The ticket of a start is bound to the actor it read. An operator
-    // suspended the later actor before it.
+    // A start is one of the same record too. An operator suspended the
+    // later actor before it: no resume goes to that actor.
     f.fake.set_actor_state("s1", ActorState::Suspended);
-    f.fake.before("ResumeActor", again(ActorState::Suspended));
-    let err = f.start("s1", "generation-2").await.unwrap_err();
-    assert_eq!(err.code(), Code::Aborted);
-    // One read after the resume that failed.
-    assert_eq!(
-        f.fake.take_calls(),
-        [
-            "GetActor s1",
-            "GetActorEgressPolicy s1",
-            "ResumeActor s1",
-            "GetActor s1"
-        ]
-    );
+    let started = f.start("s1", "generation-2").await;
+    ended(started, Code::FailedPrecondition, &refusal);
+    assert_eq!(f.fake.take_calls(), ["GetActor s1"]);
     assert_eq!(f.state("s1"), Some(ActorState::Suspended));
 }

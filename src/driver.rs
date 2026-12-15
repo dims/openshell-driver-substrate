@@ -954,6 +954,19 @@ impl ComputeDriver for SubstrateComputeDriver {
                 actor: Some(actor_ref.clone()),
             })
             .await?;
+        // The sandbox keeps the actor that its entry names. Before the
+        // policy read, the record, the ticket and each lifecycle call: a
+        // start sends no call to a later actor of the name. A read with
+        // no uid is no evidence, as for a stop.
+        let uid = uid_of(&read);
+        if uid.is_empty() {
+            return Err(Status::unavailable(format!(
+                "a read of actor {actor_name} names no uid: the start sends no call for it"
+            )));
+        }
+        if let Some(view) = self.registry.view(&actor_name) {
+            self.is_of(&actor_name, &view, uid)?;
+        }
         // An actor of a driver before TLS keeps its plain rule and its agents.
         match self
             .control

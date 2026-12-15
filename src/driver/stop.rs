@@ -14,6 +14,7 @@ use super::{
 use crate::ateapi;
 use crate::launches::{Seen, Since, Stop, activation};
 use crate::lifecycle::{self, Step};
+use crate::registry::View;
 
 impl SubstrateComputeDriver {
     /// An explicit stop of the sandbox of `actor`, for a call that has the
@@ -128,16 +129,25 @@ impl SubstrateComputeDriver {
                 "the driver has no sandbox for the actor {actor} with the uid {uid}"
             )));
         };
-        if let Some(kept) = view.uid().filter(|kept| *kept != uid) {
-            self.launches.retire(actor, "the name has a later actor");
-            return Err(Status::failed_precondition(format!(
-                "the sandbox of {actor} is of the actor with the uid {kept}, and the name has the actor with the uid {uid}"
-            )));
-        }
+        self.is_of(actor, &view, uid)?;
         if self.launches.since(actor, seen, read) == Since::Changed {
             return Err(launch_changed(actor));
         }
         Ok(())
+    }
+
+    /// `FAILED_PRECONDITION` when `view`, the entry of the sandbox of
+    /// `actor`, is of another actor than `uid`, the one of a read. No call
+    /// goes to that actor, and no record names it. The launch of the entry
+    /// is over: the pool stops its instance. Ok for an entry of no actor.
+    pub(super) fn is_of(&self, actor: &str, view: &View, uid: &str) -> Result<(), Status> {
+        let Some(kept) = view.uid().filter(|kept| *kept != uid) else {
+            return Ok(());
+        };
+        self.launches.retire(actor, "the name has a later actor");
+        Err(Status::failed_precondition(format!(
+            "the sandbox of {actor} is of the actor with the uid {kept}, and the name has the actor with the uid {uid}"
+        )))
     }
 
     /// Sends `calls`, which end the boot of `stop`, for the actor as `read`
