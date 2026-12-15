@@ -28,7 +28,7 @@ use crate::launches::tests::{Pooled, pooled_of};
 use crate::launches::{Launches, Since};
 use crate::leaf::tests::{ca, ca_until, client_key};
 use crate::plan::tests::{launch_authentication, launch_of};
-use crate::registry::{ExplicitStop, LaunchState, Launched, Registry, Target, View};
+use crate::registry::{ExplicitStop, Failed, LaunchState, Launched, Owed, Registry, Target, View};
 use crate::tickets::{Answer, Reported, Tickets};
 use crate::watch::{Notice, Notices, WatchStream};
 use crate::{SubstrateComputeDriver, plan, shape, substrate};
@@ -37,6 +37,7 @@ mod create;
 mod delete;
 mod overlap;
 mod recover;
+mod repair;
 mod start;
 mod stop;
 mod watch;
@@ -101,6 +102,7 @@ fn fixture_on(
         registry.clone(),
         tickets.clone(),
         Notices::default(),
+        fake.clone(),
         agents_ca,
         now,
     );

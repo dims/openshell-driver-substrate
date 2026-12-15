@@ -760,7 +760,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             .map(|s| s.launch_authentication.clone())
             .unwrap_or_default();
         require_launch_authentication(&launch_authentication)?;
-        let _turn = self.launches.order.take(&actor_name).await;
+        let _turn = self.launches.turn(&actor_name).await;
         // Before the first call: the actor of a create would get no launch.
         self.launches.can_launch()?;
         let atespace = self.config.substrate.atespace.clone();
@@ -883,7 +883,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             atespace: self.config.substrate.atespace.clone(),
             name: actor_name.clone(),
         };
-        let _turn = self.launches.order.take(&actor_name).await;
+        let _turn = self.launches.turn(&actor_name).await;
         // Before the first call: the start would end the boot that runs for
         // a boot that gets no launch.
         self.launches.can_launch()?;
@@ -932,7 +932,7 @@ impl ComputeDriver for SubstrateComputeDriver {
             atespace: self.config.substrate.atespace.clone(),
             name: actor_name.clone(),
         };
-        let _turn = self.launches.order.take(&actor_name).await;
+        let _turn = self.launches.turn(&actor_name).await;
         self.stop(&actor).await?;
         Ok(Response::new(StopSandboxResponse {}))
     }
@@ -952,7 +952,7 @@ impl ComputeDriver for SubstrateComputeDriver {
     ) -> Result<Response<DeleteSandboxResponse>, Status> {
         let req = request.into_inner();
         let actor_name = require_actor_name(&req.sandbox_id, &req.name)?;
-        let _turn = self.launches.order.take(&actor_name).await;
+        let _turn = self.launches.turn(&actor_name).await;
         // Before the delete, so the poll that finds the actor gone already
         // knows the sandbox.
         self.notices.deleting(&actor_name);

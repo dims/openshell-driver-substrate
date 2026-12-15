@@ -48,11 +48,13 @@ pub(crate) fn reading(observed: &ObservedInstance, sandbox: &str) -> &'static st
 }
 
 /// What a reading of an instance that the pool does not supervise means.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Gone {
-    /// The member reports the end of the instance: the text for the
+    /// The member reports that the instance failed: the text for the
     /// sandbox, which is not the text of the member.
     Ended(String),
+    /// The member reports that the instance exited, with this exit code.
+    Exited(i32),
     /// No member hosts the instance.
     Absent,
     /// The pool knows nothing now.
@@ -71,9 +73,7 @@ pub(crate) fn gone(observed: &ObservedInstance, sandbox: &str) -> Gone {
                 SandboxInstancePhaseReport::Failed { .. } => {
                     Gone::Ended(SUPERVISOR_FAILED.to_string())
                 }
-                SandboxInstancePhaseReport::Exited { exit_code } => Gone::Ended(format!(
-                    "the sandbox instance ended with exit code {exit_code}"
-                )),
+                SandboxInstancePhaseReport::Exited { exit_code } => Gone::Exited(exit_code),
                 _ => Gone::Unknown,
             }
         }

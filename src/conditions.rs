@@ -20,6 +20,8 @@ const REASON_STARTING: &str = "ContainerStarting";
 
 /// The `Ready` reason for a container of the actor with no child.
 const REASON_NO_CHILD: &str = "NoChild";
+/// The `Ready` reason for an actor that runs with no launch of its boot.
+const REASON_NO_LAUNCH: &str = "NoLaunch";
 
 /// Project a Substrate `Actor` into the gateway-facing `DriverSandbox`
 /// shape. The actor is named by the sandbox id; the gateway's own name for
@@ -126,7 +128,9 @@ fn reason(cause: &Failed) -> &'static str {
 /// - RUNNING is Ready. `failed` is the report of an agent: a container of
 ///   the actor has no child. The actor still runs, so Substrate's state
 ///   does not show it. It is an Error too, and the next start runs a new
-///   child.
+///   child. An actor that runs with no launch of its boot that is
+///   `launched` or `stopping` is an Error too: the pool has no instance
+///   for its sandbox.
 /// - A suspended actor with a confirmed stop is Stopped: `Ready=False`
 ///   with `ContainerStopped`, and the text of the cause that the stop
 ///   acknowledged as its message. One with a snapshot is Stopped too,
@@ -155,11 +159,15 @@ fn actor_state_conditions(
     let stop = view.stop_of(uid);
     let pending = stop.is_some_and(|stop| !stop.confirmed);
     let confirmed = stop.is_some_and(|stop| stop.confirmed);
-    let stopping = view.launch.as_ref().is_some_and(|launch| {
+    // The launch that counts for a RUNNING actor: the one of its boot,
+    // whose instance the pool has.
+    let live = [LaunchState::Launched, LaunchState::Stopping];
+    let launch = view.launch.as_ref().filter(|launch| {
         launch.actor_uid == uid
-            && launch.state == LaunchState::Stopping
+            && live.contains(&launch.state)
             && !another_boot(launch.activation_uid.as_deref(), activation(actor))
     });
+    let stopping = launch.is_some_and(|launch| launch.state == LaunchState::Stopping);
     match state {
         Deleting => vec![condition(
             "Ready",
@@ -194,6 +202,12 @@ fn actor_state_conditions(
             "False",
             REASON_NO_CHILD,
             &format!("a container of the actor has no child: {failed}"),
+        )],
+        Running if launch.is_none() => vec![condition(
+            "Ready",
+            "False",
+            REASON_NO_LAUNCH,
+            "the actor runs with no launch of its boot; stop the sandbox and start it again",
         )],
         Running => vec![condition(
             "Ready",
@@ -333,9 +347,10 @@ mod tests {
             "inspectfailed",
         ];
         // What the driver means as an Error.
-        const ERRORS: [&str; 5] = [
+        const ERRORS: [&str; 6] = [
             "SupervisorFailed",
             "NoChild",
+            "NoLaunch",
             "ActorCrashed",
             "ActorDeleting",
             CONDITION_WORKSPACE_VALIDATION_FAILED,
@@ -545,6 +560,14 @@ mod tests {
                 let cause_row = condition("Ready", "False", of_cause, text);
                 let shows_cause = !text.is_empty() && !confirmed;
                 let progress = pending || (stopping && state == Running);
+                // The launch of the boot `x1` of the actor, whose instance
+                // the pool has.
+                let live = [LaunchState::Launched, LaunchState::Stopping];
+                let counts = view.launch.as_ref().is_some_and(|launch| {
+                    launch.actor_uid == "u1"
+                        && launch.activation_uid.as_deref() == Some("x1")
+                        && live.contains(&launch.state)
+                });
                 match state {
                     Deleting => {
                         assert!(
@@ -579,6 +602,13 @@ mod tests {
                             "{case}"
                         );
                         assert!(conds[0].message.ends_with(": no child"), "{case}");
+                    }
+                    // The pool has no instance for the boot of the actor.
+                    Running if !counts => {
+                        assert!(
+                            is("Ready", "False", "NoLaunch") && conds.len() == 1,
+                            "{case}"
+                        );
                     }
                     Running => assert!(has("Ready", "True") && conds.len() == 1, "{case}"),
                     Suspending => {
@@ -677,7 +707,7 @@ mod tests {
                 WORKSPACE_VALIDATION_FAILED_MESSAGE.to_string()
             )
         );
-        // A later actor of the name.
-        assert_eq!(ready("u2").0, "True");
+        // A later actor of the name: the launch is not one of its boot.
+        assert_ne!(ready("u2").1, WORKSPACE_VALIDATION_FAILED_MESSAGE);
     }
 }

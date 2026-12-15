@@ -12,7 +12,7 @@ use openshell_supervisor_control::SharedSupervision;
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 
-use crate::launches::{Front, Launches};
+use crate::launches::{Control, Front, Launches};
 use crate::{
     ApiControl, Notices, SubstrateComputeDriver, config, endpoint, frontapi, jwt, leaf, plan,
     registry, tickets,
@@ -187,7 +187,7 @@ pub async fn start(
     if let Err(err) = issuer.check() {
         tracing::warn!(%err, "no sandbox starts: the CA of the agents signs no certificate");
     }
-    let control = ApiControl::new(&config.control)?;
+    let control = Arc::new(ApiControl::new(&config.control)?);
     // The last step that can fail: a start that fails keeps no listener.
     let listeners = listeners(&config).await?;
     let launches = Launches::new(
@@ -201,6 +201,10 @@ pub async fn start(
             port: relay.front_port,
             ca_pem: listeners.front_ca,
         },
+        Control {
+            client: control.clone(),
+            atespace: config.substrate.atespace.clone(),
+        },
     );
     let endpoint = Arc::new(endpoint::Endpoint {
         atespace: config.substrate.atespace.clone(),
@@ -212,8 +216,7 @@ pub async fn start(
         key: key.clone(),
     });
 
-    let driver =
-        SubstrateComputeDriver::new(config, gateway, key, Arc::new(control), launches.clone());
+    let driver = SubstrateComputeDriver::new(config, gateway, key, control, launches.clone());
     driver.recover().await;
     let endpoint_server = axum::serve(listeners.endpoint, endpoint::router(endpoint)).into_future();
     let api_server = axum::serve(listeners.api, frontapi::router(launches)).into_future();

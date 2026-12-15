@@ -25,11 +25,13 @@ use crate::ateapi::{self, ActorState};
 use crate::layout::CONTROL_ADDRESS;
 use crate::leaf::{self, Issuer};
 use crate::lifecycle::{self, Step};
-use crate::order::Order;
+use crate::order::{Order, Turn};
 use crate::plan::Launch;
-use crate::registry::{ExplicitStop, LaunchState, Launched, Registry, Target, View};
+use crate::registry::{ExplicitStop, Failed, LaunchState, Launched, Owed, Registry, Target, View};
+use crate::substrate::ActorWriter;
 use crate::supervision::reading;
 use crate::tickets::Tickets;
+use crate::verdict::owed;
 use crate::watch::Notices;
 
 /// After the pool took a launch, the reply to the agent waits this long
@@ -47,15 +49,22 @@ pub struct Front {
     pub ca_pem: String,
 }
 
+/// Substrate's control API, for the actors of `atespace`.
+pub struct Control {
+    pub client: Arc<dyn ActorWriter>,
+    pub atespace: String,
+}
+
 pub struct Launches {
     pub(crate) supervision: SharedSupervision,
     pub(crate) registry: Arc<Registry>,
     pub(crate) tickets: Arc<Tickets>,
     pub(crate) notices: Notices,
     /// The turn of each call that changes an actor.
-    pub(crate) order: Order,
+    order: Order,
     issuer: Issuer,
     front: Front,
+    pub(crate) control: Control,
     pub(crate) boot: String,
     pub(crate) revision: AtomicU64,
 }
@@ -87,7 +96,7 @@ fn boot(uid: &str, listed: Option<(&str, ActorState)>) -> Boot {
     }
 }
 
-fn uid_and_state(actor: &ateapi::Actor) -> (&str, ActorState) {
+pub(crate) fn uid_and_state(actor: &ateapi::Actor) -> (&str, ActorState) {
     let uid = actor.metadata.as_ref().map_or("", |m| m.uid.as_str());
     let state = actor.status.as_ref().map(|s| s.state());
     (uid, state.unwrap_or_default())
@@ -134,7 +143,8 @@ fn aimed(view: &View, uid: &str) -> Option<Target> {
 /// and nothing for a view that stays as it is: a pending mark stays with
 /// its target, and a confirmed one stays unless `boot` says that a read
 /// shows a boot of the actor after it. The cause that the confirmed mark
-/// acknowledged goes with it. Its target is `target`.
+/// acknowledged goes with it. Its target is `target`. A revert that the
+/// driver owes for the cause goes for good.
 ///
 /// An entry with no launch keeps the uid of the mark: no other record of
 /// it names the actor when the mark goes.
@@ -144,8 +154,12 @@ fn marked(view: &View, uid: &str, boot: bool) -> Option<View> {
         return None;
     }
     let acknowledged = confirmed.and(view.kept_cause(uid)).is_some();
+    let kept = view.failed.clone().filter(|_| !acknowledged);
     let marked = View {
-        failed: view.failed.clone().filter(|_| !acknowledged),
+        failed: kept.map(|failed| Failed {
+            owes: failed.owes.filter(|owes| *owes != Owed::Revert),
+            ..failed
+        }),
         stop: None,
         ..view.clone()
     };
@@ -346,9 +360,10 @@ impl Stop {
 
     /// The actor stopped: a call of the stop returned Ok, or a read shows
     /// the actor suspended. One write confirms the explicit stop, which
-    /// then acknowledges the cause of the actor, and ends the boot. The
-    /// pool stops the instance of the boot after it. An error for a write
-    /// that failed: the stop is not confirmed.
+    /// then acknowledges the cause of the actor, and ends the boot and the
+    /// call that the driver owes for the cause. The pool stops the
+    /// instance of the boot after it. An error for a write that failed:
+    /// the stop is not confirmed.
     pub(crate) fn confirmed(mut self) -> std::io::Result<()> {
         self.launch.take();
         let from = [
@@ -362,8 +377,13 @@ impl Stop {
             marked = true;
             let over = over(view.launch.as_ref(), &self.uid, &from);
             route = over.as_ref().map(|launch| launch.route.clone());
+            let paid = |failed: Failed| Failed {
+                owes: failed.owes.filter(|_| failed.actor_uid != self.uid),
+                ..failed
+            };
             let confirmed = View {
                 launch: over.or_else(|| view.launch.clone()),
+                failed: view.failed.clone().map(paid),
                 stop: Some(ExplicitStop {
                     confirmed: true,
                     ..stop.clone()
@@ -556,6 +576,7 @@ impl Launches {
         notices: Notices,
         issuer: Issuer,
         front: Front,
+        control: Control,
     ) -> Arc<Self> {
         Arc::new(Self {
             supervision,
@@ -565,6 +586,7 @@ impl Launches {
             order: Order::default(),
             issuer,
             front,
+            control,
             boot: leaf::hex(&leaf::random::<8>()),
             revision: AtomicU64::new(0),
         })
@@ -575,6 +597,11 @@ impl Launches {
     /// launch.
     pub fn can_launch(&self) -> Result<(), Status> {
         self.issuer.check().map_err(Status::failed_precondition)
+    }
+
+    /// The turn of a call that changes `actor` (`Order::take`).
+    pub(crate) async fn turn(&self, actor: &str) -> Turn {
+        self.order.take(actor).await
     }
 
     /// The pool stops the instance of `route`.
@@ -1000,8 +1027,14 @@ impl Launches {
     /// starts. The pool did not answer for a launch that is `launching`,
     /// and no agent gets its manifest from this process: its boot is over.
     /// A launch that is `stopping` stays so: a stop of the gateway ends it,
-    /// or makes it live again.
+    /// or makes it live again. The suspend that the driver owes for a
+    /// failed boot goes on (`repair`).
     pub fn recover(self: &Arc<Self>) {
+        for (actor, view) in self.registry.views() {
+            if let Some(debt) = owed(&view) {
+                tokio::spawn(self.clone().repair(actor, debt.clone()));
+            }
+        }
         for (actor, launch) in self.registry.launches() {
             let view = self.registry.view(&actor).unwrap_or_default();
             let failed = view.cause(&launch.actor_uid).is_some();
@@ -1077,6 +1110,7 @@ pub(crate) mod tests {
     use tokio_rustls::rustls::pki_types::pem::PemObject;
 
     use super::*;
+    use crate::fake::FakeControl;
     use crate::frontapi::Term;
     use crate::leaf::tests::{ca, client_key, verify_client};
     use crate::plan::tests::launch_of;
@@ -1116,14 +1150,25 @@ pub(crate) mod tests {
         notices: Notices,
     ) -> Pooled {
         let now = std::time::SystemTime::now;
-        pooled_of(registry, tickets, notices, ca("agents"), now)
+        let fake = Arc::new(FakeControl::default());
+        pooled_of(registry, tickets, notices, fake, ca("agents"), now)
     }
 
-    /// With `agents_ca` as the CA of the agents, and `now` as its clock.
+    /// The control API `fake`, for the actors of the atespace `ws`.
+    fn control(fake: Arc<FakeControl>) -> Control {
+        Control {
+            client: fake,
+            atespace: "ws".to_string(),
+        }
+    }
+
+    /// Against `fake`, with `agents_ca` as the CA of the agents, and `now`
+    /// as its clock.
     pub(crate) fn pooled_of(
         registry: Arc<Registry>,
         tickets: Arc<Tickets>,
         notices: Notices,
+        fake: Arc<FakeControl>,
         agents_ca: (String, String),
         now: impl Fn() -> std::time::SystemTime + Send + Sync + 'static,
     ) -> Pooled {
@@ -1149,6 +1194,7 @@ pub(crate) mod tests {
                 port: 8443,
                 ca_pem: "the ca of the front".to_string(),
             },
+            control(fake),
         );
         Pooled {
             launches,
@@ -1361,6 +1407,7 @@ pub(crate) mod tests {
                 Notices::default(),
                 Issuer::new(&pooled.agents_ca.0, &pooled.agents_ca.1).unwrap(),
                 pooled.launches.front.clone(),
+                control(Arc::default()),
             ),
             registry,
             tickets: pooled.tickets.clone(),

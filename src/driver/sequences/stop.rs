@@ -165,13 +165,17 @@ async fn a_stop_whose_suspend_fails_leaves_the_launch_live_and_watched() {
     assert_eq!(rows(&f.get("s1").await), [progress]);
 
     // The instance ends after that: the failure of the sandbox, beside
-    // the stop.
+    // the stop. The driver suspends the boot, which is the one of the
+    // stop.
     let refused = SandboxInstancePhaseReport::Failed {
         error: "image workspace validation failed: /srv".to_string(),
     };
+    f.fake.take_calls();
     f.pooled.report(&launch, refused);
     tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(f.fake.take_calls(), ["GetActor s1", "SuspendActor s1"]);
     let failed = f.get("s1").await;
+    let progress = ["Suspended", "False", "PodTerminating"];
     let cause = ["Ready", "False", CONDITION_WORKSPACE_VALIDATION_FAILED];
     assert_eq!(rows(&failed), [progress, cause]);
     let message = &failed.status.as_ref().unwrap().conditions[1].message;
