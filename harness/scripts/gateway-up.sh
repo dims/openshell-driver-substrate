@@ -95,8 +95,8 @@ if [ -z "$main_build" ]; then
     sort -k2 | tail -n 1 | cut -f1) || fail "no read of the tag v$OPENSHELL_VERSION of OpenShell"
 fi
 [ "$pinned" = "$OPENSHELL_REV" ] || fail "OPENSHELL_VERSION=$OPENSHELL_VERSION is not the commit $OPENSHELL_REV that Cargo.toml pins"
-is_version() {  # version text: of OPENSHELL_VERSION
-  if [ -n "$main_build" ]; then built_at "$1" "$OPENSHELL_VERSION" "$WORK/openshell"; else [[ $1 == *" $OPENSHELL_VERSION" ]]; fi
+is_version() {  # version text, a clone of OpenShell (default $WORK/openshell): of OPENSHELL_VERSION
+  if [ -n "$main_build" ]; then built_at "$1" "$OPENSHELL_VERSION" "${2:-$WORK/openshell}"; else [[ $1 == *" $OPENSHELL_VERSION" ]]; fi
 }
 # The copy of an earlier run with another OPENSHELL_VERSION.
 if [ -x "$WORK/bin/openshell" ] && ! is_version "$("$WORK/bin/openshell" --version)"; then rm -f "$WORK/bin/openshell"; fi
@@ -137,32 +137,45 @@ is_version "$cli" || fail "the openshell CLI on PATH is not $OPENSHELL_VERSION"
 step "gateway image"
 # The driver's build.rs reads the proto from this clone, which kind-up.sh made.
 export SUBSTRATE_DIR=${SUBSTRATE_DIR:-$WORK/substrate}
-# OpenShell's build takes its version from the Git tags of its source, and
-# cargo's checkout of that source has none. With the tag of the release there,
-# the gateway reports the release, as upstream's build of the commit does.
-if [ -z "$main_build" ]; then
-  cargo fetch -q --locked --manifest-path "$REPO/gateway/Cargo.toml" || fail "cargo fetch for the gateway"
-  core=$(cargo metadata --locked --offline --format-version 1 --manifest-path "$REPO/gateway/Cargo.toml" | python3 -c '
+cargo fetch -q --locked --manifest-path "$REPO/gateway/Cargo.toml" || fail "cargo fetch for the gateway"
+core=$(cargo metadata --locked --offline --format-version 1 --manifest-path "$REPO/gateway/Cargo.toml" | python3 -c '
 import json, os, sys
 paths = [p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "openshell-core"]
 assert len(paths) == 1
 print(os.path.dirname(paths[0]))') || fail "cargo metadata names no one package openshell-core"
-  checkout=$(git -C "$core" rev-parse --show-toplevel) || fail "$core is in no Git checkout"
+checkout=$(git -C "$core" rev-parse --show-toplevel) || fail "$core is in no Git checkout"
+[ "$(git -C "$checkout" rev-parse HEAD)" = "$OPENSHELL_REV" ] || fail "$checkout is not at $OPENSHELL_REV"
+# OpenShell's build takes its version from the Git tags of its source, and
+# cargo's checkout of that source has none. With the tag of the release there,
+# the gateway reports the release, as upstream's build of the commit does.
+if [ -z "$main_build" ]; then
   git -C "$checkout" fetch -q --no-tags https://github.com/ai-openshell/openshell "refs/tags/v$OPENSHELL_VERSION:refs/tags/v$OPENSHELL_VERSION" ||
     fail "no fetch of the tag v$OPENSHELL_VERSION into $checkout"
-  [ "$(git -C "$checkout" rev-parse HEAD)" = "$OPENSHELL_REV" ] && [ "$(git -C "$checkout" rev-parse "v$OPENSHELL_VERSION^{commit}")" = "$OPENSHELL_REV" ] ||
-    fail "$checkout or its tag v$OPENSHELL_VERSION is not at $OPENSHELL_REV"
+  [ "$(git -C "$checkout" rev-parse "v$OPENSHELL_VERSION^{commit}")" = "$OPENSHELL_REV" ] ||
+    fail "the tag v$OPENSHELL_VERSION in $checkout is not at $OPENSHELL_REV"
 fi
-# A build for a target that the environment names writes to another place.
-rm -f "$REPO/gateway/target/release/openshell-gateway-substrate"
-cargo build -q --release --locked --features vendored-z3 --manifest-path "$REPO/gateway/Cargo.toml" --target-dir "$REPO/gateway/target" \
-  > "$DIR/gateway-build.log" 2>&1 || { tail -20 "$DIR/gateway-build.log"; fail "the build of the gateway"; }
+build_gateway() {
+  # A build for a target that the environment names writes to another place.
+  rm -f "$REPO/gateway/target/release/openshell-gateway-substrate"
+  cargo build -q --release --locked --features vendored-z3 --manifest-path "$REPO/gateway/Cargo.toml" --target-dir "$REPO/gateway/target" \
+    > "$DIR/gateway-build.log" 2>&1 || { tail -20 "$DIR/gateway-build.log"; fail "the build of the gateway"; }
+  gateway=$("$REPO/gateway/target/release/openshell-gateway-substrate" --version)
+}
+build_gateway
+# cargo does not build OpenShell again for a new tag in its checkout, so the
+# target of an earlier build keeps the version of that build.
+if [ -z "$main_build" ] && ! is_version "$gateway"; then
+  cargo clean -q --release -p openshell-core --manifest-path "$REPO/gateway/Cargo.toml" --target-dir "$REPO/gateway/target" ||
+    fail "cargo clean of openshell-core"
+  build_gateway
+fi
+echo "$gateway"
+# cargo's checkout keeps the tag of an earlier build of the release, and a
+# build of the commit then reports the release.
+is_version "$gateway" "$checkout" || fail "the gateway is not a build of OpenShell $OPENSHELL_VERSION"
 mkdir -p "$DIR/image"
 cp "$REPO/gateway/target/release/openshell-gateway-substrate" "$DIR/image/"
 cp "$REPO/harness/gateway/gateway.Dockerfile" "$DIR/image/Dockerfile"
-gateway=$("$DIR/image/openshell-gateway-substrate" --version)
-echo "$gateway"
-is_version "$gateway" || fail "the gateway is not a build of OpenShell $OPENSHELL_VERSION"
 docker build -q --provenance=false --sbom=false -t "$REGISTRY/openshell-gateway-substrate:dev" "$DIR/image" >/dev/null
 docker push -q "$REGISTRY/openshell-gateway-substrate:dev" >/dev/null
 GATEWAY_IMAGE=$REGISTRY/openshell-gateway-substrate:dev@$("$CRANE" digest "$REGISTRY/openshell-gateway-substrate:dev")
