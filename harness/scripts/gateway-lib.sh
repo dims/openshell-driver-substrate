@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The functions of the scripts that drive sandboxes through the harness
-# gateway: gateway-test.sh and pool-test.sh. Sourced, not run. The caller sets
+# gateway, the *-test.sh scripts. Sourced, not run. The caller sets
 # WORK, ATESPACE, GW_PORT and TMP, and starts with PF=''. A caller of
 # driver_post, or of a function that calls it, starts with DRIVER_PF='' too
 # and kills that process when it ends.

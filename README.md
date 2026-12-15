@@ -683,11 +683,13 @@ directory belongs to uid 1000, as after a tool gave a root image to another
 user: its sandbox reaches Ready and runs as uid 1000. The second has a
 `WORKDIR`: its workload works there. In the third the `WORKDIR` belongs to
 root: its sandbox shows Error with OpenShell's reason
-`WorkspaceValidationFailed`, or its create fails with OpenShell's text for
-it. In the fourth a file is at `/sandbox`: its create fails in less than a
-minute with the reason of the agent, and leaves no actor and no record of
-the driver. At the end the atespace has no actor and the driver has no
-record.
+`WorkspaceValidationFailed`. The driver keeps the cause of the failed boot,
+calls its route gone and suspends the actor. The gateway refuses a start,
+and a gateway restart changes none of that. After a stop and a start the
+next boot fails the same way. In the fourth a file is at `/sandbox`: its
+create fails in less than a minute with the reason of the agent, and leaves
+no actor and no record of the driver. At the end the atespace has no actor
+and the driver has no record.
 
 To tear everything down:
 
