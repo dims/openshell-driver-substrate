@@ -154,11 +154,16 @@ needs a change upstream and what to fix first here.
 3. **A start of an actor that runs costs a checkpoint and a boot, and can
    lose the worker.** The agent takes a launch at its boot only, so the
    driver suspends a `RUNNING` actor before it resumes it
-   (`src/lifecycle.rs`). That is the case after a create or a start whose
-   answer the gateway lost, for a `start` after the workload's main
-   process ended (item 5), and for a second `openshell sandbox start` that
-   the gateway takes while it shows Starting. The gateway sends the two one
-   after the other, and the second then boots the sandbox again. Known from
+   (`src/lifecycle.rs`). The driver keeps the boot for one start: a start
+   with the gateway's generation of the `launched` launch of a record with
+   no explicit stop, for an actor that runs with the activation of that
+   launch, sends no suspend and no resume (`Launches::started`). The
+   gateway sends such a start for a second `openshell sandbox start` that
+   it takes while it shows Starting. Each other start of an actor that runs
+   pays, for example a start of a new generation after the workload's main
+   process ended (item 5), and a start of the same generation whose launch
+   names no activation, as after a resume whose answer the driver lost.
+   Known from
    the gateway's code only: a second start that finds
    Ready does nothing, and one that finds Provisioning is refused. The
    suspend frees the worker. When another actor

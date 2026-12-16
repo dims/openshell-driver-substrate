@@ -27,7 +27,7 @@ use crate::layout::CONTROL_ADDRESS;
 use crate::leaf::{self, Issuer};
 use crate::lifecycle::{self, Step};
 use crate::order::{Order, Turn};
-use crate::plan::Launch;
+use crate::plan::{Launch, gateway_generation};
 use crate::registry::{ExplicitStop, Failed, LaunchState, Launched, Owed, Registry, Target, View};
 use crate::substrate::ActorWriter;
 use crate::supervision::reading;
@@ -854,6 +854,27 @@ impl Launches {
     #[must_use]
     pub fn since(&self, actor: &str, seen: &Seen, read: &ateapi::Actor) -> Since {
         seen.since(self.registry.launch(actor).as_ref(), read)
+    }
+
+    /// The launch of `actor` when a start with the generation `generation`
+    /// is the start of its boot, sent again: the launch is `launched` and
+    /// of the same generation of the gateway, the record has no explicit
+    /// stop, and `read` shows the actor running with the activation that
+    /// the launch names.
+    #[must_use]
+    pub(crate) fn started(
+        &self,
+        actor: &str,
+        read: &ateapi::Actor,
+        generation: &str,
+    ) -> Option<Launched> {
+        let view = self.registry.view(actor)?;
+        let launch = view.launch?;
+        let boot = launch.activation_uid.as_deref()?;
+        let runs = uid_and_state(read).1 == ActorState::Running && activation(read) == Some(boot);
+        let again = gateway_generation(&launch.generation) == gateway_generation(generation);
+        let live = launch.state == LaunchState::Launched && view.stop.is_none();
+        (live && runs && again).then_some(launch)
     }
 
     /// The boot of `actor` with a launch is over, whatever its state: the

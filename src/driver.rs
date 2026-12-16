@@ -1078,6 +1078,21 @@ impl ComputeDriver for SubstrateComputeDriver {
             .put(&actor_name, &sandbox.name)
             .map_err(|e| registry_error(&actor_name, &e))?;
         let launch = self.plan(&read, sandbox, &req.launch_authentication)?;
+        // The gateway sends the start of a sandbox in Starting again, with
+        // the generation of the first call. The boot of that call goes on:
+        // this call ends no boot and gives no launch.
+        if let Some(boot) = self
+            .launches
+            .started(&actor_name, &read, &launch.generation)
+        {
+            tracing::info!(
+                sandbox = %boot.sandbox_id,
+                route = %boot.route,
+                generation = %boot.generation,
+                "the start came again: its boot goes on"
+            );
+            return Ok(Response::new(StartSandboxResponse::default()));
+        }
         self.start(&actor_ref, &read, &seen, launch, START_ROOM_WAIT)
             .await?;
         Ok(Response::new(StartSandboxResponse::default()))

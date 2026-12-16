@@ -152,6 +152,129 @@ async fn a_start_of_an_actor_that_runs_ends_the_instance_of_the_boot_before_it()
     assert!(f.pooled.withdrawn(&second.route));
 }
 
+/// `s1` runs the boot of a start of `generation-2`. The launch of that
+/// boot.
+async fn boot_of_a_start(f: &Fixture) -> Launched {
+    f.create("s1").await.unwrap();
+    f.stop("s1").await.unwrap();
+    f.start("s1", "generation-2").await.unwrap();
+    f.fake.take_calls();
+    f.take_took();
+    f.launch("s1")
+}
+
+#[tokio::test]
+async fn a_start_that_comes_again_keeps_the_boot_of_its_generation() {
+    let f = fixture();
+    let boot = boot_of_a_start(&f).await;
+
+    // The gateway sends the start of a sandbox in Starting again.
+    f.start("s1", "generation-2").await.unwrap();
+    let (calls, took) = (f.fake.take_calls(), f.take_took());
+    assert_eq!(
+        calls,
+        ["GetActor s1", "GetActorEgressPolicy s1"],
+        "an agent took {took:?}"
+    );
+    // No agent got a second launch, and the record, the route and the boot
+    // are the ones of the first call.
+    assert_eq!(took, Vec::<String>::new());
+    assert_eq!(f.launch("s1"), boot);
+    assert!(f.admits(&boot) && !f.pooled.withdrawn(&boot.route));
+    assert_eq!(Some(f.fake.activation("s1")), boot.activation_uid);
+    assert!(has(&f.get("s1").await, "Ready", "True"));
+}
+
+#[tokio::test]
+async fn a_start_that_comes_again_after_a_restart_of_the_driver_keeps_its_boot() {
+    let f = fixture();
+    let boot = boot_of_a_start(&f).await;
+    // The gateway restarts with the sandbox in Starting, and the driver
+    // with it. The gateway then sends the start again.
+    let again = f.again().await;
+    again.start("s1", "generation-2").await.unwrap();
+    assert_eq!(again.launch("s1"), boot);
+    assert_eq!(Some(f.fake.activation("s1")), boot.activation_uid);
+}
+
+/// `s1` runs the boot of a start of `generation-2`, and a start of that
+/// generation that came again kept it. The launch of that boot.
+async fn kept(f: &Fixture) -> Launched {
+    let boot = boot_of_a_start(f).await;
+    f.start("s1", "generation-2").await.unwrap();
+    assert_eq!(f.launch("s1"), boot);
+    f.fake.take_calls();
+    boot
+}
+
+/// After `what`, a start of `generation` is a new start: it sends `first`,
+/// when there is one, and a resume, and its boot has another launch than
+/// `boot`.
+async fn boots_again(
+    f: &Fixture,
+    boot: &Launched,
+    what: &str,
+    generation: &str,
+    first: Option<&str>,
+) {
+    f.start("s1", generation).await.unwrap();
+    let mut calls = vec!["GetActor s1", "GetActorEgressPolicy s1"];
+    calls.extend(first);
+    calls.push("ResumeActor s1");
+    assert_eq!(f.fake.take_calls(), calls, "{what}");
+    assert_ne!(f.launch("s1").route, boot.route, "{what}");
+    f.took_one(generation);
+}
+
+#[tokio::test]
+async fn a_start_after_the_boot_of_its_generation_ended_boots_again() {
+    for (state, first) in [
+        (ActorState::Crashed, Some("RevertActor s1")),
+        // By Substrate, with no stop of the gateway.
+        (ActorState::Suspended, None),
+        (ActorState::Suspending, Some("SuspendActor s1")),
+    ] {
+        let f = fixture();
+        let boot = kept(&f).await;
+        f.fake.set_actor_state("s1", state);
+        boots_again(&f, &boot, state.as_str_name(), "generation-2", first).await;
+    }
+    // A later start of the gateway, for an actor that runs.
+    let (f, suspend) = (fixture(), Some("SuspendActor s1"));
+    let boot = kept(&f).await;
+    boots_again(&f, &boot, "a later generation", "generation-3", suspend).await;
+}
+
+#[tokio::test]
+async fn a_start_that_comes_again_keeps_no_boot_that_the_record_does_not_prove() {
+    let suspend = Some("SuspendActor s1");
+    let f = fixture();
+    let boot = kept(&f).await;
+    a_later_boot(&f.fake);
+    boots_again(&f, &boot, "a later boot", "generation-2", suspend).await;
+
+    let f = fixture();
+    let boot = kept(&f).await;
+    f.names_no_activation();
+    no_activation(&f.fake);
+    boots_again(&f, &boot, "no activation", "generation-2", suspend).await;
+
+    // The process of a stop ended before the first call of the stop.
+    let f = fixture();
+    let boot = kept(&f).await;
+    drop(f.pooled.launches.stop("s1", "uid-1"));
+    boots_again(&f, &boot, "a stopping launch", "generation-2", suspend).await;
+
+    // The suspend of a stop of the gateway failed, and the boot runs.
+    let f = fixture();
+    let boot = kept(&f).await;
+    f.fake.fail_next("SuspendActor", no_connection());
+    f.stop("s1").await.unwrap_err();
+    assert_eq!(f.launch("s1"), boot);
+    f.fake.take_calls();
+    boots_again(&f, &boot, "a stop that failed", "generation-2", suspend).await;
+}
+
 #[tokio::test]
 async fn a_start_whose_suspend_fails_leaves_a_launch_that_names_no_activation_stopping() {
     let f = fixture();
