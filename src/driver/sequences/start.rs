@@ -4,6 +4,7 @@
 //! The sequences of a start.
 
 use super::*;
+use crate::endpoint::tests::log_from;
 
 #[tokio::test]
 async fn start_plans_a_new_launch_and_resumes() {
@@ -192,9 +193,29 @@ async fn a_start_that_comes_again_after_a_restart_of_the_driver_keeps_its_boot()
     // The gateway restarts with the sandbox in Starting, and the driver
     // with it. The gateway then sends the start again.
     let again = f.again().await;
+    f.fake.take_calls();
     again.start("s1", "generation-2").await.unwrap();
+    assert_eq!(
+        f.fake.take_calls(),
+        ["GetActor s1", "GetActorEgressPolicy s1"]
+    );
     assert_eq!(again.launch("s1"), boot);
-    assert_eq!(Some(f.fake.activation("s1")), boot.activation_uid);
+}
+
+#[tokio::test]
+async fn a_start_that_comes_again_writes_one_line_of_the_log() {
+    let f = fixture();
+    let boot = boot_of_a_start(&f).await;
+    let (log, _guard) = log_from(tracing::Level::INFO);
+    f.start("s1", "generation-2").await.unwrap();
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let (route, generation) = (&boot.route, &boot.generation);
+    let line = format!(
+        "the start came again: its boot goes on sandbox=s1 route={route} generation={generation}"
+    );
+    assert!(log.contains(&line), "{log}");
+    // No line of a withdrawal or of a launch.
+    assert_eq!(log.lines().count(), 1, "{log}");
 }
 
 /// `s1` runs the boot of a start of `generation-2`, and a start of that
@@ -245,34 +266,73 @@ async fn a_start_after_the_boot_of_its_generation_ended_boots_again() {
     boots_again(&f, &boot, "a later generation", "generation-3", suspend).await;
 }
 
+/// `boots_again` for the generation of `boot` and an actor that runs.
+async fn is_not_kept(f: &Fixture, boot: &Launched) {
+    boots_again(f, boot, "", "generation-2", Some("SuspendActor s1")).await;
+}
+
 #[tokio::test]
-async fn a_start_that_comes_again_keeps_no_boot_that_the_record_does_not_prove() {
-    let suspend = Some("SuspendActor s1");
+async fn a_start_that_comes_again_keeps_no_later_boot_of_the_actor() {
     let f = fixture();
     let boot = kept(&f).await;
+    // An operator's suspend and resume.
     a_later_boot(&f.fake);
-    boots_again(&f, &boot, "a later boot", "generation-2", suspend).await;
+    is_not_kept(&f, &boot).await;
+}
 
+#[tokio::test]
+async fn a_start_that_comes_again_keeps_no_boot_of_a_launch_that_names_no_activation() {
+    let f = fixture();
+    let boot = kept(&f).await;
+    f.names_no_activation();
+    is_not_kept(&f, &boot).await;
+}
+
+#[tokio::test]
+async fn a_start_that_comes_again_keeps_no_boot_for_a_read_that_names_no_activation() {
+    let f = fixture();
+    let boot = kept(&f).await;
+    no_activation(&f.fake);
+    is_not_kept(&f, &boot).await;
+}
+
+#[tokio::test]
+async fn a_start_that_comes_again_keeps_no_boot_when_no_side_names_an_activation() {
     let f = fixture();
     let boot = kept(&f).await;
     f.names_no_activation();
     no_activation(&f.fake);
-    boots_again(&f, &boot, "no activation", "generation-2", suspend).await;
+    is_not_kept(&f, &boot).await;
+}
 
+#[tokio::test]
+async fn a_start_that_comes_again_keeps_no_boot_of_a_stopping_launch() {
+    let f = fixture();
+    let boot = kept(&f).await;
     // The process of a stop ended before the first call of the stop.
-    let f = fixture();
-    let boot = kept(&f).await;
     drop(f.pooled.launches.stop("s1", "uid-1"));
-    boots_again(&f, &boot, "a stopping launch", "generation-2", suspend).await;
+    is_not_kept(&f, &boot).await;
+}
 
-    // The suspend of a stop of the gateway failed, and the boot runs.
+#[tokio::test]
+async fn a_start_that_comes_again_keeps_no_boot_of_a_retired_launch() {
     let f = fixture();
     let boot = kept(&f).await;
+    let launches = &f.pooled.launches;
+    launches.retire_launch("s1", &boot.route, "the boot failed");
+    is_not_kept(&f, &boot).await;
+}
+
+#[tokio::test]
+async fn a_start_that_comes_again_keeps_no_boot_with_a_stop_that_failed() {
+    let f = fixture();
+    let boot = kept(&f).await;
+    // The suspend of a stop of the gateway failed, and the boot runs.
     f.fake.fail_next("SuspendActor", no_connection());
     f.stop("s1").await.unwrap_err();
     assert_eq!(f.launch("s1"), boot);
     f.fake.take_calls();
-    boots_again(&f, &boot, "a stop that failed", "generation-2", suspend).await;
+    is_not_kept(&f, &boot).await;
 }
 
 #[tokio::test]
