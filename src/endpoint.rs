@@ -1721,7 +1721,7 @@ pub(crate) mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
+    pub(crate) struct Log(pub(crate) Arc<Mutex<Vec<u8>>>);
 
     impl Write for Log {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -1736,7 +1736,7 @@ pub(crate) mod tests {
 
     /// What this thread logs from `level` on, until the drop of the second
     /// value.
-    fn log_from(level: tracing::Level) -> (Log, impl Sized) {
+    pub(crate) fn log_from(level: tracing::Level) -> (Log, impl Sized) {
         let log = Log::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()

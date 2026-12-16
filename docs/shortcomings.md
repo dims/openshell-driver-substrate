@@ -158,14 +158,25 @@ needs a change upstream and what to fix first here.
    with the gateway's generation of the `launched` launch of a record with
    no explicit stop, for an actor that runs with the activation of that
    launch, sends no suspend and no resume (`Launches::started`). The
-   gateway sends such a start for a second `openshell sandbox start` that
-   it takes while it shows Starting. Each other start of an actor that runs
-   pays, for example a start of a new generation after the workload's main
-   process ended (item 5), and a start of the same generation whose launch
-   names no activation, as after a resume whose answer the driver lost.
-   Known from
-   the gateway's code only: a second start that finds
-   Ready does nothing, and one that finds Provisioning is refused. The
+   gateway sends such a start for a second `openshell sandbox start` of a
+   sandbox that it shows as Starting, after the driver answered the first
+   start: the boot of the first start goes on. The same holds while the
+   gateway waits to start the sandbox again after the end of its main
+   process (item 15), and the gateway's own restart then replaces the boot
+   with one of the next generation. A gateway that starts again with a
+   sandbox in Starting sends this driver a start with no launch
+   authentication. The driver refuses it before its first call
+   (`require_launch_authentication`), so the boot goes on. A launch that a
+   restart of the driver left `launching` is the case of State and
+   recovery 11. Each other start of an actor that runs pays, for example
+   the start of a new generation that the gateway takes from Completed or
+   from an Error of the main process (item 15), and a start of the same
+   generation whose launch names no activation, as after a resume whose
+   answer the driver lost. The second start was seen on a cluster. Known
+   from the gateway's code only: the second start during the wait of item
+   15, the start of a gateway that starts again, that a second start that
+   finds Ready does nothing, and that one that finds Provisioning is
+   refused. The
    suspend frees the worker. When another actor
    takes it in a full pool, the resume waits for room (item 7). When none
    comes, it fails with `ResourceExhausted`, and
@@ -330,7 +341,11 @@ needs a change upstream and what to fix first here.
     both counts again, and a route with no owner in the pool gives such a
     reading. So the watcher has no last
     time: while the pool gives such readings, the driver reports the
-    sandbox as Ready, and an `exec` can fail. After a verdict the user
+    sandbox as Ready, and an `exec` can fail. A start that keeps the boot
+    (item 3) does not read the pool. Before the verdict it keeps a boot
+    whose instance failed, and the gateway shows Error when the watcher
+    writes the cause. It also keeps a boot whose instance exited, which
+    has no watcher (item 5). After a verdict the user
     must `stop` and `start` the sandbox (item 5). A call that the driver
     owes has no time limit either: the suspend after a verdict or after
     the report of an agent for a boot that runs (item 5), and the revert
@@ -358,7 +373,10 @@ needs a change upstream and what to fix first here.
     restart policy `never`, and of `on-failure` after exit code 0. With
     `always`, and with `on-failure` after another exit code, the gateway
     starts the sandbox again: a new boot of the same sandbox, with a new
-    route. The driver suspends no actor for the end of a main process.
+    route. Until it does, it shows Starting with the generation of the
+    boot that runs, and the driver keeps that boot for a start that the
+    gateway sends in that time (item 3). The driver suspends no actor for
+    the end of a main process.
     The actor runs and holds its worker until a `stop` or a `delete` of
     the sandbox. The CLI refuses an `exec` of a sandbox that is not
     Ready: `sandbox '<name>' is not ready (phase: Completed); wait for it
