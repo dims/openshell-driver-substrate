@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" width="1200" height="500" role="img" aria-labelledby="t d">
+<title id="t">The phases of a sandbox and the states of its launch</title>
+<desc id="d">Phases: a create or a start boots the actor, and the sandbox is Ready. A stop suspends the actor, and the sandbox is Stopped. A verdict of the watcher, a report of an agent or a crashed actor gives Error. A stop, then a start, is the way back. A delete removes the actor, from each phase. Launch states: launching, then launched when the pool took the registration, then stopping when a stop begins, then retired when the stop is confirmed. A stop that failed while the boot runs makes the launch launched again. A verdict, a report of an agent, a failed start, a delete or a later boot retires a launch.</desc>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+.bg{fill:#ffffff}
+.grp{fill:#fafbfc;stroke:#c5ccd3;stroke-width:1.2}
+.gl{font-size:14px;font-weight:600;fill:#5d6771}
+.nt{font-size:15px;font-weight:650;fill:#15191d}
+.ns{font-size:13px;fill:#3d464e}
+.nb{font-size:13px;font-weight:650;fill:#3d464e}
+.el{font-size:13px;fill:#3d464e}
+.cap{font-size:13px;fill:#5d6771}
+.sl{font-size:13px;fill:#3d464e;paint-order:stroke;stroke:#ffffff;stroke-width:5px;stroke-linejoin:round}
+.life{stroke:#c5ccd3;stroke-width:1.2;fill:none}
+.num{font-size:13px;font-weight:700;fill:#ffffff}
+.dot{fill:#4a7700}
+.edge{stroke:#5d6771;stroke-width:1.6;fill:none}
+.dash{stroke-dasharray:5 4}
+.deny{stroke:#b91c1c;stroke-width:1.6;fill:none;stroke-dasharray:5 4}
+.n-stock{fill:#ecfdf5;stroke:#059669;stroke-width:1.6}
+.n-ours{fill:#dbeafe;stroke:#1d4ed8;stroke-width:1.6}
+.n-sub{fill:#fff7ed;stroke:#ea580c;stroke-width:1.6}
+.n-guest{fill:#fdf4ff;stroke:#a21caf;stroke-width:1.6}
+.n-store{fill:#f1f5f9;stroke:#475569;stroke-width:1.6}
+.n-plain{fill:#ffffff;stroke:#c5ccd3;stroke-width:1.2}
+</style>
+<defs>
+<marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#5d6771"/></marker>
+<marker id="arrs" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0L0,5L10,10z" fill="#5d6771"/></marker>
+<marker id="arrR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#b91c1c"/></marker>
+</defs>
+<rect class="bg" x="0" y="0" width="1200" height="500" rx="10"/>
+<rect class="grp" x="24" y="14" width="1152" height="236" rx="8"/>
+<text class="gl" x="38" y="36">Phases of a sandbox, as the gateway shows them</text>
+<rect class="n-plain" x="44" y="62" width="110" height="52" rx="6"/>
+<text class="ns" x="99.0" y="93.0" text-anchor="middle">No sandbox</text>
+<rect class="n-stock" x="300" y="60" width="170" height="56" rx="6"/>
+<text class="nt" x="385.0" y="93.0" text-anchor="middle">Ready</text>
+<rect class="n-stock" x="700" y="60" width="170" height="56" rx="6"/>
+<text class="nt" x="785.0" y="93.0" text-anchor="middle">Stopped</text>
+<rect class="n-stock" x="700" y="172" width="170" height="56" rx="6"/>
+<text class="nt" x="785.0" y="205.0" text-anchor="middle">Error</text>
+<rect class="n-plain" x="1010" y="116" width="150" height="56" rx="6"/>
+<text class="ns" x="1085.0" y="140.0" text-anchor="middle">Deleting,</text>
+<text class="ns" x="1085.0" y="158.0" text-anchor="middle">then no sandbox</text>
+<path class="edge" d="M154,88 L299,88" marker-end="url(#arr)"/>
+<text class="el" x="227" y="80" text-anchor="middle">create: a boot</text>
+<path class="edge" d="M470,76 L699,76" marker-end="url(#arr)"/>
+<text class="el" x="585" y="68" text-anchor="middle">stop: SuspendActor</text>
+<path class="edge" d="M700,102 L471,102" marker-end="url(#arr)"/>
+<text class="el" x="585" y="120" text-anchor="middle">start: ResumeActor, a boot</text>
+<path class="edge" d="M385,116 L385,200 L699,200" marker-end="url(#arr)"/>
+<text class="el" x="397" y="174">a verdict, a report of an agent,</text>
+<text class="el" x="397" y="191">or a CRASHED actor</text>
+<path class="edge" d="M785,172 L785,117" marker-end="url(#arr)"/>
+<text class="el" x="793" y="150">stop</text>
+<path class="edge" d="M870,88 L950,88 L950,132 L1009,132" marker-end="url(#arr)"/>
+<path class="edge" d="M870,200 L950,200 L950,156 L1009,156" marker-end="url(#arr)"/>
+<text class="el" x="958" y="80">delete, from each phase</text>
+<rect class="grp" x="24" y="268" width="1152" height="186" rx="8"/>
+<text class="gl" x="38" y="290">Launch states of one boot, in the record of the driver</text>
+<rect class="n-ours" x="60" y="344" width="150" height="52" rx="6"/>
+<text class="nt" x="135.0" y="375.0" text-anchor="middle">launching</text>
+<rect class="n-ours" x="370" y="344" width="150" height="52" rx="6"/>
+<text class="nt" x="445.0" y="375.0" text-anchor="middle">launched</text>
+<rect class="n-ours" x="680" y="344" width="150" height="52" rx="6"/>
+<text class="nt" x="755.0" y="375.0" text-anchor="middle">stopping</text>
+<rect class="n-ours" x="990" y="344" width="150" height="52" rx="6"/>
+<text class="nt" x="1065.0" y="375.0" text-anchor="middle">retired</text>
+<path class="edge" d="M210,370 L369,370" marker-end="url(#arr)"/>
+<text class="el" x="290" y="348" text-anchor="middle">the pool took</text>
+<text class="el" x="290" y="364" text-anchor="middle">the registration</text>
+<path class="edge" d="M520,360 L679,360" marker-end="url(#arr)"/>
+<text class="el" x="600" y="352" text-anchor="middle">a stop begins</text>
+<path class="edge" d="M680,382 L521,382" marker-end="url(#arr)"/>
+<text class="el" x="600" y="400" text-anchor="middle">the stop failed,</text>
+<text class="el" x="600" y="416" text-anchor="middle">and the boot runs</text>
+<path class="edge" d="M830,370 L989,370" marker-end="url(#arr)"/>
+<text class="el" x="910" y="348" text-anchor="middle">the stop</text>
+<text class="el" x="910" y="364" text-anchor="middle">is confirmed</text>
+<path class="edge" d="M135,344 L135,316 L1065,316"/>
+<path class="edge" d="M445,344 L445,316 L1065,316 L1065,343" marker-end="url(#arr)"/>
+<text class="el" x="600" y="308" text-anchor="middle">a verdict, a report of an agent, a failed start, a delete or a later boot</text>
+<rect class="n-stock" x="24" y="469" width="13" height="13" rx="3"/>
+<text class="cap" x="44" y="480">stock OpenShell</text>
+<rect class="n-ours" x="159.66000000000003" y="469" width="13" height="13" rx="3"/>
+<text class="cap" x="179.66000000000003" y="480">this repository</text>
+</svg>

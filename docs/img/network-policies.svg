@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 536" width="1200" height="536" role="img" aria-labelledby="t d">
+<title id="t">The seven NetworkPolicies of the harness</title>
+<desc id="d">In the namespace openshell-supervisor the policies no-ingress and no-egress deny all traffic of each pod. Five more policies open these paths. atenet-egress reaches the gateway pod on port 17790 (policy openshell-gateway) and a front on port 8443 (front-from-egress). A front reaches the gateway pod on port 8444 (front-egress) and a member on port 5500 (supervisor-from-front). A member reaches the gateway pod on port 17670, the cluster DNS, public addresses by TCP and the model endpoint of the harness (supervisor-egress). A member reaches no Kubernetes API, no Substrate API, no node and no private address.</desc>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+.bg{fill:#ffffff}
+.grp{fill:#fafbfc;stroke:#c5ccd3;stroke-width:1.2}
+.gl{font-size:14px;font-weight:600;fill:#5d6771}
+.nt{font-size:15px;font-weight:650;fill:#15191d}
+.ns{font-size:13px;fill:#3d464e}
+.nb{font-size:13px;font-weight:650;fill:#3d464e}
+.el{font-size:13px;fill:#3d464e}
+.cap{font-size:13px;fill:#5d6771}
+.num{font-size:13px;font-weight:700;fill:#ffffff}
+.dot{fill:#4a7700}
+.edge{stroke:#5d6771;stroke-width:1.6;fill:none}
+.dash{stroke-dasharray:5 4}
+.deny{stroke:#b91c1c;stroke-width:1.6;fill:none;stroke-dasharray:5 4}
+.n-stock{fill:#ecfdf5;stroke:#059669;stroke-width:1.6}
+.n-ours{fill:#dbeafe;stroke:#1d4ed8;stroke-width:1.6}
+.n-sub{fill:#fff7ed;stroke:#ea580c;stroke-width:1.6}
+.n-guest{fill:#fdf4ff;stroke:#a21caf;stroke-width:1.6}
+.n-store{fill:#f1f5f9;stroke:#475569;stroke-width:1.6}
+.n-plain{fill:#ffffff;stroke:#c5ccd3;stroke-width:1.2}
+</style>
+<defs>
+<marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#5d6771"/></marker>
+<marker id="arrs" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0L0,5L10,10z" fill="#5d6771"/></marker>
+<marker id="arrR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#b91c1c"/></marker>
+</defs>
+<rect class="bg" x="0" y="0" width="1200" height="536" rx="10"/>
+<rect class="n-guest" x="24" y="282" width="104" height="60" rx="6"/>
+<text class="nt" x="76.0" y="308.0" text-anchor="middle">Actor</text>
+<text class="ns" x="76.0" y="328.0" text-anchor="middle">in a worker</text>
+<path class="edge" d="M128,312 L173,312" marker-end="url(#arr)"/>
+<rect class="n-sub" x="174" y="272" width="160" height="80" rx="6"/>
+<text class="nt" x="254.0" y="299.0" text-anchor="middle">atenet-egress</text>
+<text class="ns" x="254.0" y="319.0" text-anchor="middle">namespace</text>
+<text class="ns" x="254.0" y="337.0" text-anchor="middle">ate-system</text>
+<rect class="grp" x="500" y="14" width="460" height="128" rx="8"/>
+<text class="gl" x="514" y="36">Atespace ate-openshell-microvm</text>
+<rect class="n-ours" x="520" y="46" width="420" height="82" rx="6"/>
+<text class="nt" x="730.0" y="74.0" text-anchor="middle">Gateway pod</text>
+<text class="ns" x="730.0" y="94.0" text-anchor="middle">17790 for the egress, 8444 for the fronts,</text>
+<text class="ns" x="730.0" y="112.0" text-anchor="middle">17670 for the members</text>
+<rect class="grp" x="500" y="196" width="460" height="226" rx="8"/>
+<text class="gl" x="730" y="218" text-anchor="middle">Namespace openshell-supervisor</text>
+<rect class="n-ours" x="520" y="272" width="170" height="80" rx="6"/>
+<text class="nt" x="605.0" y="308.0" text-anchor="middle">Front pods</text>
+<text class="ns" x="605.0" y="328.0" text-anchor="middle">port 8443</text>
+<rect class="n-stock" x="770" y="272" width="170" height="80" rx="6"/>
+<text class="nt" x="855.0" y="308.0" text-anchor="middle">Member pods</text>
+<text class="ns" x="855.0" y="328.0" text-anchor="middle">port 5500</text>
+<text class="cap" x="514" y="386">no-ingress and no-egress deny all traffic of each pod here.</text>
+<text class="cap" x="514" y="404">Only the arrows are open. A front also reaches the cluster DNS.</text>
+<path class="edge" d="M254,272 L254,88 L519,88" marker-end="url(#arr)"/>
+<text class="el" x="264" y="80">openshell-gateway: 17790</text>
+<path class="edge" d="M334,312 L519,312" marker-end="url(#arr)"/>
+<text class="el" x="427" y="304" text-anchor="middle">front-from-egress: 8443</text>
+<path class="edge" d="M605,272 L605,129" marker-end="url(#arr)"/>
+<text class="el" x="597" y="172" text-anchor="end">front-egress: 8444</text>
+<path class="edge" d="M855,272 L855,129" marker-end="url(#arr)"/>
+<text class="el" x="863" y="172">supervisor-egress: 17670</text>
+<path class="edge" d="M690,312 L769,312" marker-end="url(#arr)"/>
+<text class="el" x="730" y="258" text-anchor="middle">supervisor-from-front: 5500</text>
+<text class="el" x="1000" y="196">supervisor-egress</text>
+<rect class="n-store" x="1000" y="206" width="176" height="52" rx="6"/>
+<text class="ns" x="1088.0" y="228.0" text-anchor="middle">Cluster DNS</text>
+<text class="ns" x="1088.0" y="246.0" text-anchor="middle">port 53</text>
+<rect class="n-store" x="1000" y="278" width="176" height="68" rx="6"/>
+<text class="ns" x="1088.0" y="299.0" text-anchor="middle">Public addresses, TCP</text>
+<text class="ns" x="1088.0" y="317.0" text-anchor="middle">no private and no</text>
+<text class="ns" x="1088.0" y="335.0" text-anchor="middle">special range</text>
+<rect class="n-store" x="1000" y="366" width="176" height="52" rx="6"/>
+<text class="ns" x="1088.0" y="388.0" text-anchor="middle">Model endpoint</text>
+<text class="ns" x="1088.0" y="406.0" text-anchor="middle">of the harness, 11434</text>
+<path class="edge" d="M940,297 L970,297 L970,232 L999,232" marker-end="url(#arr)"/>
+<path class="edge" d="M940,312 L999,312" marker-end="url(#arr)"/>
+<path class="edge" d="M940,327 L970,327 L970,392 L999,392" marker-end="url(#arr)"/>
+<rect class="n-plain" x="700" y="456" width="400" height="44" rx="6"/>
+<text class="ns" x="900.0" y="483.0" text-anchor="middle">Kubernetes API, Substrate API, nodes, private addresses</text>
+<path class="deny" d="M905,352 L905,455" marker-end="url(#arrR)"/>
+<text class="el" x="913" y="444">no rule: denied</text>
+<rect class="n-stock" x="24" y="505" width="13" height="13" rx="3"/>
+<text class="cap" x="44" y="516">stock OpenShell</text>
+<rect class="n-ours" x="159.66000000000003" y="505" width="13" height="13" rx="3"/>
+<text class="cap" x="179.66000000000003" y="516">this repository</text>
+<rect class="n-sub" x="284.66" y="505" width="13" height="13" rx="3"/>
+<text class="cap" x="304.66" y="516">Agent Substrate</text>
+<rect class="n-guest" x="414.86" y="505" width="13" height="13" rx="3"/>
+<text class="cap" x="434.86" y="516">inside the microVM</text>
+<rect class="n-store" x="567.4200000000001" y="505" width="13" height="13" rx="3"/>
+<text class="cap" x="587.4200000000001" y="516">outside, or storage</text>
+</svg>

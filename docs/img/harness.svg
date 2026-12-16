@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 512" width="1200" height="512" role="img" aria-labelledby="t d">
+<title id="t">What the harness scripts build on a host</title>
+<desc id="d">On the host: kubectl-ate and the openshell CLI in $WORK/bin, and a registry at localhost:5001. In a kind cluster with one node: the namespace ate-system with the Substrate control plane and atenet-egress; the namespace and atespace ate-openshell-microvm with the gateway pod (openshell-gateway on port 17670, openshell-driver on ports 17790 and 8444) and the worker pods with one actor in each; the namespace openshell-supervisor with 2 fronts (openshell-front on port 8443), 2 members (port 5500) and the Secret openshell-supervisor-token. The CLI reaches the gateway through a port-forward to 17670. The cluster pulls its images from the registry.</desc>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+.bg{fill:#ffffff}
+.grp{fill:#fafbfc;stroke:#c5ccd3;stroke-width:1.2}
+.gl{font-size:14px;font-weight:600;fill:#5d6771}
+.nt{font-size:15px;font-weight:650;fill:#15191d}
+.ns{font-size:13px;fill:#3d464e}
+.nb{font-size:13px;font-weight:650;fill:#3d464e}
+.el{font-size:13px;fill:#3d464e}
+.cap{font-size:13px;fill:#5d6771}
+.num{font-size:13px;font-weight:700;fill:#ffffff}
+.dot{fill:#4a7700}
+.edge{stroke:#5d6771;stroke-width:1.6;fill:none}
+.dash{stroke-dasharray:5 4}
+.deny{stroke:#b91c1c;stroke-width:1.6;fill:none;stroke-dasharray:5 4}
+.n-stock{fill:#ecfdf5;stroke:#059669;stroke-width:1.6}
+.n-ours{fill:#dbeafe;stroke:#1d4ed8;stroke-width:1.6}
+.n-sub{fill:#fff7ed;stroke:#ea580c;stroke-width:1.6}
+.n-guest{fill:#fdf4ff;stroke:#a21caf;stroke-width:1.6}
+.n-store{fill:#f1f5f9;stroke:#475569;stroke-width:1.6}
+.n-plain{fill:#ffffff;stroke:#c5ccd3;stroke-width:1.2}
+</style>
+<defs>
+<marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#5d6771"/></marker>
+<marker id="arrs" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0L0,5L10,10z" fill="#5d6771"/></marker>
+<marker id="arrR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#b91c1c"/></marker>
+</defs>
+<rect class="bg" x="0" y="0" width="1200" height="512" rx="10"/>
+<rect class="grp" x="24" y="24" width="1152" height="110" rx="8"/>
+<text class="gl" x="38" y="46">The host</text>
+<rect class="n-sub" x="135" y="56" width="250" height="62" rx="6"/>
+<text class="nt" x="260.0" y="83.0" text-anchor="middle">kubectl-ate</text>
+<text class="ns" x="260.0" y="103.0" text-anchor="middle">in $WORK/bin</text>
+<rect class="n-stock" x="560" y="56" width="250" height="62" rx="6"/>
+<text class="nt" x="685.0" y="83.0" text-anchor="middle">openshell CLI</text>
+<text class="ns" x="685.0" y="103.0" text-anchor="middle">in $WORK/bin</text>
+<rect class="n-store" x="855" y="56" width="250" height="62" rx="6"/>
+<text class="nt" x="980.0" y="83.0" text-anchor="middle">Registry</text>
+<text class="ns" x="980.0" y="103.0" text-anchor="middle">localhost:5001</text>
+<rect class="grp" x="24" y="176" width="1152" height="286" rx="8"/>
+<text class="gl" x="38" y="198">kind cluster, one node</text>
+<rect class="grp" x="40" y="210" width="360" height="236" rx="8"/>
+<text class="gl" x="54" y="232">Namespace ate-system</text>
+<rect class="n-sub" x="56" y="244" width="328" height="74" rx="6"/>
+<text class="nt" x="220.0" y="277.0" text-anchor="middle">Substrate control plane</text>
+<text class="ns" x="220.0" y="297.0" text-anchor="middle">ate-api-server and its other parts</text>
+<rect class="n-sub" x="56" y="346" width="328" height="74" rx="6"/>
+<text class="nt" x="220.0" y="379.0" text-anchor="middle">atenet-egress</text>
+<text class="ns" x="220.0" y="399.0" text-anchor="middle">the way out of each actor</text>
+<rect class="grp" x="420" y="210" width="360" height="236" rx="8"/>
+<text class="gl" x="434" y="232">Atespace ate-openshell-microvm</text>
+<rect class="n-ours" x="436" y="244" width="328" height="80" rx="6"/>
+<text class="nt" x="600.0" y="271.0" text-anchor="middle">Gateway pod</text>
+<text class="ns" x="600.0" y="291.0" text-anchor="middle">openshell-gateway:17670</text>
+<text class="ns" x="600.0" y="309.0" text-anchor="middle">openshell-driver:17790 and 8444</text>
+<rect class="n-sub" x="436" y="352" width="328" height="68" rx="6"/>
+<text class="nt" x="600.0" y="382.0" text-anchor="middle">Worker pods</text>
+<text class="ns" x="600.0" y="402.0" text-anchor="middle">one actor in each</text>
+<rect class="grp" x="800" y="210" width="360" height="236" rx="8"/>
+<text class="gl" x="814" y="232">Namespace openshell-supervisor</text>
+<rect class="n-ours" x="816" y="244" width="156" height="80" rx="6"/>
+<text class="nt" x="894.0" y="271.0" text-anchor="middle">2 fronts</text>
+<text class="ns" x="894.0" y="291.0" text-anchor="middle">openshell-front</text>
+<text class="ns" x="894.0" y="309.0" text-anchor="middle">port 8443</text>
+<rect class="n-stock" x="988" y="244" width="156" height="80" rx="6"/>
+<text class="nt" x="1066.0" y="280.0" text-anchor="middle">2 members</text>
+<text class="ns" x="1066.0" y="300.0" text-anchor="middle">port 5500</text>
+<rect class="n-store" x="816" y="352" width="328" height="68" rx="6"/>
+<text class="nt" x="980.0" y="382.0" text-anchor="middle">Secret</text>
+<text class="ns" x="980.0" y="402.0" text-anchor="middle">openshell-supervisor-token</text>
+<path class="edge" d="M260,118 L260,243" marker-end="url(#arr)"/>
+<text class="el" x="268" y="160">Substrate API</text>
+<path class="edge" d="M720,118 L720,243" marker-end="url(#arr)"/>
+<text class="el" x="728" y="160">port-forward to 17670</text>
+<path class="edge dash" d="M980,118 L980,175" marker-end="url(#arr)"/>
+<text class="el" x="988" y="160">images</text>
+<rect class="n-stock" x="24" y="481" width="13" height="13" rx="3"/>
+<text class="cap" x="44" y="492">stock OpenShell</text>
+<rect class="n-ours" x="159.66000000000003" y="481" width="13" height="13" rx="3"/>
+<text class="cap" x="179.66000000000003" y="492">this repository</text>
+<rect class="n-sub" x="284.66" y="481" width="13" height="13" rx="3"/>
+<text class="cap" x="304.66" y="492">Agent Substrate</text>
+<rect class="n-store" x="414.86" y="481" width="13" height="13" rx="3"/>
+<text class="cap" x="434.86" y="492">outside, or storage</text>
+</svg>

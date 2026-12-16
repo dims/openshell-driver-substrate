@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 548" width="1200" height="548" role="img" aria-labelledby="t d">
+<title id="t">Reaching the workload, and its egress</title>
+<desc id="d">The CLI calls the gateway on port 17670. A member has a session with the gateway. openshell-sandbox connects to the relay at 169.254.17.2:17777. The relay opens TLS through atenet-egress to a front on port 8443, with the client certificate of the boot. The front asks the driver on port 8444 and connects to the runtime port 5500 of the owner. The TLS of the boundary runs from the member to openshell-sandbox inside that path: the relay, atenet-egress and the front copy its bytes. The member dials the hosts that the policy allows, under the NetworkPolicy supervisor-egress.</desc>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+.bg{fill:#ffffff}
+.grp{fill:#fafbfc;stroke:#c5ccd3;stroke-width:1.2}
+.gl{font-size:14px;font-weight:600;fill:#5d6771}
+.nt{font-size:15px;font-weight:650;fill:#15191d}
+.ns{font-size:13px;fill:#3d464e}
+.nb{font-size:13px;font-weight:650;fill:#3d464e}
+.el{font-size:13px;fill:#3d464e}
+.cap{font-size:13px;fill:#5d6771}
+.sl{font-size:13px;fill:#3d464e;paint-order:stroke;stroke:#ffffff;stroke-width:5px;stroke-linejoin:round}
+.life{stroke:#c5ccd3;stroke-width:1.2;fill:none}
+.num{font-size:13px;font-weight:700;fill:#ffffff}
+.dot{fill:#4a7700}
+.edge{stroke:#5d6771;stroke-width:1.6;fill:none}
+.dash{stroke-dasharray:5 4}
+.deny{stroke:#b91c1c;stroke-width:1.6;fill:none;stroke-dasharray:5 4}
+.n-stock{fill:#ecfdf5;stroke:#059669;stroke-width:1.6}
+.n-ours{fill:#dbeafe;stroke:#1d4ed8;stroke-width:1.6}
+.n-sub{fill:#fff7ed;stroke:#ea580c;stroke-width:1.6}
+.n-guest{fill:#fdf4ff;stroke:#a21caf;stroke-width:1.6}
+.n-store{fill:#f1f5f9;stroke:#475569;stroke-width:1.6}
+.n-plain{fill:#ffffff;stroke:#c5ccd3;stroke-width:1.2}
+</style>
+<defs>
+<marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#5d6771"/></marker>
+<marker id="arrs" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0L0,5L10,10z" fill="#5d6771"/></marker>
+<marker id="arrR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#b91c1c"/></marker>
+</defs>
+<rect class="bg" x="0" y="0" width="1200" height="548" rx="10"/>
+<rect class="grp" x="588" y="14" width="424" height="112" rx="8"/>
+<text class="gl" x="602" y="36">Gateway pod: one process</text>
+<rect class="n-ours" x="604" y="46" width="190" height="64" rx="6"/>
+<text class="nt" x="699.0" y="74.0" text-anchor="middle">Driver</text>
+<text class="ns" x="699.0" y="94.0" text-anchor="middle">API for the front: 8444</text>
+<rect class="n-stock" x="814" y="46" width="182" height="64" rx="6"/>
+<text class="nt" x="905.0" y="74.0" text-anchor="middle">OpenShell gateway</text>
+<text class="ns" x="905.0" y="94.0" text-anchor="middle">port 17670</text>
+<rect class="n-store" x="1040" y="52" width="140" height="52" rx="6"/>
+<text class="nt" x="1110.0" y="74.0" text-anchor="middle">openshell CLI</text>
+<text class="ns" x="1110.0" y="94.0" text-anchor="middle">sandbox exec</text>
+<path class="edge" d="M1040,78 L997,78" marker-end="url(#arr)"/>
+<rect class="grp" x="24" y="196" width="368" height="216" rx="8"/>
+<text class="gl" x="38" y="218">One actor: one microVM, one container</text>
+<rect class="n-guest" x="40" y="228" width="166" height="50" rx="6"/>
+<text class="nt" x="123.0" y="258.0" text-anchor="middle">Workload</text>
+<rect class="n-guest" x="40" y="316" width="166" height="72" rx="6"/>
+<text class="nt" x="123.0" y="348.0" text-anchor="middle">openshell-sandbox</text>
+<text class="ns" x="123.0" y="368.0" text-anchor="middle">isolates the workload</text>
+<rect class="n-ours" x="226" y="316" width="150" height="72" rx="6"/>
+<text class="nt" x="301.0" y="339.0" text-anchor="middle">Relay</text>
+<text class="ns" x="301.0" y="359.0" text-anchor="middle">of the agent</text>
+<text class="ns" x="301.0" y="377.0" text-anchor="middle">169.254.17.2:17777</text>
+<path class="edge" d="M123,278 L123,315" marker-end="url(#arr)" marker-start="url(#arrs)"/>
+<path class="edge" d="M206,352 L225,352" marker-end="url(#arr)"/>
+<rect class="n-sub" x="420" y="316" width="140" height="72" rx="6"/>
+<text class="nt" x="490.0" y="348.0" text-anchor="middle">atenet-egress</text>
+<text class="ns" x="490.0" y="368.0" text-anchor="middle">tls_passthrough</text>
+<path class="edge" d="M376,352 L419,352" marker-end="url(#arr)"/>
+<path class="edge" d="M560,352 L603,352" marker-end="url(#arr)"/>
+<rect class="grp" x="588" y="196" width="424" height="216" rx="8"/>
+<text class="gl" x="602" y="218"></text>
+<text class="gl" x="602" y="402">Namespace openshell-supervisor</text>
+<rect class="n-ours" x="604" y="316" width="170" height="72" rx="6"/>
+<text class="nt" x="689.0" y="348.0" text-anchor="middle">Front</text>
+<text class="ns" x="689.0" y="368.0" text-anchor="middle">port 8443</text>
+<rect class="n-stock" x="826" y="316" width="170" height="72" rx="6"/>
+<text class="nt" x="911.0" y="339.0" text-anchor="middle">Member</text>
+<text class="ns" x="911.0" y="359.0" text-anchor="middle">the instance</text>
+<text class="ns" x="911.0" y="377.0" text-anchor="middle">runtime port 5500</text>
+<path class="edge" d="M774,352 L825,352" marker-end="url(#arr)"/>
+<path class="edge" d="M690,316 L690,111" marker-end="url(#arr)"/>
+<text class="el" x="682" y="168" text-anchor="end">POST /v1/admit</text>
+<path class="edge" d="M910,316 L910,111" marker-end="url(#arr)"/>
+<text class="el" x="918" y="168">session of the supervisor</text>
+<rect class="n-store" x="1040" y="326" width="140" height="52" rx="6"/>
+<text class="nb" x="1110.0" y="348.0" text-anchor="middle">Hosts that</text>
+<text class="nb" x="1110.0" y="366.0" text-anchor="middle">a policy allows</text>
+<path class="edge" d="M996,352 L1039,352" marker-end="url(#arr)"/>
+<text class="cap" x="1110" y="398" text-anchor="middle">under supervisor-egress</text>
+<path class="edge dash" d="M910,388 L910,446 L123,446 L123,389" marker-end="url(#arr)" marker-start="url(#arrs)"/>
+<text class="sl" x="516" y="438" text-anchor="middle">TLS of the boundary, from the member to openshell-sandbox. The relay, atenet-egress and the front copy its bytes.</text>
+<text class="cap" x="24" y="482">In: an exec goes from the CLI to the gateway, to the member that owns the route, and over the boundary to openshell-sandbox.</text>
+<text class="cap" x="24" y="502">Out: openshell-sandbox sends a network call of the workload to its instance. The member dials the host from its own pod.</text>
+<rect class="n-stock" x="24" y="519" width="13" height="13" rx="3"/>
+<text class="cap" x="44" y="530">stock OpenShell</text>
+<rect class="n-ours" x="159.66000000000003" y="519" width="13" height="13" rx="3"/>
+<text class="cap" x="179.66000000000003" y="530">this repository</text>
+<rect class="n-sub" x="284.66" y="519" width="13" height="13" rx="3"/>
+<text class="cap" x="304.66" y="530">Agent Substrate</text>
+<rect class="n-guest" x="414.86" y="519" width="13" height="13" rx="3"/>
+<text class="cap" x="434.86" y="530">inside the microVM</text>
+<rect class="n-store" x="567.4200000000001" y="519" width="13" height="13" rx="3"/>
+<text class="cap" x="587.4200000000001" y="530">outside, or storage</text>
+</svg>

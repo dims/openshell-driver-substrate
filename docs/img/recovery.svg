@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 318" width="1200" height="318" role="img" aria-labelledby="t d">
+<title id="t">Loss and recovery: which part can fail, and what takes over</title>
+<desc id="d">The gateway process: the records stay on the disk, and the driver recovers from them at its start. A member: the pool gives the route another owner, or the watcher of the boot writes a verdict. A front: the relay connects again through another front. A worker: the actor is CRASHED, and a stop, then a start, makes a new boot. openshell-sandbox: the agent reports, and the driver suspends the actor.</desc>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+.bg{fill:#ffffff}
+.grp{fill:#fafbfc;stroke:#c5ccd3;stroke-width:1.2}
+.gl{font-size:14px;font-weight:600;fill:#5d6771}
+.nt{font-size:15px;font-weight:650;fill:#15191d}
+.ns{font-size:13px;fill:#3d464e}
+.nb{font-size:13px;font-weight:650;fill:#3d464e}
+.el{font-size:13px;fill:#3d464e}
+.cap{font-size:13px;fill:#5d6771}
+.sl{font-size:13px;fill:#3d464e;paint-order:stroke;stroke:#ffffff;stroke-width:5px;stroke-linejoin:round}
+.life{stroke:#c5ccd3;stroke-width:1.2;fill:none}
+.num{font-size:13px;font-weight:700;fill:#ffffff}
+.dot{fill:#4a7700}
+.edge{stroke:#5d6771;stroke-width:1.6;fill:none}
+.dash{stroke-dasharray:5 4}
+.deny{stroke:#b91c1c;stroke-width:1.6;fill:none;stroke-dasharray:5 4}
+.n-stock{fill:#ecfdf5;stroke:#059669;stroke-width:1.6}
+.n-ours{fill:#dbeafe;stroke:#1d4ed8;stroke-width:1.6}
+.n-sub{fill:#fff7ed;stroke:#ea580c;stroke-width:1.6}
+.n-guest{fill:#fdf4ff;stroke:#a21caf;stroke-width:1.6}
+.n-store{fill:#f1f5f9;stroke:#475569;stroke-width:1.6}
+.n-plain{fill:#ffffff;stroke:#c5ccd3;stroke-width:1.2}
+</style>
+<defs>
+<marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#5d6771"/></marker>
+<marker id="arrs" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0L0,5L10,10z" fill="#5d6771"/></marker>
+<marker id="arrR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#b91c1c"/></marker>
+</defs>
+<rect class="bg" x="0" y="0" width="1200" height="318" rx="10"/>
+<rect class="grp" x="14" y="14" width="1172" height="92" rx="8"/>
+<text class="gl" x="28" y="36">What is lost</text>
+<rect class="grp" x="14" y="146" width="1172" height="132" rx="8"/>
+<text class="gl" x="252" y="168" text-anchor="middle">What takes over</text>
+<rect class="n-ours" x="28" y="44" width="216" height="48" rx="6"/>
+<text class="nt" x="136.0" y="73.0" text-anchor="middle">Gateway process</text>
+<path class="edge" d="M136.0,92 L136.0,175" marker-end="url(#arr)"/>
+<rect class="n-plain" x="28" y="176" width="216" height="88" rx="6"/>
+<text class="ns" x="136.0" y="196" text-anchor="middle">The records stay on the disk.</text>
+<text class="ns" x="136.0" y="213" text-anchor="middle">The driver recovers from them</text>
+<text class="ns" x="136.0" y="230" text-anchor="middle">at its start.</text>
+<text class="cap" x="136.0" y="256" text-anchor="middle">check N7</text>
+<rect class="n-stock" x="260" y="44" width="216" height="48" rx="6"/>
+<text class="nt" x="368.0" y="73.0" text-anchor="middle">A member</text>
+<path class="edge" d="M368.0,92 L368.0,175" marker-end="url(#arr)"/>
+<rect class="n-plain" x="260" y="176" width="216" height="88" rx="6"/>
+<text class="ns" x="368.0" y="196" text-anchor="middle">The pool gives the route</text>
+<text class="ns" x="368.0" y="213" text-anchor="middle">another owner. Or the watcher</text>
+<text class="ns" x="368.0" y="230" text-anchor="middle">of the boot writes a verdict.</text>
+<text class="cap" x="368.0" y="256" text-anchor="middle">checks N5 and N10</text>
+<rect class="n-ours" x="492" y="44" width="216" height="48" rx="6"/>
+<text class="nt" x="600.0" y="73.0" text-anchor="middle">A front</text>
+<path class="edge" d="M600.0,92 L600.0,175" marker-end="url(#arr)"/>
+<rect class="n-plain" x="492" y="176" width="216" height="88" rx="6"/>
+<text class="ns" x="600.0" y="196" text-anchor="middle">The relay connects again</text>
+<text class="ns" x="600.0" y="213" text-anchor="middle">through another front.</text>
+<text class="cap" x="600.0" y="256" text-anchor="middle">check N4</text>
+<rect class="n-sub" x="724" y="44" width="216" height="48" rx="6"/>
+<text class="nt" x="832.0" y="73.0" text-anchor="middle">A worker</text>
+<path class="edge" d="M832.0,92 L832.0,175" marker-end="url(#arr)"/>
+<rect class="n-plain" x="724" y="176" width="216" height="88" rx="6"/>
+<text class="ns" x="832.0" y="196" text-anchor="middle">The actor is CRASHED.</text>
+<text class="ns" x="832.0" y="213" text-anchor="middle">A stop, then a start,</text>
+<text class="ns" x="832.0" y="230" text-anchor="middle">makes a new boot.</text>
+<text class="cap" x="832.0" y="256" text-anchor="middle">check N8</text>
+<rect class="n-guest" x="956" y="44" width="216" height="48" rx="6"/>
+<text class="nt" x="1064.0" y="73.0" text-anchor="middle">openshell-sandbox</text>
+<path class="edge" d="M1064.0,92 L1064.0,175" marker-end="url(#arr)"/>
+<rect class="n-plain" x="956" y="176" width="216" height="88" rx="6"/>
+<text class="ns" x="1064.0" y="196" text-anchor="middle">The agent reports.</text>
+<text class="ns" x="1064.0" y="213" text-anchor="middle">The driver suspends the actor.</text>
+<rect class="n-stock" x="24" y="289" width="13" height="13" rx="3"/>
+<text class="cap" x="44" y="300">stock OpenShell</text>
+<rect class="n-ours" x="159.66000000000003" y="289" width="13" height="13" rx="3"/>
+<text class="cap" x="179.66000000000003" y="300">this repository</text>
+<rect class="n-sub" x="284.66" y="289" width="13" height="13" rx="3"/>
+<text class="cap" x="304.66" y="300">Agent Substrate</text>
+<rect class="n-guest" x="414.86" y="289" width="13" height="13" rx="3"/>
+<text class="cap" x="434.86" y="300">inside the microVM</text>
+</svg>

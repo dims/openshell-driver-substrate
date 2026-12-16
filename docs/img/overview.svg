@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 452" width="1200" height="452" role="img" aria-labelledby="t d">
+<title id="t">openshell-driver-substrate: the parts and the path of a boot</title>
+<desc id="d">One actor is one microVM with one container: openshell-sandbox with the workload, and the agent with its relay. The agent sends its launch question through atenet-egress to the driver, which is linked into the gateway. The relay opens a tunnel through atenet-egress to a front in the namespace openshell-supervisor. The front asks the driver and hands the connection to a member, a shared supervisor pod. The member has a session with the gateway, mounts the Secret of the supervisor token, and dials the hosts that a policy allows.</desc>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+.bg{fill:#ffffff}
+.grp{fill:#fafbfc;stroke:#c5ccd3;stroke-width:1.2}
+.gl{font-size:14px;font-weight:600;fill:#5d6771}
+.nt{font-size:15px;font-weight:650;fill:#15191d}
+.ns{font-size:13px;fill:#3d464e}
+.nb{font-size:13px;font-weight:650;fill:#3d464e}
+.el{font-size:13px;fill:#3d464e}
+.cap{font-size:13px;fill:#5d6771}
+.sl{font-size:13px;fill:#3d464e;paint-order:stroke;stroke:#ffffff;stroke-width:5px;stroke-linejoin:round}
+.life{stroke:#c5ccd3;stroke-width:1.2;fill:none}
+.num{font-size:13px;font-weight:700;fill:#ffffff}
+.dot{fill:#4a7700}
+.edge{stroke:#5d6771;stroke-width:1.6;fill:none}
+.dash{stroke-dasharray:5 4}
+.deny{stroke:#b91c1c;stroke-width:1.6;fill:none;stroke-dasharray:5 4}
+.n-stock{fill:#ecfdf5;stroke:#059669;stroke-width:1.6}
+.n-ours{fill:#dbeafe;stroke:#1d4ed8;stroke-width:1.6}
+.n-sub{fill:#fff7ed;stroke:#ea580c;stroke-width:1.6}
+.n-guest{fill:#fdf4ff;stroke:#a21caf;stroke-width:1.6}
+.n-store{fill:#f1f5f9;stroke:#475569;stroke-width:1.6}
+.n-plain{fill:#ffffff;stroke:#c5ccd3;stroke-width:1.2}
+</style>
+<defs>
+<marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#5d6771"/></marker>
+<marker id="arrs" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0L0,5L10,10z" fill="#5d6771"/></marker>
+<marker id="arrR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#b91c1c"/></marker>
+</defs>
+<rect class="bg" x="0" y="0" width="1200" height="452" rx="10"/>
+<g transform="translate(24,24)">
+<rect class="grp" x="456" y="0.5" width="512" height="118" rx="8"/>
+<text class="gl" x="470" y="22.5">Gateway pod: one process</text>
+<rect class="n-ours" x="470" y="34" width="240" height="72" rx="6"/>
+<text class="nt" x="590.0" y="66.0" text-anchor="middle">Driver, linked in</text>
+<text class="ns" x="590.0" y="86.0" text-anchor="middle">agent endpoint, front API, records</text>
+<rect class="n-stock" x="722" y="34" width="232" height="72" rx="6"/>
+<text class="nt" x="838.0" y="66.0" text-anchor="middle">OpenShell gateway</text>
+<text class="ns" x="838.0" y="86.0" text-anchor="middle">catalog, credentials, the pool</text>
+<rect class="grp" x="0.5" y="166" width="300" height="204" rx="8"/>
+<text class="gl" x="14.5" y="188">One actor: one microVM, one container</text>
+<rect class="n-guest" x="14" y="200" width="272" height="58" rx="6"/>
+<text class="nt" x="150.0" y="225.0" text-anchor="middle">openshell-sandbox</text>
+<text class="ns" x="150.0" y="245.0" text-anchor="middle">with the workload</text>
+<rect class="n-ours" x="14" y="276" width="272" height="58" rx="6"/>
+<text class="nt" x="150.0" y="301.0" text-anchor="middle">Agent with the relay</text>
+<text class="ns" x="150.0" y="321.0" text-anchor="middle">first process of the container</text>
+<path class="edge" d="M150,258 L150,275" marker-end="url(#arr)"/>
+<text class="ns" x="14" y="357">No supervisor token, no key of the proxy CA</text>
+<rect class="n-sub" x="360" y="246" width="160" height="104" rx="6"/>
+<text class="nt" x="440.0" y="285.0" text-anchor="middle">atenet-egress</text>
+<text class="ns" x="440.0" y="305.0" text-anchor="middle">two rules</text>
+<text class="ns" x="440.0" y="323.0" text-anchor="middle">for the actor</text>
+<path class="edge" d="M286,292 L359,292" marker-end="url(#arr)"/>
+<text class="el" x="323" y="284" text-anchor="middle">1 launch</text>
+<path class="edge" d="M286,320 L359,320" marker-end="url(#arr)"/>
+<text class="el" x="323" y="338" text-anchor="middle">2 tunnel</text>
+<path class="edge" d="M500,246 L500,107" marker-end="url(#arr)"/>
+<text class="el" x="492" y="168" text-anchor="end">1 https rule,</text>
+<text class="el" x="492" y="186" text-anchor="end">actor JWT</text>
+<rect class="grp" x="626" y="166" width="372" height="204" rx="8"/>
+<text class="gl" x="640" y="188"></text>
+<text class="gl" x="676" y="188">Namespace openshell-supervisor</text>
+<rect class="n-ours" x="640" y="228" width="150" height="104" rx="6"/>
+<text class="nt" x="715.0" y="267.0" text-anchor="middle">Front, 2 pods</text>
+<text class="ns" x="715.0" y="287.0" text-anchor="middle">admits the certificate</text>
+<text class="ns" x="715.0" y="305.0" text-anchor="middle">of the boot</text>
+<rect class="n-stock" x="838" y="202" width="146" height="96" rx="6"/>
+<text class="nt" x="911.0" y="237.0" text-anchor="middle">Member, 2 pods</text>
+<text class="ns" x="911.0" y="257.0" text-anchor="middle">shared supervisor:</text>
+<text class="ns" x="911.0" y="275.0" text-anchor="middle">policy, proxy, tokens</text>
+<rect class="n-store" x="838" y="322" width="146" height="38" rx="6"/>
+<text class="nb" x="911.0" y="346.0" text-anchor="middle">Supervisor token</text>
+<path class="edge dash" d="M860,322 L860,299" marker-end="url(#arr)"/>
+<text class="el" x="868" y="315">mounted</text>
+<path class="edge" d="M520,296 L639,296" marker-end="url(#arr)"/>
+<text class="el" x="526" y="288">2 passthrough</text>
+<path class="edge" d="M790,266 L837,266" marker-end="url(#arr)"/>
+<path class="edge" d="M660,228 L660,107" marker-end="url(#arr)"/>
+<text class="el" x="652" y="150" text-anchor="end">admit, terms</text>
+<path class="edge" d="M911,202 L911,107" marker-end="url(#arr)"/>
+<text class="el" x="919" y="150">supervisor session</text>
+<rect class="n-store" x="1030" y="218" width="121" height="64" rx="6"/>
+<text class="nb" x="1090.5" y="246.0" text-anchor="middle">Hosts that</text>
+<text class="nb" x="1090.5" y="264.0" text-anchor="middle">a policy allows</text>
+<path class="edge" d="M984,250 L1029,250" marker-end="url(#arr)"/>
+</g>
+<rect class="n-stock" x="24" y="421" width="13" height="13" rx="3"/>
+<text class="cap" x="44" y="432">stock OpenShell</text>
+<rect class="n-ours" x="159.66000000000003" y="421" width="13" height="13" rx="3"/>
+<text class="cap" x="179.66000000000003" y="432">this repository</text>
+<rect class="n-sub" x="284.66" y="421" width="13" height="13" rx="3"/>
+<text class="cap" x="304.66" y="432">Agent Substrate</text>
+<rect class="n-guest" x="414.86" y="421" width="13" height="13" rx="3"/>
+<text class="cap" x="434.86" y="432">inside the microVM</text>
+<rect class="n-store" x="567.4200000000001" y="421" width="13" height="13" rx="3"/>
+<text class="cap" x="587.4200000000001" y="432">outside, or storage</text>
+</svg>
