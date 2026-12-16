@@ -55,14 +55,13 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 <text class="ns" x="440.0" y="305.0" text-anchor="middle">two rules</text>
 <text class="ns" x="440.0" y="323.0" text-anchor="middle">for the actor</text>
 <path class="edge" d="M286,292 L359,292" marker-end="url(#arr)"/>
-<text class="el" x="323" y="284" text-anchor="middle">1 launch</text>
+<text class="el" x="330" y="284" text-anchor="middle">1 launch</text>
 <path class="edge" d="M286,320 L359,320" marker-end="url(#arr)"/>
-<text class="el" x="323" y="338" text-anchor="middle">2 tunnel</text>
+<text class="el" x="330" y="338" text-anchor="middle">2 tunnel</text>
 <path class="edge" d="M500,246 L500,107" marker-end="url(#arr)"/>
 <text class="el" x="492" y="168" text-anchor="end">1 https rule,</text>
 <text class="el" x="492" y="186" text-anchor="end">actor JWT</text>
 <rect class="grp" x="626" y="166" width="372" height="204" rx="8"/>
-<text class="gl" x="640" y="188"></text>
 <text class="gl" x="676" y="188">Namespace openshell-supervisor</text>
 <rect class="n-ours" x="640" y="228" width="150" height="104" rx="6"/>
 <text class="nt" x="715.0" y="267.0" text-anchor="middle">Front, 2 pods</text>

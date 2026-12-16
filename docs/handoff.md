@@ -46,7 +46,7 @@ Each document has one job:
 | Front | The TLS server of `front/` between an actor and the members. An actor never gets a member address |
 | Boot | One run of the microVM of an actor. Each create and each start is a new boot with a new workload |
 | Activation | Substrate's name for one run of an actor on a worker. Each resume starts one, with a new uid |
-| Wakeup probe | Substrate's check of a resume: `GET /healthz` of the agent on port 17902, for 120 s at most. With no answer the actor is `CRASHED` |
+| Wakeup probe | Substrate's check of a resume: `GET /healthz` of the agent on port 17902, for 120 s at most. With no 200 in that time the actor is `CRASHED` |
 | Generation | The gateway's id for one create or one start. The launch of a boot names it |
 | Launch authentication | The signed value that the gateway sends with a create and a start: the credentials of the supervisor for one generation, and the keys that verify them |
 | Launch | What the driver makes for one boot: the manifest for the agent and the registration of the sandbox with the pool. A launch has a state: `launching`, `launched`, `stopping`, `retired` |
@@ -58,6 +58,13 @@ Each document has one job:
 | Record | The driver's file for one sandbox, `<state_dir>/sandboxes/<actor>.json`. It holds no secret |
 | Ticket | The launch of a start that is under way, in the memory of the driver |
 | Cause | Why a sandbox failed, in the record. A `stop` acknowledges it |
+| Watcher, reading | The task of the driver that reads the pool each second for the instance of one boot. A reading is one such read |
+| Verdict | The finding of a watcher that the instance of its boot failed, or that no member hosts it. It becomes the cause |
+| Turn | The place of a call in the order of one actor (`src/order.rs`): a create, a start, a stop and a delete of one name run one at a time |
+| Mark, target | The mark is the entry `stop` of the record, for an explicit stop. Its target is the activation that the stop ends, or a revert |
+| Owed call, debt | A `SuspendActor` or a `RevertActor` that the driver must still send for a failed boot (`owes` in the record) |
+| Box | A NaCl box: the encryption of the question of an agent and of the manifest, between the key of the agent or of the question and the key of the driver |
+| Pair | In a front: the connection of one client, joined to its connection to a member |
 | IdP | Substrate's `ate-idp-server`. It publishes the keys that verify the JWT of an actor |
 | Launch CA | The CA of the harness that signs the certificate of the driver's endpoint for the agents. Substrate's egress verifies the endpoint with it |
 | Pin | The commit of OpenShell (`Cargo.toml`, `gateway/Cargo.toml`) and of Substrate (`substrate.rev`) that the build uses |
@@ -123,7 +130,8 @@ log. These faults cost the most time:
 - **A host firewall.** Step 0 of the README has the two cases.
 - **A cluster of an earlier run or of other work.** `kind-up.sh` refuses a
   cluster that has another Substrate commit. Delete the cluster and the
-  registry, as the teardown line of step 4 does.
+  registry, as the teardown line of step 4 does. Then run steps 1 to 3
+  again.
 - **`OPENSHELL_VERSION` that changes between two runs of `gateway-up.sh`.**
   Leave it unset.
 - **The conformance suite on a worker pool of two.** It needs five
@@ -185,7 +193,7 @@ table says what each one did.
 | N7 | Gateway restart and crash | A restart with live sandboxes. A kill after the reply, after a withdrawal, and while a worker is chosen. After the restart and the first two kills: one workload, one route, no orphan. After the last kill: the actor is `CRASHED`, its route is withdrawn, and the worker is free after about 120 s | Pass. After the last kill the gateway keeps a sandbox in Error that it cannot delete |
 | N8 | Worker death and memory kills | A deleted worker: Error after 7 s. A worker that the kernel kills for memory: Error after 3 s. The other sandbox is not touched | Part: a member that is killed for memory gives no Error. Another member takes the sandbox (amd64 only, at `83e13a671`) |
 | N9 | Supervisor pool at capacity | A member that is full: the next create fails with the pool's text and leaves no actor. The slot is free 0.6 s after a delete | Pass |
-| N10 | A member that does not come back | A sandbox that loses its member for longer than the 30 s that OpenShell waits: Error after 33 s with `SupervisorFailed`, the slot free, the actor suspended | Pass |
+| N10 | A member that does not come back | A sandbox that loses its member for longer than the 30 s that the driver waits: Error after 33 s with `SupervisorFailed`, the slot free, the actor suspended | Pass |
 | N11 | Network negatives | 71 path checks under the 7 NetworkPolicies. A member and a front reach no Kubernetes API, no Substrate API and no node. A removed rule fails its check | Pass. No proof for the cloud metadata address |
 | N12 | Two tenants | Two sandboxes on one member and on two: each is denied what only the other may reach, also after a change of owner. A certificate of one is refused for the route of the other | Pass |
 | N13 | Snapshot and secrets | The files of a stop snapshot hold no token and no private key, after a normal stop and after a failed start. After a start the old certificate and the old route are refused | Pass |
@@ -228,9 +236,12 @@ the traces are in Lifecycle 15 of [shortcomings.md](shortcomings.md).
      `front/Cargo.lock`, `gateway/Cargo.lock`), `src/launches.rs`,
      `src/supervision.rs`, `harness/conformance/Dockerfile`,
      `harness/scripts/conformance.sh` and `harness/scripts/pins.sh`.
-   - The lock files of `15bf792` name `d8707611f`. Make them again for the
-     release commit, because `gateway-up.sh` builds with `--locked`. A
-     comment in `gateway/Cargo.toml` says where its lock file starts.
+   - `Cargo.lock` and `gateway/Cargo.lock` of `15bf792` name `d8707611f`.
+     Make the three lock files again for the release commit, because
+     `gateway-up.sh` builds with `--locked`. A comment in
+     `gateway/Cargo.toml` says where its lock file starts.
+     `front/Cargo.lock` has the versions of `gateway/Cargo.lock` for each
+     crate that is in both (`front/Cargo.toml`).
    - Read [Build and test](../README.md#build-and-test) of the README for
      the places that follow OpenShell's types by hand.
    - Verify: the commands of `.github/workflows/ci.yml`, then steps 1 to 5
@@ -265,8 +276,9 @@ and resume contract in OpenShell that keeps the memory of a workload.
 
 ## How to work in this repository
 
-- Run the commands of `.github/workflows/ci.yml` before each push. The
-  README has them under [Build and test](../README.md#build-and-test).
+- Run the commands of `.github/workflows/ci.yml` before each push, as a user
+  other than root. The README has them under [Build and
+  test](../README.md#build-and-test).
 - Make one change in a commit. The message says what changed and why, in
   plain words, and has a `Signed-off-by` line (`git commit -s`).
 - A new test must fail without its change. A new cluster check needs a

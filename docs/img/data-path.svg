@@ -60,9 +60,8 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 <text class="nt" x="490.0" y="348.0" text-anchor="middle">atenet-egress</text>
 <text class="ns" x="490.0" y="368.0" text-anchor="middle">tls_passthrough</text>
 <path class="edge" d="M376,352 L419,352" marker-end="url(#arr)"/>
-<path class="edge" d="M560,352 L603,352" marker-end="url(#arr)"/>
 <rect class="grp" x="588" y="196" width="424" height="216" rx="8"/>
-<text class="gl" x="602" y="218"></text>
+<path class="edge" d="M560,352 L603,352" marker-end="url(#arr)"/>
 <text class="gl" x="602" y="402">Namespace openshell-supervisor</text>
 <rect class="n-ours" x="604" y="316" width="170" height="72" rx="6"/>
 <text class="nt" x="689.0" y="348.0" text-anchor="middle">Front</text>

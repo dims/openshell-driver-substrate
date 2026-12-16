@@ -128,7 +128,7 @@ directory, before the call that made the change returns.
 |---|---|
 | `name` | The gateway's name of the sandbox |
 | `actor_uid` | The uid of the actor of the sandbox, while the record has no launch |
-| `workdir` | The working directory of the first start. Each later start must name the same one |
+| `workdir` | The working directory of the first boot. Each later boot must name the same one |
 | `launch` | The launch of the current boot: `sandbox_id`, `actor_uid`, `generation`, `route`, `leaf_sha256`, `tls_spki`, `workdir`, `state`, `activation_uid`, `cut_resume` |
 | `failed` | The cause: `actor_uid`, `route`, `generation`, `text`, `source` (`supervisor` or `agent`), `activation`, `owes` (`suspend` or `revert`: the call that the driver must still send for that boot), `superseded` (a later launch took the place of the launch of this cause) |
 | `stop` | The explicit stop: `actor_uid`, `target`, `confirmed` |
@@ -140,7 +140,23 @@ A launch has one of four states:
 | `launching` | The record is on the disk, and the pool did not answer yet | The first question of the agent of a boot |
 | `launched` | The pool has the instance. The driver admits the route | The pool took the registration. Also a stop that failed, when a read shows the same boot running |
 | `stopping` | A stop of the boot is under way. The driver admits no connection for the route, and the front keeps the open ones | A stop of the gateway, and the stop that a start makes of the boot before it. A `launching` launch stays `launching` |
-| `retired` | The boot is over, and the route is withdrawn | A confirmed stop, a verdict, a report of an agent, a start that failed, a delete, and a list that shows the boot over. Also a registration that the pool did not take. Also a stop that reads the actor `CRASHED`, or on another activation than its target. Also a read that shows a later actor of the name, or no actor at a create. Also the start of the driver, for a launch that it finds `launching`. A later boot writes no `retired`: its launch takes the place of the earlier one in the record, and the driver withdraws the earlier route |
+| `retired` | The boot is over, and the route is withdrawn | The list below this table |
+
+A launch becomes `retired` with one of these:
+
+- A confirmed stop, and the stop that a start makes of the boot before it.
+- A verdict, a report of an agent, or a delete.
+- A start that failed, when a read shows the boot over.
+- A poll of the watch that shows the boot over.
+- A registration that the pool did not take.
+- A stop that reads the actor `CRASHED`, or on another activation than its
+  target.
+- A read that shows a later actor of the name, or no actor at a create.
+- The start of the driver, for a launch that it finds `launching`.
+
+The start of an actor that is `RESUMING` sends no stop. Its launch takes the
+place of the earlier one in the record with no `retired` write, and the
+driver withdraws the earlier route.
 
 A record holds no token and no private key. Of the client certificate it
 has the SHA-256 (`leaf_sha256`) and the public key (`tls_spki`). The
@@ -156,8 +172,8 @@ the start of the driver ([State and recovery 9](shortcomings.md#state-and-recove
 `template` in `src/shape.rs` builds the `ActorTemplate` of a sandbox from
 the configuration, the image and the size. `name` calls it `oshs-` and 8
 bytes of the SHA-256 of its encoding. So each create with the same inputs
-gets the same template, and `ensure_template` takes `AlreadyExists` as a
-pass. Nothing of one sandbox is in a template.
+gets the same template, and `ensure_template` in `src/driver.rs` takes
+`AlreadyExists` as a pass. Nothing of one sandbox is in a template.
 
 | Part of the template | Value |
 |---|---|
@@ -181,7 +197,7 @@ has a row for each.
 
 The pool is OpenShell's. The gateway hosts it, and each member is stock
 `openshell-supervisor` in shared mode. The driver gets the pool from the
-gateway as a `SharedSupervision`, and uses five calls of it
+gateway as a `SharedSupervision`, and uses these calls of it
 (`src/launches.rs`, `src/verdict.rs`, `src/frontapi.rs`):
 
 | Call | What the driver uses it for |
@@ -221,7 +237,7 @@ connection, it does these checks in order (`front/src/front.rs`):
 3. The limits of the opens in progress: 4 for one client certificate,
    then 64 in all.
 4. OpenShell's routing preface: the bytes `OSRP`, version 1 or 2, and a
-   route of 16 to 64 bytes (`front/src/preface.rs`).
+   route of 16 to 64 bytes of `a-z`, `0-9` and `-` (`front/src/preface.rs`).
 5. `POST /v1/admit` to the driver, with the route and the SHA-256 of the
    client certificate. The driver answers `403` unless the route is
    `launched` and the hash is the one of the record. The pool must have
@@ -239,13 +255,15 @@ connection, it does these checks in order (`front/src/front.rs`):
 
 Then the front answers a version 2 client with an accept that has no member
 address. A version 1 client gets no answer. The front then copies the bytes
-both ways. From the end of the handshake to that point it has 1500 ms.
+both ways. From the end of the handshake to that point it has 1500 ms
+(`--open-deadline-ms`).
 
-The front does not read the pool. The driver names the owner in each
-answer to `/v1/admit`: the runtime address of the member, the epoch, and a
-tag of the owner. Each 2 s the front sends the routes that it has in use
-to `POST /v1/terms`. An answer `gone` closes each pair of the route. A
-greater epoch closes the pairs of a lower one. A `stopping` route is
+The front does not read the pool. The driver names the owner in each answer
+to `/v1/admit`: the runtime address of the member, the epoch, and a tag of
+the owner. Each 2 s the front sends the routes that it has in use to
+`POST /v1/terms`. The driver answers `gone` for a route with no record, and for a
+`retired` or `launching` launch. That answer closes each pair of the route.
+A greater epoch closes the pairs of a lower one. A `stopping` route is
 `live` with no epoch, which closes nothing. A call that fails closes
 nothing. A front is ready after the first answer to its terms call.
 
@@ -312,9 +330,10 @@ no file of this driver.
 | 6. Probe | Answers 200 while the child runs, after the driver took a report, and after a `409` ended the questions. At each other time it holds the request for 100 ms and answers 503 | `Passes::wait` |
 | 7. End of the child | Ends each other process of the container, stops the relay and removes the files. It reports the generation, a text and the exit code to the driver. The report goes again each 30 s, or after 1 s when the driver gave no answer or a 5xx | `part`, `boot` |
 
-A container that can start no child reports that too. So its probe
-answers 200, `ResumeActor` returns, and the driver fails the start with
-the report.
+A container that can start no child reports that too. So its probe answers
+200, `ResumeActor` returns, and the driver fails the start with the report.
+An agent whose drop from root fails ends with no report ([Lifecycle
+5](shortcomings.md#lifecycle)).
 
 Two more parts are in the container:
 
@@ -341,8 +360,8 @@ Two more parts are in the container:
 |---|---|---|
 | `get_capabilities` | No call | Names the driver `substrate`, and requires the capability `openshell.compute.launch-authentication` of the gateway |
 | `validate_sandbox_create` | No call | `shape::request` accepts or refuses the spec |
-| `create_sandbox` | `CreateActorTemplate`, `CreateActor`, `GetActor`, `CreateActorEgressPolicy`, then `ResumeActor`. For a record that names an actor, a `GetActor` takes the place of `CreateActor`. For a policy that is there, `GetActorEgressPolicy` and `UpdateActorEgressPolicy` take the place of the create | Writes the record and keeps the uid of the actor. Puts the ticket. The boot registers the instance. A create does not wait for a worker with room |
-| `start_sandbox` | `GetActor` and `GetActorEgressPolicy`, then `ResumeActor`. `SuspendActor` goes first for a `RUNNING` or `SUSPENDING` actor, and `RevertActor` for a `CRASHED` or `REVERTING` one. The driver refuses an actor whose egress policy has a plain `http` rule for the endpoint | Puts the ticket. Makes the launch of the boot before it `stopping`, and withdraws its route after the calls. Waits up to 120 s for a worker with room |
+| `create_sandbox` | `CreateActorTemplate`, `CreateActor`, `GetActor`, `CreateActorEgressPolicy`, then `ResumeActor`. For a record that names an actor, a `GetActor` takes the place of `CreateActor`. After `AlreadyExists` for the policy, `GetActorEgressPolicy` and `UpdateActorEgressPolicy` follow | Writes the record and keeps the uid of the actor. Puts the ticket. The boot registers the instance. A create does not wait for a worker with room |
+| `start_sandbox` | `GetActor` and `GetActorEgressPolicy`, then `ResumeActor`. `SuspendActor` goes first for a `RUNNING` or `SUSPENDING` actor, and `RevertActor` for a `CRASHED` or `REVERTING` one. The driver refuses an actor whose egress policy has a plain `http` rule for the endpoint | Puts the ticket. Makes the launch of the boot before it `stopping`, and withdraws its route after the stop calls, before `ResumeActor`. Waits up to 120 s for a worker with room |
 | `stop_sandbox` | `GetActor`, then `SuspendActor` with synchronous durability, or `RevertActor` for a `CRASHED` or `REVERTING` actor | [An explicit stop](#an-explicit-stop) |
 | `delete_sandbox` | `DeleteActor` with the uid of the record. For a record that names no actor, one `GetActor` gives the uid | Retires the launch, withdraws the route, and removes the record and the ticket |
 | `get_sandbox`, `list_sandboxes` | `GetActor`, `ListActors` | Reads the record before and after the read of Substrate. When the record changed, the driver reads again: 3 reads at most |
@@ -352,10 +371,11 @@ Two more parts are in the container:
 | `suspend_sandbox`, `authenticate_sandbox` | No call | `Unimplemented` |
 
 `resume` in `src/driver.rs` sends `ResumeActor` again after an `ABORTED`
-that says that the resume lost the claim of a worker: four calls at most,
-each with the event `ClaimLost`. While a start waits for room, it sends
-the call again each 2 s, and the first wait sends the event
-`WaitingForRoom`.
+that says that the resume lost the claim of a worker, with the event
+`ClaimLost`. The fourth lost claim in a row fails the call. While a start
+waits for room, it sends the call again each 2 s, and the first wait sends
+the event `WaitingForRoom`. An answer of no room sets the count of lost
+claims to 0.
 
 The gateway can send the start of a sandbox in Starting again, with the
 generation of the first call. For that start the driver reads the actor and
@@ -388,11 +408,12 @@ The gateway then applies rules of its own
 Starting and Stopping for a start and a stop that it sent. It keeps a
 Stopped sandbox Stopped until its next start, whatever the driver reports.
 It keeps Error and Completed too, until a stop or a start that it takes. It
-refuses the start of a sandbox in Error, unless the Error is of the main
-process: the way out is `stop`, then `start`. It answers the start of a
-Ready sandbox with no call on the driver. `driver_reports_runtime_readiness`
-is false, so the gateway shows Ready only with the session of the
-supervisor.
+refuses the start of a sandbox in Error: the way out is `stop`, then
+`start`. Two kinds of Error are exceptions: one of the main process, and one
+of a provisioning timeout whose cleanup is complete. It answers the start of
+a Ready sandbox with no call on the driver.
+`driver_reports_runtime_readiness` is false, so the gateway shows Ready only
+with the session of the supervisor.
 
 ### An explicit stop
 
@@ -409,7 +430,8 @@ has it as `stop`, with a target and the flag `confirmed`.
    record that has none. That write comes before `SuspendActor` and
    `RevertActor`.
 4. It decides by the read (`stop` in `src/lifecycle.rs`). The first row that
-   matches counts:
+   matches counts. A row that sends a call needs a read with a version: with
+   none, the stop sends no call and fails with `Unavailable`:
 
    | Read of the actor | Step |
    |---|---|
@@ -420,7 +442,7 @@ has it as `stop`, with a target and the flag `confirmed`.
    | `REVERTING` | `RevertActor`, with the same change of the target |
    | `RUNNING` or `SUSPENDING`, after this stop sent `RevertActor` | No call. The stop fails with `FailedPrecondition`: it ends no later boot |
    | `RUNNING` or `SUSPENDING`, with an activation | `SuspendActor`. That activation is the target from then on |
-   | A read with no version, or `RUNNING` or `SUSPENDING` with no activation | No call. The stop fails with `Unavailable` |
+   | `RUNNING` or `SUSPENDING` with no activation | No call. The stop fails with `Unavailable` |
 
 5. Each call names the uid and the version of its read. After `ABORTED`
    from Substrate the driver reads and decides one more time.
@@ -432,10 +454,18 @@ A confirmed stop acknowledges the cause of the sandbox. The sandbox then
 shows Stopped, with the text of the cause as its message.
 
 A stop whose call fails reads the actor one more time (`Stop::failed` in
-`src/launches.rs`). A read that shows the actor stopped confirms the stop.
-A read that shows the boot of the target running makes the launch
-`launched` again. Each other read leaves the launch `stopping`. In each
-case but the first, the mark stays not confirmed
+`src/launches.rs`). The first case that matches counts:
+
+- A read that shows the actor stopped confirms the stop.
+- A read that shows the boot over retires the launch: the actor is gone,
+  `SUSPENDED`, `CRASHED`, or a later one of the name.
+- A read that shows another activation than the one of the target retires
+  the launch and removes the mark.
+- A read that shows the boot of the target running makes the launch
+  `launched` again. The launch must name its activation.
+- Each other read leaves the launch `stopping`.
+
+In each case but the first and the third, the mark stays not confirmed
 ([Lifecycle 12](shortcomings.md#lifecycle)).
 
 ## Sequences
@@ -536,11 +566,11 @@ The checks that the table names are the fault and security checks of
 | Event | What the driver or the pool does | End state |
 |---|---|---|
 | The gateway process starts again | `startup::start_with` lists the atespace, then opens the records. `recover` withdraws each `retired` route again and removes the record of each actor that is gone. It starts a watcher for each `launched` or `stopping` launch with no cause, and goes on with each call that the driver owes | A sandbox that runs keeps its boot and its route (check N7). The fronts close nothing while the driver does not answer |
-| The gateway process ended during a start, after the first question of the agent and before the answer of the pool | The launch is `launching`. `recover` retires it with `cut_resume` and withdraws its route. A task sends `ResumeActor`, with the uid and the version of a read, while a read shows the actor `RESUMING`. A start of that actor gets `Unavailable` until the task ends. A process that ended before the first question leaves no launch of that boot, and the driver sends no call for it | No agent gets the manifest of that boot. Its probe times out, and the actor is `CRASHED` (check N7). After a crash during a create, the gateway keeps the sandbox in Error and takes no delete for it ([State and recovery 10](shortcomings.md#state-and-recovery)) |
+| The gateway process ended during a start, after the first question of the agent and before the write of `launched` | The launch is `launching`. `recover` retires it with `cut_resume` and withdraws its route. A task sends `ResumeActor`, with the uid and the version of a read, while a read shows the actor `RESUMING`. A start of that actor gets `Unavailable` until the task ends. A process that ended before the first question leaves no launch of that boot, and the driver sends no call for it | No agent gets the manifest of that boot. Its probe times out, and the actor is `CRASHED` (check N7). After a crash during a create, the gateway keeps the sandbox in Error and takes no delete for it ([State and recovery 10](shortcomings.md#state-and-recovery)) |
 | The start of the driver finds actors of the driver mode with a supervisor in each actor (a template `oshl-*`, the tag `dedicated-supervisor`), or its list fails | The start fails before it reads a record or binds a port ([Branches and tags](handoff.md#branches-and-tags), check N16) | The gateway does not start |
 | A member ends, and another one gets the route | The pool gives the route an owner with a greater epoch ([Recover from a Supervisor Failure][openshell-ha]). The driver names that owner and that epoch to the front, and the front closes the pairs of a lower epoch. `openshell-sandbox` connects again through the relay | The route has another owner (check N5) |
 | The instance of a boot failed, or no member hosts it | The watcher reads the pool each second. A failure needs two equal readings. An instance that no member hosts needs 30 s of such readings. One more reading, with the turn of the actor, makes the verdict. One write retires the launch and keeps the cause. The driver withdraws the route, sends the event `SupervisorFailed`, and suspends the actor of a launch that names its activation | Error, with the actor `SUSPENDED` (check N10). A `stop`, then a `start`, makes a boot ([Lifecycle 4](shortcomings.md#lifecycle)) |
-| The instance of a boot exited | Two equal readings and one more with the turn. The driver sends the event `InstanceExited` with the exit code, and the watcher ends | No record changes ([Lifecycle 13](shortcomings.md#lifecycle)) |
+| The instance of a boot exited | Two equal readings and one more with the turn. The driver sends the event `InstanceExited` with the exit code, and the watcher ends | No record changes ([Lifecycle 4](shortcomings.md#lifecycle)) |
 | `openshell-sandbox` ends in a boot that runs | The agent reports it. One write retires the launch and keeps the cause, with the source `agent`. The driver withdraws the route, sends the event `NoChild`, and suspends the actor of a launch that names its activation. For a `stopping` launch the report gets `503`, and the agent sends it again | Error, with the actor `SUSPENDED` |
 | A container of a start has no child | The agent reports it, and the start fails with the report. The driver reverts the boot that this start made: `RevertActor`, for an actor that is `RUNNING` or `REVERTING` with the activation of that boot | The call fails with `FailedPrecondition` and the report. After a failed create the gateway deletes the sandbox ([Lifecycle 5](shortcomings.md#lifecycle)). The actor is `SUSPENDED` at its durable snapshot when the revert passes |
 | A call that the driver owes fails | The driver tries again with the turn of the actor, after a wait that doubles from 1 s to 60 s. It also goes on after its next start. A read that shows the actor gone, `SUSPENDED`, `CRASHED`, on another boot, or a later actor of the name ends the debt with no call | The actor holds its worker until the call passes ([Lifecycle 11](shortcomings.md#lifecycle)) |
@@ -625,7 +655,7 @@ no image has a secret of one sandbox.
 | TLS key of the relay | The agent, at each boot | The memory of the agent | One boot | Each other part. The driver gets the public half |
 | Client certificate of a boot | The driver, with the CA of the agents (`src/leaf.rs`) | The manifest. The record has its SHA-256 | It ends when the CA ends. The driver admits it only while its route is `launched` | No secret: it is of no use without the key of the relay |
 | Key of the CA of the agents (`relay.client_ca_key_file`) | The operator | A file of the gateway pod. In the harness: the Secret `openshell-relay-client-ca` | Until the operator changes it ([Security 12](shortcomings.md#security)) | The fronts have the certificate only |
-| TLS pair of the boundary | The driver, for each launch | The manifest. Then a file of mode 0600 in `/dev/shm/openshell-substrate`, until `openshell-sandbox` reads it and removes it. Then the memory of `openshell-sandbox` | One boot | The members and the fronts never get the key. No record and no snapshot has it |
+| TLS pair of the boundary | The driver, for each launch | The manifest. Then files of mode 0600 in `/dev/shm/openshell-substrate`, until `openshell-sandbox` reads and removes them. Then the memory of `openshell-sandbox` | One boot | The members and the fronts never get the key. No record and no snapshot has it |
 | Key of the proxy CA | The driver, for each launch (`proxy_ca`) | The registration, at the pool and at the owner | One boot | The actor, the fronts, the records |
 | The driver's token for Substrate | Kubernetes: a ServiceAccount token for the audience `api.ate-system.svc` | A file of the gateway pod. The driver reads it for each call | 3600 s | The actors, the members, the fronts |
 | Kubernetes token of the gateway pod | Kubernetes, for the ServiceAccount `openshell-driver` | A file of the gateway pod. The gateway patches the Secret `openshell-supervisor-token` with it (`gateway/src/token.rs`) | Kubernetes' rules | The actors, the members, the fronts |
@@ -647,13 +677,13 @@ the first four.
 | The body has 64 KiB at most and comes in 10 s | `413`, `408` |
 | The body is a box from the key of the agent to the key of the driver | `403` |
 | The uid in the box is the uid of the token | `403` |
-| The message is of wire version 13 | `400`, and the start fails with that report |
+| The message is of wire version 13 | `400`. The driver keeps that report, and the agent asks again: the start fails with it at the probe time |
 | The question names a working directory and the public key of the relay | `409`, and the start fails with that report |
 | The key is a P-256 SubjectPublicKeyInfo | `409`, and the start fails with that report. `503` when the driver cannot check the key |
-| The working directory passes OpenShell's rule for a workspace root, and is not in or around a directory of OpenShell or of the driver | `409`, and the start fails with that report |
+| The working directory passes OpenShell's rule for a workspace root, and is not in or around a directory of OpenShell or of the driver, or `/run/ate` | `409`, and the start fails with that report |
 | A start of that actor is under way, with the same uid | `404`, or `403` for another uid |
 | The start has no report of a container yet | `409` |
-| The working directory is the one of the first start | `409`, and the start fails with that report |
+| The working directory is the one of the first boot | `409`, and the start fails with that report |
 | The question names the directory and the key of the first question of the boot | `409`, and the start fails with that report |
 | The launch has an answer within 6 s | `503`, and the agent asks again |
 | The launch has a manifest | `409`: the pool did not take the registration |

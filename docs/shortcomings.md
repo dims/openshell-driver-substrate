@@ -24,7 +24,7 @@ for each sandbox.
 | The `labels` of the template, and `sandbox_token` and `isolation_backend` of the spec | The driver reads none of them and gives no message |
 | The `USER` of an image | Each sandbox of a driver runs as the uid and gid of `workload` in the driver configuration, 1000 when it names none. The driver refuses a policy with another number in `run_as_user` or `run_as_group`. A sandbox keeps the identity of its create: after a change of `workload` its start fails, and it must be made again |
 | The `WORKDIR` of an image | The workload works in it. Nothing changes the owner of a `WORKDIR` other than `/sandbox`. A directory that the identity cannot use gives Error with `WorkspaceValidationFailed`. An image with no `WORKDIR`, or with `/`, gets `/sandbox` |
-| A `WORKDIR` in or around a directory of OpenShell or of the driver | The start fails with the reason (`workspace_root` in `src/plan.rs`). A sandbox keeps the directory of its first start, and a start in another one fails |
+| A `WORKDIR` in or around a directory of OpenShell or of the driver | The start fails with the reason (`workspace_root` in `src/plan.rs`). A sandbox keeps the directory of its first boot, and a boot in another one fails |
 | Workspaces | Each workspace of the gateway is in one atespace, and `delete_workspace` does nothing. Substrate gives no isolation between two workspaces |
 | Ingress | Only the gateway's: `openshell sandbox exec`, `connect` and `openshell forward`. The driver sets up no path from Substrate's router to a workload |
 | `host.openshell.internal` | The name works only with `network.host_gateway_ip` and a NetworkPolicy for that address. The harness sets the address, and `supervisor-egress` does not let a member dial it. `conformance.sh` adds such a NetworkPolicy for the time of its run, for each TCP port of the host |
@@ -135,8 +135,9 @@ That has four costs.
    failed `create` the gateway deletes the sandbox. After a `start` that
    found no room it shows Stopped (`pool-test.sh`). No test shows what it
    shows after a `start` that fails with the report of an agent. Two
-   failures take the whole probe time of 120 s: a report that the driver
-   does not take (State and recovery 6), and a root phase whose drop fails.
+   failures take the whole probe time of 120 s: an agent of another wire
+   version or with a request that the driver cannot open (State and recovery
+   6), and a root phase whose drop fails.
 6. **A start waits for room, a create does not, and nothing queues.** While
    each worker has an actor, `ResumeActor` returns `ResourceExhausted`. A
    `start` calls again each 2 s for 120 s and then fails (`resume` in
@@ -151,11 +152,11 @@ That has four costs.
    (`WORKER_DEADLINE` in `src/substrate.rs`). The time grows with what the
    sandbox wrote to its root file system. A start of an actor that runs
    (item 2) pays the same.
-8. **The probe says only that `openshell-sandbox` started.** An activation
-   ends when the agent has started `openshell-sandbox` (`agent/src/run.rs`).
-   The connection to the instance and the start of the workload come after
-   it, and a failure there is a report (item 4). Nothing checks the workload
-   itself.
+8. **The probe says only that `openshell-sandbox` started.** A resume passes
+   its wakeup probe when the agent has started `openshell-sandbox`
+   (`agent/src/run.rs`). The connection to the instance and the start of the
+   workload come after it, and a failure there is a report (item 4). Nothing
+   checks the workload itself.
 9. **A failed start can leave the actor `RESUMING`.** When `ResumeActor`
    fails with `Unavailable`, or at the driver's deadline of 6 minutes, the
    actor can stay `RESUMING` on its worker. The driver reports it as
@@ -187,9 +188,9 @@ That has four costs.
     main process is OpenShell's own report. With the restart policy `never`,
     and with `on-failure` after exit code 0, the gateway shows Completed or
     Error and starts nothing. The driver suspends no actor for it, so the
-    actor holds its worker until a `stop` or a `delete`. The CLI refuses an
-    `exec` of such a sandbox. `exit-test.sh` tests these with the exit codes
-    0 and 3. No script tests a `start` from Completed.
+    actor holds its worker until a `stop` or a `delete`. OpenShell refuses
+    an `exec` of such a sandbox. `exit-test.sh` tests these with the exit
+    codes 0 and 3. No script tests a `start` from Completed.
 14. **A late request of an earlier boot can fail the next start.** A
     question of an agent names its actor and not its boot, and so does a
     failure report with no generation (`src/tickets.rs`). When the driver
@@ -204,9 +205,11 @@ That has four costs.
     after Substrate confirms the stop or the delete. A stop can fail while
     the boot still runs. At the pin a member can then wait up to 20 s for
     the withdrawn instance to end (`INSTANCE_REMOVAL_GRACE`). That wait
-    delays the assignments of later snapshots of the pool. An OpenShell
-    commit after the pin (`a176d8455`) begins the stop of an instance
-    without the wait for a workload that is gone.
+    delays the assignments of later views of the pool. An OpenShell commit
+    after the pin (`a176d8455`) begins the stop of an instance without the
+    wait for a workload that is gone. In the traces of 12 and of 6 cycles, a
+    transition is a create or a start, and the two of the first cycle do not
+    count.
 
     | Trace | OpenShell | Result |
     |---|---|---|
@@ -234,10 +237,11 @@ That has four costs.
    ended (`reconcile` in `src/launches.rs`). The poll runs only while the
    gateway reads a watch stream. A lost database of the gateway leaves
    actors that no sandbox names. A lost state directory cuts the tunnel of
-   each sandbox that runs. The driver has no record of its route and calls
-   the route gone (`terms` in `src/frontapi.rs`), so the front closes its
-   connections. The driver refuses a `stop` of such a sandbox: the way out
-   is a `start` or a `delete`.
+   each sandbox that runs, at the next start of the gateway process. The
+   driver then has no record of its route and calls the route gone (`terms`
+   in `src/frontapi.rs`), so the front closes its connections. The driver
+   refuses a `stop` of such a sandbox: the way out is a `start` or a
+   `delete`.
 3. **Ownership is by name.** The driver reports each actor of a template
    named `oshs-*` as a sandbox (`driver_actors` in `src/watch.rs`). Its
    Substrate identity holds `editor` on the whole atespace, so two gateways
@@ -263,11 +267,12 @@ That has four costs.
 6. **A sandbox keeps the agent of its create.** A sandbox keeps its
    template, with the image and the arguments of its agent. After a change
    of the wire version (`VERSION` in `wire/src/lib.rs`) the driver answers
-   the agent of an older sandbox with 400. Its start fails with the report.
-   An agent whose request the driver cannot open gets 403 and makes no
-   report: its start fails at the probe time (`request in no box of an
-   agent`). The driver refuses the start of a sandbox whose `EgressPolicy`
-   sends the token with no TLS. Make such a sandbox again.
+   the agent of an older sandbox with 400 and keeps the report. That agent
+   asks again, so its start fails with the report at the probe time. An
+   agent whose request the driver cannot open gets 403 and makes no report:
+   its start fails at the probe time (`request in no box of an agent`). The
+   driver refuses the start of a sandbox whose `EgressPolicy` sends the
+   token with no TLS. Make such a sandbox again.
 7. **A withdrawal can be lost.** A record has the route of one boot, and the
    pool keeps a withdrawal in memory only. At its start the driver sends the
    withdrawal of each `retired` launch again (`withdraw_retired` in
@@ -280,10 +285,12 @@ That has four costs.
    record names the uid of its actor, and a stop, a start and a delete name
    that uid. An answer of `CreateActor` or `DeleteActor` that does not come
    can leave three states. An actor with an `oshs-` template that no record
-   names shows as one more sandbox. A record can name no actor, or an
-   earlier actor of the name. Then a create, a stop or a start fails with a
-   text that names the way out. `CreateActorEgressPolicy` takes no uid as a
-   precondition. No test has these cases against a real Substrate.
+   names shows as one more sandbox. A record can name no actor: its create
+   then fails with a text that names the way out, a delete and a new create.
+   A record can name an earlier actor of the name: a stop and a start then
+   fail with a text that names the two uids and no way out.
+   `CreateActorEgressPolicy` takes no uid as a precondition. No test has
+   these cases against a real Substrate.
 9. **The records and the templates have no housekeeping.** One corrupt file
    under `<state_dir>/sandboxes` stops the driver from starting. A
    `.json.tmp` leftover stays until the next write of its record
@@ -293,7 +300,7 @@ That has four costs.
    A start that fails after that leaves the converted records, and no code
    converts them back. The driver deletes no template.
 10. **A gateway crash during a create leaves a sandbox that the gateway
-    cannot delete.** OpenShell keeps the record of such a sandbox with a
+    cannot delete.** OpenShell keeps its entry of such a sandbox with a
     pending driver operation, and the gateway then takes no delete and no
     retry for it. At its start the driver goes on with the resume of a boot
     whose launch it finds `launching` (`end_resume` in `src/launches.rs`).
@@ -348,14 +355,15 @@ That has four costs.
    `/run/ate/actor-uid` and the directory of item 4. The agent is not
    confined, and its memory has the TLS key of the relay. A template has no
    field for seccomp, AppArmor or `no_new_privileges`.
-6. **The probe port and the relay take each peer that reaches them.**
-   `/healthz` on port 17902 answers each peer that Substrate's router admits
-   and each process of the actor. A silent client holds its one connection
-   for 2 s (`agent/src/probe.rs`). The relay takes each connection from the
-   actor's address (`agent/src/relay.rs`). So each process of the actor that
-   reaches `169.254.17.2:17777` gets a connection to the front with the
-   client certificate of the boot. No test shows that OpenShell keeps a
-   workload whose policy names that address from the relay.
+6. **The probe port and the relay take each peer that reaches them.** The
+   probe port 17902 answers each path, for each peer that Substrate's router
+   admits and each process of the actor. A silent client holds its one
+   connection for 2 s (`agent/src/probe.rs`). The relay takes each
+   connection from the actor's address (`agent/src/relay.rs`). So each
+   process of the actor that reaches `169.254.17.2:17777` gets a connection
+   to the front with the client certificate of the boot. No test shows that
+   OpenShell keeps a workload whose policy names that address from the
+   relay.
 7. **A removed IdP key verifies for up to five minutes.** The driver fetches
    the key set again after 300 s, or for an unknown `kid` after 10 s
    (`src/jwt.rs`). A token with an unknown `kid` causes a fetch before a
@@ -393,18 +401,18 @@ That has four costs.
     each client whose certificate a CA of `relay.front_ca_file` signed and
     whose only name is `relay.front_client_name` (`src/frontapi.rs`). So
     each CA in that file must give the name to the fronts only. A holder of
-    such a certificate learns the member address of each route that it
-    names, and which routes are live. The front takes each client
-    certificate of the CA of the agents, and the answer of the driver
-    decides the route.
-12. **The CA of the agents has no rotation.** The driver signs the client
-    certificate of a boot until the end of the CA (`src/leaf.rs`). It reads
-    the CA at its start only, and the front reads its trust at its start
-    only. The CA of the harness lasts 365 days, and nothing renews it. After
-    its end the front refuses each connection of a boot with such a
-    certificate. The driver refuses a create and a start when the CA ends
-    within 24 h. A change of the CA needs a restart of the fronts and of the
-    gateway, and a `stop` and a `start` of each sandbox.
+    such a certificate learns which routes are live. It learns the member
+    address of a route only with the SHA-256 of the client certificate of
+    that boot. The front takes each client certificate of the CA of the
+    agents, and the answer of the driver decides the route.
+12. **The CA of the agents has no rotation.** The client certificate of a
+    boot is valid until the end of the CA (`src/leaf.rs`). It reads the CA
+    at its start only, and the front reads its trust at its start only. The
+    CA of the harness lasts 365 days, and nothing renews it. After its end
+    the front refuses each connection of a boot with such a certificate. The
+    driver refuses a create and a start when the CA ends within 24 h. A
+    change of the CA needs a restart of the fronts and of the gateway, and a
+    `stop` and a `start` of each sandbox.
 13. **The limits of the network are NetworkPolicies of the harness.** They
     hold only with a network plugin that enforces NetworkPolicy. The blocks
     that `supervisor-egress` excepts are IANA's special-purpose IPv4 ranges.
@@ -437,10 +445,9 @@ That has four costs.
    `images.sandbox`, and the gateway is a build of the crates that
    `Cargo.toml` pins. `gateway-up.sh` refuses an `OPENSHELL_VERSION` that is
    not the pin, and mirrors both images at that version. The driver compares
-   no version when it runs. OpenShell compares only the protocol major and
-   the capabilities of a member and of `openshell-sandbox` when they
-   connect. So a deployment without the harness has no check that the three
-   builds are one release.
+   no version when it runs. OpenShell's handshakes compare protocol versions
+   and capabilities, and no release. So a deployment without the harness has
+   no check that the three builds are one release.
 5. **The OpenShell pin is expensive to move.** `src/plan.rs` builds
    `BoundaryConfig` and `SandboxRuntimeDescriptor` by hand and reads the
    gateway's `SandboxLaunchAuthentication`, all against the pin. The first
@@ -458,7 +465,7 @@ That has four costs.
    clone and builds `kubectl-ate`. It takes an existing Deployment
    `ate-api-server` as a finished install, and a worker pool that exists
    keeps its worker image. For a clean state, delete the cluster and the
-   registry.
+   registry, then run steps 1 to 3 of the README again.
 8. **Small fixed points.** The ports of the harness are fixed. The
    `resolv.conf` of a sandbox has one `nameserver` line and no search
    domain, so a workload needs fully qualified names. `prep-host.sh` pipes
@@ -483,10 +490,11 @@ That has four costs.
     twice the opens of one.
 11. **The teardown leaves things on the host.** Docker's images, build cache
     and `kind` network stay. So do the caches of Go, Cargo and `ate-setup`
-    under `$HOME`, `$HOME/.kube/config`, and the tools and settings of
-    `prep-host.sh`. The mode 666 of the host's `/dev/kvm` also stays until a
-    reboot: Substrate's kind setup sets it through the bind mount of the
-    node.
+    under `$HOME`, `$HOME/.kube/config`, the `target` directories of the
+    checkout, the rules of a `POST_KIND_HOOK` script, and the tools and
+    settings of `prep-host.sh`. The mode 666 of the host's `/dev/kvm` also
+    stays until a reboot: Substrate's kind setup sets it through the bind
+    mount of the node.
 
 ## Operations
 
@@ -495,7 +503,8 @@ That has four costs.
    not look at it. Nothing restarts a driver that hangs. The process ends
    when the server of the driver's listeners stops, and when the delivery of
    the supervisor token stops with no shutdown (`gateway/src/main.rs`). The
-   front has a readiness port and no metrics. Logs are the only signal.
+   front has a readiness port (`--ready-listen`) and no metrics. Logs are
+   the only signal.
 2. **The agent is small on purpose.** It starts one child in its life,
    starts nothing again, and has no metrics and no log level. When its child
    ends, it ends each other process of its container. It has no handler for
@@ -515,7 +524,8 @@ That has four costs.
    the longest stall of a rollout was 9.0 s against a bound of 30 s. A
    member that the kernel kills for memory gives no Error: another member
    takes the sandbox (N8, amd64 only). A sandbox that loses its member for
-   longer than the 30 s that OpenShell waits shows Error after 33 s (N10).
+   longer than the 30 s that the driver waits (`ABSENT_LIMIT` in
+   `src/verdict.rs`) shows Error after 33 s (N10).
 5. **A sandbox ends when the path to its member is cut for too long.** After
    a cut, `openshell-sandbox` connects again through a front that is ready.
    At the pin a member waits 30 s for the next connection of a route. When
@@ -533,15 +543,15 @@ That has four costs.
 7. **A create right after a delete can be refused at a full pool.** When
    each member has as many sandboxes as the pool lets it have, a create is
    refused with `sandbox capacity reached` and leaves no actor. The place is
-   free when the pool removes the owner record of the deleted sandbox. The
-   pool looks each 2 s at the pin, at 64 such records in one pass. In check
+   free when the pool removes the owner entry of the deleted sandbox. The
+   pool looks each 2 s at the pin, at 64 such entries in one pass. In check
    N9 the place was free 0.6 s after a delete. For a sandbox in Error the
-   owner record of a withdrawn route stays for 2 minutes
+   owner entry of a withdrawn route stays for 2 minutes
    (`WITHDRAWN_OWNER_RETENTION`) and counts against its member.
 8. **The last console line of a sandbox can be a fragment.** The worker pod
-   logs each line of a container as one record. When a delete ends the
-   stream of a container, Substrate logs the bytes after the last newline as
-   a whole line, with no mark. At the pin a container wrote lines of 6 KB
+   logs each line of a container as one entry. When a delete ends the stream
+   of a container, Substrate logs the bytes after the last newline as a
+   whole line, with no mark. At the pin a container wrote lines of 6 KB
    without a pause. It lost the end of its last line in 5 of 5 deletes. A
    reader of `kubectl-ate logs actor` cannot tell the fragment from a line.
 
@@ -580,7 +590,7 @@ That has four costs.
 | The change | Where | The items that it closes |
 |---|---|---|
 | A suspend and resume contract that keeps the running workload and attaches its supervisor at the next generation. At the pin `SuspendBoundary` is unimplemented, and the verifier of a sandbox takes a takeover only for the generation that it started with (`sandbox_auth.rs`) | OpenShell | Lifecycle 1 and 2, and the first two rows of the table of What a gateway user loses |
-| A member that does not delay later snapshots of the pool while it waits for a withdrawn instance. A commit after the pin (`a176d8455`) removes most of that wait | OpenShell | Lifecycle 15 |
+| A member that does not delay later views of the pool while it waits for a withdrawn instance. A commit after the pin (`a176d8455`) removes most of that wait | OpenShell | Lifecycle 15 |
 | Isolation between the sandboxes of one member, with a word from the member that it erased the material of a withdrawn instance | OpenShell | The third cost of the design, Security 10 |
 | A delete or a retry for a sandbox with a pending driver operation | OpenShell | State and recovery 10 |
 | A watch RPC for actors | Substrate | State and recovery 4 |

@@ -56,11 +56,11 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 <text class="nt" x="1102.0" y="41.0" text-anchor="middle">Agent</text>
 <text class="ns" x="1102.0" y="61.0" text-anchor="middle">in the actor</text>
 <path class="edge" d="M442,110 L597,110" marker-end="url(#arr)"/>
-<text class="sl" x="514.0" y="102" text-anchor="middle">create_sandbox or start_sandbox</text>
+<text class="sl" x="514.0" y="97" text-anchor="middle">create_sandbox or start_sandbox</text>
 <circle class="dot" cx="430" cy="110" r="10"/>
 <text class="num" x="430" y="114.5" text-anchor="middle">1</text>
 <path class="edge" d="M610,150 L765,150" marker-end="url(#arr)"/>
-<text class="sl" x="682.0" y="142" text-anchor="middle">a create: template, actor, egress policy</text>
+<text class="sl" x="682.0" y="137" text-anchor="middle">a create: template, actor, egress policy</text>
 <circle class="dot" cx="598" cy="150" r="10"/>
 <text class="num" x="598" y="154.5" text-anchor="middle">2</text>
 <rect class="n-plain" x="503.0" y="176" width="190" height="28" rx="6"/>
@@ -68,31 +68,31 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 <circle class="dot" cx="503.0" cy="190" r="10"/>
 <text class="num" x="503.0" y="194.5" text-anchor="middle">3</text>
 <path class="edge" d="M610,230 L765,230" marker-end="url(#arr)"/>
-<text class="sl" x="682.0" y="222" text-anchor="middle">ResumeActor</text>
+<text class="sl" x="682.0" y="217" text-anchor="middle">ResumeActor</text>
 <circle class="dot" cx="598" cy="230" r="10"/>
 <text class="num" x="598" y="234.5" text-anchor="middle">5</text>
 <path class="edge dash" d="M766,270 L1101,270" marker-end="url(#arr)"/>
-<text class="sl" x="934.0" y="262" text-anchor="middle">Substrate boots the microVM, and the agent starts</text>
+<text class="sl" x="934.0" y="257" text-anchor="middle">Substrate boots the microVM, and the agent starts</text>
 <path class="edge" d="M1090,310 L935,310" marker-end="url(#arr)"/>
-<text class="sl" x="1018.0" y="302" text-anchor="middle">POST /v1/agent</text>
+<text class="sl" x="1018.0" y="297" text-anchor="middle">POST /v1/agent</text>
 <circle class="dot" cx="1102" cy="310" r="10"/>
 <text class="num" x="1102" y="314.5" text-anchor="middle">6</text>
 <path class="edge" d="M922,350 L599,350" marker-end="url(#arr)"/>
-<text class="sl" x="766.0" y="342" text-anchor="middle">the question, with the actor JWT: port 17790</text>
+<text class="sl" x="766.0" y="337" text-anchor="middle">the question, with the actor JWT: port 17790</text>
 <circle class="dot" cx="934" cy="350" r="10"/>
 <text class="num" x="934" y="354.5" text-anchor="middle">7</text>
 <path class="edge" d="M586,390 L263,390" marker-end="url(#arr)"/>
-<text class="sl" x="430.0" y="382" text-anchor="middle">client certificate, record, then launch</text>
+<text class="sl" x="430.0" y="377" text-anchor="middle">client certificate, record, then launch</text>
 <circle class="dot" cx="598" cy="390" r="10"/>
 <text class="num" x="598" y="394.5" text-anchor="middle">9</text>
 <path class="edge dash" d="M262,430 L95,430" marker-end="url(#arr)"/>
-<text class="sl" x="178.0" y="422" text-anchor="middle">the instance</text>
+<text class="sl" x="178.0" y="417" text-anchor="middle">the instance</text>
 <rect class="n-plain" x="463.0" y="456" width="270" height="28" rx="6"/>
 <text class="ns" x="598.0" y="475.0" text-anchor="middle">record: launched. The watcher starts</text>
 <circle class="dot" cx="463.0" cy="470" r="10"/>
 <text class="num" x="463.0" y="474.5" text-anchor="middle">10</text>
 <path class="edge" d="M610,510 L1101,510" marker-end="url(#arr)"/>
-<text class="sl" x="850.0" y="502" text-anchor="middle">the sealed manifest, through atenet-egress</text>
+<text class="sl" x="850.0" y="497" text-anchor="middle">the sealed manifest, through atenet-egress</text>
 <circle class="dot" cx="598" cy="510" r="10"/>
 <text class="num" x="598" y="514.5" text-anchor="middle">11</text>
 <rect class="n-plain" x="1012.0" y="536" width="180" height="28" rx="6"/>
@@ -100,16 +100,16 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 <circle class="dot" cx="1012.0" cy="550" r="10"/>
 <text class="num" x="1012.0" y="554.5" text-anchor="middle">12</text>
 <path class="edge" d="M754,590 L599,590" marker-end="url(#arr)"/>
-<text class="sl" x="682.0" y="582" text-anchor="middle">the probe answered 200: ResumeActor returns</text>
+<text class="sl" x="682.0" y="577" text-anchor="middle">the probe answered 200: ResumeActor returns</text>
 <circle class="dot" cx="766" cy="590" r="10"/>
 <text class="num" x="766" y="594.5" text-anchor="middle">13</text>
 <path class="edge" d="M1090,630 L95,630" marker-end="url(#arr)"/>
-<text class="sl" x="598.0" y="622" text-anchor="middle">openshell-sandbox dials its instance: the relay, atenet-egress, a front</text>
+<text class="sl" x="598.0" y="617" text-anchor="middle">openshell-sandbox dials its instance: the relay, atenet-egress, a front</text>
 <circle class="dot" cx="1102" cy="630" r="10"/>
 <text class="num" x="1102" y="634.5" text-anchor="middle">14</text>
 <path class="edge dash" d="M94,670 L429,670" marker-end="url(#arr)"/>
-<text class="sl" x="262.0" y="662" text-anchor="middle">session of the supervisor: Ready</text>
-<text class="cap" x="24" y="716">The numbers are the steps of the list. A dashed arrow is a step of OpenShell or of Substrate.</text>
+<text class="sl" x="262.0" y="657" text-anchor="middle">session of the supervisor: Ready</text>
+<text class="cap" x="24" y="716">The numbers are the steps of the list: steps 4 and 8 have no arrow. A dashed arrow is a step of OpenShell or of Substrate.</text>
 <rect class="n-stock" x="24" y="727" width="13" height="13" rx="3"/>
 <text class="cap" x="44" y="738">stock OpenShell</text>
 <rect class="n-ours" x="159.66000000000003" y="727" width="13" height="13" rx="3"/>

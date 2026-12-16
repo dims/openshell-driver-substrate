@@ -38,7 +38,8 @@ words of these docs and the open work.
 | Front | `openshell-front`, a TLS server between the actors and the members |
 | Member | Stock `openshell-supervisor --mode=shared`. It has the instance of each sandbox that it supervises. It mounts the Secret `openshell-supervisor-token`, where the gateway writes the supervisor token |
 
-Each create and each start is a boot. [Words](docs/handoff.md#words) has the
+Each create and each start is a boot. Arrow 1 of the picture is step 4 of
+this list, and arrow 2 is step 7. [Words](docs/handoff.md#words) has the
 meaning of launch, manifest, route, owner and record:
 
 1. The gateway calls the driver in process. For a create, the driver makes
@@ -47,8 +48,8 @@ meaning of launch, manifest, route, owner and record:
    microVM on a worker.
 3. The agent is the first process of the container. It drops from root to
    the uid and gid of the workload.
-4. The agent asks the driver for its manifest (`POST /v1/agent`) through
-   the egress, which adds the JWT of the actor.
+4. The agent asks the driver for its manifest (`POST /v1/agent`) through the
+   egress, which puts the JWT of the actor on the request.
 5. The driver signs a client certificate for the relay and writes the
    launch to the record. It registers the sandbox with the pool under a
    route, and answers the agent.
@@ -137,15 +138,20 @@ shellcheck -x harness/scripts/*.sh harness/conformance/*.sh examples/helpdesk/*.
 python3 -m py_compile examples/helpdesk/*.py harness/scripts/*.py
 ```
 
-`prep-host.sh` installs `rustfmt` and `clippy` with Rust, and no
-`shellcheck`. A test compares each file of `src/golden` with what the code
-makes. `UPDATE_GOLDEN=1 cargo test --workspace --lib` writes the files
-again: read their diff before a commit.
+Run these commands as a user other than root: two tests refuse root.
+`prep-host.sh` installs Rust for root only, with `rustfmt` and `clippy` and
+with no `shellcheck`. So another user needs its own Rust (`rustup`). A test
+compares each file of `src/golden` with what the code makes.
+`UPDATE_GOLDEN=1 cargo test --workspace --lib` writes the files again: read
+their diff before a commit.
 
-To move the Substrate pin, write the commit to `substrate.rev`. A move of
-the OpenShell pin changes each `rev` and three of the four lock files, and
-[`docs/handoff.md`](docs/handoff.md#open-work-in-order) has its steps.
-These places follow OpenShell's types by hand:
+To move the Substrate pin, write the commit to `substrate.rev`, to the table
+above, and to each link that names it in this file and in
+`docs/architecture.md`. A move of the OpenShell pin changes each `rev` and
+three of the four lock files: `front/Cargo.lock` has the versions of
+`gateway/Cargo.lock` for each crate that is in both.
+[`docs/handoff.md`](docs/handoff.md#open-work-in-order) has the steps. These
+places follow OpenShell's types by hand:
 
 | Place | What it follows |
 |---|---|
@@ -158,26 +164,26 @@ These places follow OpenShell's types by hand:
 
 Run each step in one root shell (`sudo -i`), from the root of this
 repository. Each clone, pull and download is public, so no step needs a
-credential. Most scripts print a line that starts with `FAILED:` when one
-of their checks fails. `prep-host.sh` and the build scripts stop at the
-first command that fails. The head of each script lists its variables. A
-run changes these most:
+credential. Most scripts print a line that starts with `FAILED:` when one of
+their checks fails. `prep-host.sh` and the build scripts stop at the first
+command that fails. The head of most scripts lists its variables. A run
+changes these most:
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `WORK` | `$HOME/openshell-substrate` | The directory of the clones, `bin/`, `logs/`, the keys and the CAs |
 | `ATESPACE` | `ate-openshell-microvm` | The atespace, which is also the namespace of the gateway pod |
 | `POOL_REPLICAS`, `WORKER_MEMORY` | 2 and `2Gi` in a new worker pool | The count of workers, and the memory of one worker in whole gibibytes |
-| `OPENSHELL_VERSION` | The pinned commit | The tag of OpenShell's images and the version of the CLI: the pinned commit or its release version |
+| `OPENSHELL_VERSION` | The pinned commit | The tag of OpenShell's images and the version of the CLI: the pinned commit, or its release version with no `v` (`0.1.12`) |
 | `WITH_MODEL` | Not set | `1` sends the chats of `gateway-test.sh` to the model of `examples/helpdesk/model-up.sh` |
 
 ### 0. A host
 
-The host is Ubuntu 24.04 on amd64 or arm64 with `/dev/kvm`
+The harness is made for Ubuntu 24.04 on amd64 or arm64. The host needs `/dev/kvm`
 ([Substrate's notes](https://github.com/agent-substrate/substrate/blob/58e8ad21e910d72ab620ece28ee9721487d00ac4/docs/dev/microvm-local.md)).
-A host that is a VM needs nested virtualization. Steps 1 to 4 need 16 GB
-of RAM and about 30 GB of free disk. Step 5 and the model of
-`WITH_MODEL=1` need 32 GB of RAM.
+A host that is a VM needs nested virtualization. Steps 1 to 4 need 16 GB of
+RAM and about 30 GB of free disk. Step 5 and the model of `WITH_MODEL=1`
+need 32 GB of RAM.
 
 ```sh
 ls -l /dev/kvm                    # must exist: each worker boots a microVM
@@ -190,12 +196,13 @@ A pass ends with `== <time> done`. The script installs the build packages,
 Docker, Go, kind, kubectl and Rust, and sets two inotify limits for kind.
 
 A host firewall can cause two faults. When it drops forwarded traffic,
-`kind-up.sh` fails with `the kind node has no egress`. Write the commands
-that let the kind bridge forward into a script, and set `POST_KIND_HOOK` to
-its path: `kind-up.sh` runs it after the cluster exists. When the `INPUT`
-chain of the firewall accepts the interfaces of the host only, kind makes
-no cluster. Then add the first two rules before step 1, and the third rule
-before step 5:
+`kind-up.sh` fails with `the kind node has no egress`. `iptables -S FORWARD`
+shows the rule that drops. Write rules that accept the traffic of the kind
+bridge in that chain into a script, and set `POST_KIND_HOOK` to its path:
+`kind-up.sh` runs it after the cluster exists. The third rule below shows
+how to name the bridge. When the `INPUT` chain of the firewall accepts the
+interfaces of the host only, kind makes no cluster. Then add the first two
+rules before step 1, and the third rule before step 5:
 
 ```sh
 # Not for a host whose `iptables -S INPUT` shows only `-P INPUT ACCEPT`.
@@ -264,10 +271,12 @@ script needs steps 1 and 2. A first run is the longest step: it builds the
 | The Deployments `openshell-supervisor` (two members) and `openshell-front` (two fronts), the Service `openshell-front` (8443), the Secret `openshell-supervisor-token` and six NetworkPolicies | The namespace `openshell-supervisor` |
 
 The script waits until each member logged `gateway accepted the supervisor
-host` and each front has an answer of the driver. Run the script again
-after a change to the driver, the agent, the front or the image of step 2.
-The gateway pod restarts then, and its database and the records of the
-driver stay on volumes. Give each run the same `OPENSHELL_VERSION`.
+host` and each front has an answer of the driver. Run the script again after
+a change to the driver, the agent, the front or the image of step 2. The
+gateway pod restarts then, and its database and the records of the driver
+stay on volumes. Give each run the same `OPENSHELL_VERSION`. The
+configuration file of the driver is `harness/gateway/driver.toml.tmpl`, and
+`src/config.rs` says what each key is.
 
 Then make a sandbox by hand, with a port-forward to the gateway:
 
@@ -275,8 +284,8 @@ Then make a sandbox by hand, with a port-forward to the gateway:
 kubectl -n ate-openshell-microvm port-forward svc/openshell-gateway 17670:17670 &
 export OPENSHELL_GATEWAY_ENDPOINT=https://127.0.0.1:17670 OPENSHELL_GATEWAY_INSECURE=true
 . out/helpdesk.env
-MODEL_HOST=ollama.ate-openshell-microvm.svc.cluster.local MODEL_PORT=11434 harness/scripts/render.sh examples/helpdesk/data.yaml.tmpl > policy.yaml
-openshell sandbox create --name alice --from "$SANDBOX_IMAGE" --policy policy.yaml --detach -- python3 /opt/helpdesk/agent.py
+MODEL_HOST=ollama.ate-openshell-microvm.svc.cluster.local MODEL_PORT=11434 harness/scripts/render.sh examples/helpdesk/data.yaml.tmpl > out/policy.yaml
+openshell sandbox create --name alice --from "$SANDBOX_IMAGE" --policy out/policy.yaml --detach -- python3 /opt/helpdesk/agent.py
 openshell sandbox get alice            # repeat until it shows Ready; gateway-test.sh waits up to 180 s
 openshell sandbox exec alice -- python3 /opt/helpdesk/agent.py chat "my database is timing out"
 openshell sandbox exec alice -- python3 /opt/helpdesk/agent.py status      # "turns": 1
@@ -287,8 +296,9 @@ openshell sandbox delete alice
 ```
 
 - Each `openshell` command warns that TLS certificate verification is
-  disabled. A tool that must verify the gateway needs the configuration
-  home of `harness/scripts/client-config.sh`: read the head of the script.
+  disabled. A tool that must verify the gateway needs the configuration home
+  of `harness/scripts/client-config.sh`, and no `OPENSHELL_*` variable: read
+  the head of the script.
 - The port-forward ends when the gateway pod restarts. Stop it before
   step 4 (`kill %1`): the test scripts open their own on the same port.
 - [`examples/helpdesk/README.md`](examples/helpdesk/README.md) has the policy, the model and the faults of the example.
@@ -309,7 +319,7 @@ harness/scripts/exit-test.sh
 | `soak.sh 10` | `gateway-test.sh` ten times. It stops at the first failure | `SOAK_PASS 10 of 10; logs in <directory>` |
 | `pool-test.sh` | Two more creates than workers: each refused create leaves no actor and no record. A start waits for a worker with room, and fails after 120 s with none. It needs an atespace with no actor | `POOL_TEST_EXIT=0` |
 | `image-test.sh` | Four images: directories of uid 1000, a `WORKDIR`, a `WORKDIR` of root (Error, `WorkspaceValidationFailed`), and a file at `/sandbox` (the create fails). It needs an atespace with no actor | `IMAGE_TEST_EXIT=0` |
-| `exit-test.sh` | The end of the main process. With `never`, exit 0 gives Completed and exit 3 gives Error. With `on-failure` and `always`, a new boot follows. It needs an atespace with no actor | `EXIT_TEST_EXIT=0` |
+| `exit-test.sh` | The end of the main process. With `never`, exit 0 gives Completed and exit 3 gives Error. With `on-failure` after exit 3, and with `always`, a new boot follows. It needs an atespace with no actor | `EXIT_TEST_EXIT=0` |
 
 | # | `gateway-test.sh` checks, in this order |
 |---|---|
@@ -375,10 +385,12 @@ kubectl-ate get actors -a "$ATESPACE"; kubectl-ate get workers
 kubectl-ate get egress-policy "$id" -a "$ATESPACE" -o json
 ```
 
-The agent writes its lines as `agent:`, and its relay as `agent: relay:`.
-A front writes one line for each event: `t=<seconds> event=<name>
-key=value`. The record has the launch of the boot and the cause. The logs
-of the scripts and of the builds are in `$WORK/logs` and `$WORK/gateway`.
+The agent writes its lines as `agent:`, and its relay as `agent: relay:`. A
+front writes one line for each event: `t=<seconds> event=<name> key=value`.
+The record has the launch of the boot and the cause. `kind-up.sh`,
+`soak.sh`, `conformance.sh` and `rerun-all.sh` write logs to `$WORK/logs`,
+and the builds of `gateway-up.sh` to `$WORK/gateway`. Each other script
+writes to the terminal only.
 
 ### A boot that does not get Ready
 
@@ -390,18 +402,21 @@ of the scripts and of the builds are in `$WORK/logs` and `$WORK/gateway`.
 | The driver | `launch`, `launch result`, `manifest of a launch handed out` | The launch of a boot, and the answer to its agent |
 | The driver | A start error: `the supervisor pool did not take the sandbox: <cause>`, or `actor <name> runs, and its agent did not take the launch of this start` | The pool refused the registration, or no agent asked for the launch |
 | The relay | `relay: c<n> upstream failed in dns`, `tcp` or `tls` | The relay did not reach a front through the egress |
-| The front | `event=refused reason=<reason>` | A connection got no member. The next table has each reason |
+| The front | `event=refused` with `reason=<reason>` | A connection got no member. The next table has the reasons |
+| The front | `event=tls_failed` with `cause=<text>` | The TLS handshake of a relay with the front failed |
 | The member | No line `gateway accepted the supervisor host` | The member has no session with the gateway. The gateway log has the error of its write to the Secret of the supervisor token |
 
 | `reason` | Meaning |
 |---|---|
 | `bad_preface` | The bytes after the handshake are not OpenShell's routing preface |
-| `limit`, `deadline` | The front has too many opens in progress, or the open did not end in the time of `--open-deadline-ms` |
+| `limit`, `deadline` | The front has too many handshakes or opens in progress (`scope=` says which limit), or the open did not end in the time of `--open-deadline-ms` (`step=` names the step) |
 | `admit_403:<reason>`, `admit_error` | The driver refused the route for this certificate and says why, or gave no answer that the front can use |
 | `dial_error` | The front did not reach the member at the address of the driver's answer |
 | `member_port` | That address has another port than `--member-port`, so the front does not dial it |
 | `member_unknown`, `member_error` | The member does not have the route, or gave no reply that the front can read |
-| `redirect_denied` | A member named another member for the route, and the driver did not name that address |
+| `redirect_denied` | A member named another member for the route, and the driver did not name that address, or the front dialed two members already |
+| `retired`, `term`, `shutdown` | The driver called the route gone, the driver named a greater epoch for the route, or the front shuts down |
+| `client_error` | The front could not write its accept to the client |
 
 ### The supervisor of a sandbox
 
@@ -412,16 +427,17 @@ time each second.
 | What the gateway shows | Why |
 |---|---|
 | Error, `WorkspaceValidationFailed` | The workload cannot use the working directory of the image |
-| Error, `SupervisorFailed`, with the text of the failure | The instance failed |
+| Error, `SupervisorFailed`, with the text `the supervisor of the sandbox failed` | The instance failed. The log of its member has the text of the failure |
 | Error, `SupervisorFailed`, with the text `the supervisor pool does not host the sandbox` | No member had the instance for 30 s |
-| Error, `NoChild` | `openshell-sandbox` ended, and the agent reported it |
+| Error, `NoChild` | `openshell-sandbox` ended or did not start, and the agent reported it |
 | Error, `NoLaunch` | The actor runs with no launch of its boot. Stop the sandbox, then start it |
 | The event `InstanceExited` | The instance exited. The driver changes no record |
 
 After a failed instance the driver withdraws the route and suspends the
-actor. Nothing starts the instance again: stop the sandbox, then start it.
-The actor of a sandbox whose main process ended runs on, and holds its
-worker until a stop or a delete ([Lifecycle 13](docs/shortcomings.md#lifecycle)).
+actor ([Lifecycle 4](docs/shortcomings.md#lifecycle) has the exception).
+Nothing starts the instance again: stop the sandbox, then start it. The
+actor of a sandbox whose main process ended runs on, and holds its worker
+until a stop or a delete ([Lifecycle 13](docs/shortcomings.md#lifecycle)).
 OpenShell refuses an `exec` in such a sandbox.
 
 ### DNS
@@ -438,7 +454,7 @@ The NetworkPolicy `supervisor-egress` lets a member ask the DNS of the cluster.
 | Message after `FAILED:` | What to do |
 |---|---|
 | `the kind node has no egress` | Open the host firewall (step 0) |
-| `this checkout is <commit>: kind delete cluster to reinstall` | Delete the cluster and the registry, as the teardown of step 4 does |
+| `this checkout is <commit>: kind delete cluster to reinstall` | Delete the cluster and the registry, as the teardown of step 4 does. Then run steps 1 to 3 again: the images of step 2 were in that registry |
 | `no image for a sandbox that names none` | Run `examples/helpdesk/build.sh` or `harness/conformance/build.sh` |
 | `OPENSHELL_VERSION=<value> is not the commit <commit> that Cargo.toml pins` | Leave `OPENSHELL_VERSION` unset |
 | `the gateway's default image is not <image>` | Run `gateway-up.sh` after `harness/conformance/build.sh` |
