@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The model endpoint for the LLM demo: Ollama in the atespace, serving
-# MODEL_NAME on MODEL_PORT, which the actors reach as
-# ollama.<atespace>.svc.cluster.local. Needs a cluster from kind-up.sh.
+# MODEL_NAME on MODEL_PORT, which a member of the supervisor pool reaches for
+# a sandbox as ollama.<atespace>.svc.cluster.local. Needs a cluster from
+# kind-up.sh.
 #
 #   examples/helpdesk/model-up.sh
 #

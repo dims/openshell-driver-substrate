@@ -1,6 +1,6 @@
 # The gateway with the driver linked in, for the kind harness: TLS with the
-# harness CA, no user authentication, session tokens that do not expire (a
-# supervisor restored from a snapshot reconnects with the one it has), the
+# harness CA, no user authentication, session tokens that do not expire
+# (ttl_secs is not set), the
 # driver's own configuration file, the Secret of the supervisor token, and the
 # credential store's key on the database volume, so a new pod can read what
 # the old one wrote.
