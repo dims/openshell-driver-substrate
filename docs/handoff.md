@@ -184,10 +184,8 @@ log. These are the faults that cost the most time:
 | Name | What it is |
 |---|---|
 | `main` | The driver with shared supervisors only. OpenShell `v0.1.12`, Substrate at the commit in `substrate.rev` |
-| `shared-supervisor` | The branch that the work was done on. `main` has all of it |
 | `sss-edge-trial` | A trial of the same driver against OpenShell `main` at `d8707611f`. Not for a merge. Its commit `15bf792` shows what a move of the pin touches |
 | Tag `dedicated-supervisor` | The last commit of the earlier mode, with a supervisor in each actor |
-| `sss-release-trial`, `openshell-v0.1.12` | Earlier states of `main`. Nothing here needs them |
 | `openshell-main`, `gvisor-lane` | Older work on the earlier mode. Nothing here needs them |
 
 To go back to the earlier mode, install the tag in a cluster of its own,
