@@ -8,7 +8,7 @@ memory, and the `turns` count in every reply is its length: each start of
 the sandbox boots a new workload, so the count is 0 after a start.
 
 `harness/scripts/gateway-test.sh` runs this workload through every lifecycle
-step; the root README has the walkthrough.
+step; [`docs/walkthrough.md`](../../docs/walkthrough.md) has the walkthrough.
 
 ## The agent
 

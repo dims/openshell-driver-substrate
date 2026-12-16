@@ -465,7 +465,7 @@ That has four costs.
    clone and builds `kubectl-ate`. It takes an existing Deployment
    `ate-api-server` as a finished install, and a worker pool that exists
    keeps its worker image. For a clean state, delete the cluster and the
-   registry, then run steps 1 to 3 of the README again.
+   registry, then run steps 1 to 3 of [the walkthrough](walkthrough.md) again.
 8. **Small fixed points.** The ports of the harness are fixed. The
    `resolv.conf` of a sandbox has one `nameserver` line and no search
    domain, so a workload needs fully qualified names. `prep-host.sh` pipes

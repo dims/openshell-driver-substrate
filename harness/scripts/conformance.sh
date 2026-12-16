@@ -178,7 +178,7 @@ probe+='; sys.exit(None if answer.status == 204 and answer.headers["X-Probe"] ==
 openshell sandbox exec "$PROBE" -- python3 -c "$probe" \
   "http://host.openshell.internal:$HOST_PROBE_PORT/" "$CONFORMANCE_RUN" >> "$OUT/host-probe.log" 2>&1 || {
   cat "$OUT/host-probe.log" >&2
-  fail "a sandbox does not reach this host as host.openshell.internal: see the host firewall notes of the README"
+  fail "a sandbox does not reach this host as host.openshell.internal: see the host firewall notes of docs/walkthrough.md"
 }
 wait "$LISTENER" || fail "listen-once.py got no request of the host probe sandbox"
 LISTENER=''

@@ -18,9 +18,12 @@ Each document has one job:
 
 | Document | Read it for |
 |---|---|
-| [README](../README.md) | The build, the walkthrough of a run, and debugging |
+| [README](../README.md) | What this is, how the parts fit together, the layout and the pins |
 | [architecture.md](architecture.md) | Each component, the record of the driver, the lifecycle, the sequences, the network policies and the credentials |
 | [shortcomings.md](shortcomings.md) | What does not work or is not tested, by number, and what needs a change in OpenShell or in Substrate |
+| [walkthrough.md](walkthrough.md) | A run on a new host, step by step |
+| [debugging.md](debugging.md) | Where the output is, and what a failure means |
+| [development.md](development.md) | The build, the tests of CI, and a move of a pin |
 | This page | The words, a first run, what is proven, and what to do next |
 
 ## Words
@@ -92,11 +95,10 @@ The numbers give the order of a boot. Each sequence is in
 
 ## A first run
 
-Use the walkthrough of the README,
-[Reproducing a working run](../README.md#reproducing-a-working-run). The
-host is Ubuntu 24.04 on amd64 or arm64 with `/dev/kvm` and about 30 GB of
-free disk. Steps 1 to 4 need 16 GB of RAM, and step 5 needs 32 GB. An
-amd64 VM with nested virtualization works.
+Use [the walkthrough](walkthrough.md). The host is Ubuntu 24.04 on amd64 or
+arm64 with `/dev/kvm` and about 30 GB of free disk. Steps 1 to 4 need 16 GB
+of RAM, and step 5 needs 32 GB. An amd64 VM with nested virtualization
+works.
 
 | Step | Command | A pass ends with | Time |
 |---|---|---|---|
@@ -104,11 +106,11 @@ amd64 VM with nested virtualization works.
 | 1 | `harness/scripts/kind-up.sh` | `workers: 2 active`, then `== <time> done` | about 9 minutes the first time |
 | 2 | `examples/helpdesk/build.sh` | a line `SANDBOX_IMAGE=…`, which is also in `out/helpdesk.env` | |
 | 3 | `harness/scripts/gateway-up.sh` | a line `gateway https://…`, then a last line that starts with `front openshell-front.` | the longest step: it builds the CLI, the gateway and the front |
-| 3 | the `openshell sandbox` commands of the README | `Ready`, a chat answer, `"turns": 1` | |
+| 3 | the `openshell sandbox` commands of the walkthrough | `Ready`, a chat answer, `"turns": 1` | |
 | 4 | `harness/scripts/gateway-test.sh` | `GATEWAY_TEST_EXIT=0` | about 5 minutes |
 | 4 | `harness/scripts/soak.sh 10` | `SOAK_PASS 10 of 10; logs in <directory>` | 10 times the lifecycle test |
 | 4 | `pool-test.sh`, `image-test.sh`, `exit-test.sh` | `POOL_TEST_EXIT=0`, `IMAGE_TEST_EXIT=0`, `EXIT_TEST_EXIT=0` | |
-| 5 | the four commands of step 5 of the README | `CONFORMANCE_EXIT=0`, 95 tests, 0 failed, 0 skipped | about 30 to 35 minutes for the suite |
+| 5 | the four commands of step 5 of the walkthrough | `CONFORMANCE_EXIT=0`, 95 tests, 0 failed, 0 skipped | about 30 to 35 minutes for the suite |
 
 The scripts build this on the host:
 
@@ -123,11 +125,12 @@ The scripts build this on the host:
 | `gateway-up.sh` | The gateway pod and its two Services, the namespace `openshell-supervisor` with the members, the Secret and the NetworkPolicies, and the images of an actor. Under `$WORK`: `bin/openshell`, and the keys, the CAs and the build logs in `gateway/` |
 | `front-up.sh`, which `gateway-up.sh` runs last | The fronts, their Service and two of the NetworkPolicies |
 
-When a step fails, read [Debugging](../README.md#debugging) of the README
-first. [Where the output is](../README.md#where-the-output-is) names each
-log. These faults cost the most time:
+When a step fails, read [debugging.md](debugging.md) first.
+[Where the output is](debugging.md#where-the-output-is) names each log.
+These faults cost the most time:
 
-- **A host firewall.** Step 0 of the README has the two cases.
+- **A host firewall.** [Step 0](walkthrough.md#0-a-host) of the walkthrough
+  has the two cases.
 - **A cluster of an earlier run or of other work.** `kind-up.sh` refuses a
   cluster that has another Substrate commit. Delete the cluster and the
   registry, as the teardown line of step 4 does. Then run steps 1 to 3
@@ -242,8 +245,8 @@ the traces are in Lifecycle 15 of [shortcomings.md](shortcomings.md).
      `gateway/Cargo.toml` says where its lock file starts.
      `front/Cargo.lock` has the versions of `gateway/Cargo.lock` for each
      crate that is in both (`front/Cargo.toml`).
-   - Read [Build and test](../README.md#build-and-test) of the README for
-     the places that follow OpenShell's types by hand.
+   - Read [A move of a pin](development.md#a-move-of-a-pin) for the places
+     that follow OpenShell's types by hand.
    - Verify: the commands of `.github/workflows/ci.yml`, then steps 1 to 5
      of the walkthrough on a new cluster, on amd64 and on arm64. The suite
      at that commit has more tests than 95. Each must pass, with none
@@ -263,7 +266,7 @@ the traces are in Lifecycle 15 of [shortcomings.md](shortcomings.md).
    `Enable KVM` of `.github/workflows/pr-workflow.yaml` in the Substrate
    clone. Try steps 1 to 4 with `gateway-test.sh` in a workflow first, then
    the conformance suite. Compare the RAM and the disk of a runner with
-   step 0 of the README before the conformance suite.
+   step 0 of the walkthrough before the conformance suite.
 4. **The checks that ran smaller than intended.** N3 with a hard cut of
    the egress and with 16 sandboxes, N6 with 16 sandboxes, and the full
    set on a host with 64 KiB pages at the head.
@@ -277,15 +280,14 @@ and resume contract in OpenShell that keeps the memory of a workload.
 ## How to work in this repository
 
 - Run the commands of `.github/workflows/ci.yml` before each push, as a user
-  other than root. The README has them under [Build and
-  test](../README.md#build-and-test).
+  other than root. [development.md](development.md#build-and-test) has them.
 - Make one change in a commit. The message says what changed and why, in
   plain words, and has a `Signed-off-by` line (`git commit -s`).
 - A new test must fail without its change. A new cluster check needs a
   control that it must fail on.
-- A change of behavior changes the README, `docs/architecture.md` and
-  `docs/shortcomings.md` in the same commit. The docs say what is true
-  now, with no history.
+- A change of behavior changes the README and each document of `docs/` that
+  states it, in the same commit. The docs say what is true now, with no
+  history.
 - The pictures are SVG files in `docs/img/`, and each is plain text. Open
   a changed picture in a browser before a commit.
 - Do not patch OpenShell or Substrate. When the driver needs a change
