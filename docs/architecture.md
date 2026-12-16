@@ -296,7 +296,7 @@ The tickets, the watchers and the turns are in memory, and a restart of the
 gateway pod ends them. The start lists the atespace before it opens the
 records, and it fails with no list ([The driver](#the-driver)). With the
 names of that list the driver does three things with the records, in this
-order (`Driver::recover`):
+order (`SubstrateComputeDriver::recover`):
 
 1. It withdraws the route of each `retired` launch from the pool again. A
    withdrawal that the process before it did not send goes now.

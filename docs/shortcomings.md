@@ -293,7 +293,7 @@ needs a change upstream and what to fix first here.
    is sent again can get `Aborted` (`another operation is in progress for
    this actor`) until that call ends. Send the delete again.
 8. **`stop` blocks on the upload.** `SuspendActor` runs with
-   synchronous durability (`src/driver.rs`, `checkpoint`), so the RPC lasts as
+   synchronous durability (`src/driver.rs`, `send`), so the RPC lasts as
    long as the snapshot takes to reach the object store, up to the 6 minutes
    of the driver's deadline for that call. The snapshot is one archive of the
    root file system changes of the container, so the time grows with what
@@ -419,7 +419,8 @@ needs a change upstream and what to fix first here.
     stop of an instance without the wait for a reconnect to a workload that
     is gone. With OpenShell at `d8707611f`, a trace of 12 cycles with two
     members had one transition of 22 that took 10 s or more, and a trace of
-    6 cycles with one member had none. A stop can fail while the same boot
+    6 cycles with one member had none. The same two traces on arm64 had
+    three of 22 and three of 10, each about 21 s. A stop can fail while the same boot
     is still running, so an earlier withdrawal could remove the supervisor
     instance that the boot still needs.
 
@@ -675,7 +676,7 @@ needs a change upstream and what to fix first here.
    no actor, and changes nothing. It can send a request of that actor again.
    A question that it sends again gets a reply that only the key of that
    question opens. During a start the driver counts the launch as taken
-   (`Start::taken`). A report that it sends again changes nothing when
+   (`Start::end`). A report that it sends again changes nothing when
    the record has the cause of that boot, and when the record has no
    `launched` launch of its generation (`src/verdict.rs`). In
    a start that is under way, the driver hands out
@@ -1049,12 +1050,14 @@ needs a change upstream and what to fix first here.
    drives two sandboxes start to finish, a Substrate-side resume behind a
    stop, a gateway pod restart, a Substrate-side suspend and a worker's death
    included, and `harness/scripts/soak.sh`
-   repeats it, but CI has no cluster, so neither runs there. Nothing
+   repeats it. `pool-test.sh`, `image-test.sh`, `exit-test.sh` and
+   `rerun-all.sh` run by hand too. CI has no cluster, so none of them runs
+   there. Nothing
    interrupts a lifecycle step, races a stop with a start, or recreates an
    actor under the same name. No cluster test ends the child of an agent
    in a sandbox that runs, ends a member or a front, or removes a record of
-   the driver. No cluster test reads the actor after a failed boot, or
-   starts the driver in an atespace with an actor of an `oshl-` template.
+   the driver. No cluster test starts the driver in an atespace with an
+   actor of an `oshl-` template.
    `gateway-test.sh` checks
    that the workload cannot read the environment of the agent and cannot
    list the directory of the bootstrap files. No script repeats the other

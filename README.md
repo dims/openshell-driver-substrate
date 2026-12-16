@@ -28,13 +28,18 @@ runs as the uid and gid of the driver's configuration, 1000 unless the
 operator names another, whatever `USER` its image names. See
 [Known gaps](#known-gaps).
 
+New here? Start with [`docs/handoff.md`](docs/handoff.md): what to read, a
+first run, what is proven on which host, and the open work in order. The
+repository is a prototype with no release.
+
 ---
 
 ## How it fits together
 
 [`docs/architecture.md`](docs/architecture.md) has the full picture: every
 component, the record of the driver, the lifecycle, the network policies,
-and sequence diagrams for a boot, a stop, and each kind of loss.
+sequence diagrams for a boot, a stop, the end of a member and the loss of a
+worker, and a table of each kind of loss.
 
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 300, "nodeSpacing": 30, "rankSpacing": 30}}}%%
@@ -128,7 +133,8 @@ One atespace has one driver mode. The driver lists the whole atespace at
 its start, before it reads a record or binds a port (`src/startup.rs`). The
 start fails when the list fails. It also fails when the atespace has an
 actor of an `oshl-` template, which is of the driver mode with a supervisor
-in each actor. The error names the atespace, the count of such actors and
+in each actor. The tag `dedicated-supervisor` of this repository has that
+mode. The error names the atespace, the count of such actors and
 three of them at most. The gateway does not start then. The driver starts
 inside the start of the gateway (`gateway/src/main.rs`), so that failure
 does not say that the gateway wrote nothing to its database before it.
@@ -269,7 +275,7 @@ gateway/              OpenShell's gateway with the driver linked in
 wire/                 the messages between the driver and the agent
 agent/                the agent: the first process of the container of an actor, with the relay
 front/                the front of the supervisor pool: the TLS server between an actor and the member that has its route
-docs/                 architecture, shortcomings
+docs/                 handoff (start here), architecture, shortcomings
 examples/helpdesk/    the example workload: a Python agent on a stock Python image, and the optional model endpoint
 harness/
   gateway/            the gateway pod, the supervisor pool and the front: Deployments, images, network policies, gateway.toml, driver.toml, access policy
@@ -289,12 +295,17 @@ harness/
   scripts/workload-look.py what a workload sees of the files of a boot; gateway-test.sh runs it in a sandbox
   scripts/conformance.sh OpenShell's conformance tests against the gateway
   scripts/render.sh     renders a .tmpl from the environment
+  scripts/rerun-all.sh  a teardown, then steps 1 to 4 in one run, without the pool test and the image test
+  scripts/pins.sh, pki-lib.sh, crane.sh  parts of the scripts above: the pinned commits, the checks of a CA, the digest of a tag
+  scripts/listen-once.py  a listener for one request: conformance.sh checks with it that a sandbox reaches this host
+  scripts/access-policy-add-editor.py  one more editor in an AccessPolicy, for gateway-up.sh
 ```
 
 ## Build and test
 
 ```sh
-export SUBSTRATE_DIR=<a clone of agent-substrate/substrate>
+git clone --filter=blob:none --no-checkout https://github.com/agent-substrate/substrate.git "$HOME/substrate"
+export SUBSTRATE_DIR=$HOME/substrate    # or the clone that kind-up.sh leaves in $WORK/substrate
 cargo build --release
 cargo test --workspace --lib    # the driver and wire; no cluster needed
 cargo fmt --all --check
@@ -337,7 +348,19 @@ cargo test --manifest-path front/Cargo.toml
 cargo test --manifest-path front/Cargo.toml --features test-control
 cargo fmt --manifest-path front/Cargo.toml --all -- --check
 cargo clippy --manifest-path front/Cargo.toml --all-targets -- -D warnings
+cargo clippy --manifest-path front/Cargo.toml --all-targets --features test-control -- -D warnings
 ```
+
+The scripts have two checks:
+
+```sh
+shellcheck -x harness/scripts/*.sh harness/conformance/*.sh examples/helpdesk/*.sh
+python3 -m py_compile examples/helpdesk/*.py harness/scripts/*.py
+```
+
+CI (`.github/workflows/ci.yml`) runs the fmt, clippy and test commands of
+this section and these two checks. `prep-host.sh` installs `rustfmt` and
+`clippy` with Rust, and it does not install `shellcheck`.
 
 Needs rustc ≥ 1.95 (OpenShell's floor). The cluster tests are
 `harness/scripts/gateway-test.sh`, `soak.sh`, `pool-test.sh`, `image-test.sh`,
@@ -358,7 +381,10 @@ Bumping the OpenShell pin in `Cargo.toml` is not a one-line change:
 `src/plan.rs` builds `BoundaryConfig` and `SandboxRuntimeDescriptor` by
 hand and reads the gateway's `SandboxLaunchAuthentication`, and those types
 move between releases. `src/golden/launch.txt` shows the manifest of the
-agent and the registration for the pool, so a bump shows there.
+agent and the registration for the pool, so a bump shows there. A test
+compares each file of `src/golden` with what the code makes.
+`UPDATE_GOLDEN=1 cargo test --workspace --lib` writes the files again: read
+their diff before a commit.
 `front/src/preface.rs` has OpenShell's routing preface byte for byte, as
 the pin has it. The harness scripts read their default
 `OPENSHELL_VERSION` from that line (`harness/scripts/pins.sh`).
@@ -370,15 +396,22 @@ the pin has it. The harness scripts read their default
 ### 0. A host
 
 A Linux host with **`/dev/kvm`** (nested virtualization if the host is itself
-a VM), Ubuntu 24.04 on amd64 or arm64. Each microVM worker takes 2 GiB; the
-pool below makes two. 16 GB of RAM is the floor, 32 GB is comfortable, and the
-clone, the builds and the images want about 30 GB of free disk. Everything
+a VM), Ubuntu 24.04 on amd64 or arm64. Substrate's
+[`docs/dev/microvm-local.md`](https://github.com/agent-substrate/substrate/blob/58e8ad21e910d72ab620ece28ee9721487d00ac4/docs/dev/microvm-local.md)
+names cloud VM types that have it. Each microVM worker takes 2 GiB; the
+pool below makes two. 16 GB of RAM is the floor for that pool, 32 GB is
+comfortable, and the
+clone, the builds and the images want about 30 GB of free disk. Step 5
+makes five workers, which ask for 10 GiB together, and the model of
+`WITH_MODEL=1` asks for 4 GiB more: use 32 GB for those. Everything
 cloned or pulled is public; no credentials are needed. Run every step as the
 same user; the walkthrough below assumes root, which is where `prep-host.sh`
-installs Rust. It links `/usr/local/bin/cargo` and `rustc` to the Rust of the
+installs Rust. Open a root shell first (`sudo -i`) and run each step in it.
+`prep-host.sh` links `/usr/local/bin/cargo` and `rustc` to the Rust of the
 `HOME` that it runs with, so a run with another `HOME` moves the links.
 
 ```sh
+ls -l /dev/kvm                    # must exist: each worker boots a microVM
 git clone https://github.com/dims/openshell-driver-substrate.git
 cd openshell-driver-substrate     # each command below runs from here
 harness/scripts/prep-host.sh      # packages, Docker, Go, kind, kubectl, Rust; idempotent
@@ -426,6 +459,9 @@ iptables -I INPUT -i "br-$(docker network inspect kind -f '{{.Id}}' | cut -c1-12
 harness/scripts/kind-up.sh        # a first run takes about nine minutes
 export PATH=${WORK:-$HOME/openshell-substrate}/bin:$PATH   # kubectl-ate, ahead of any older copy
 ```
+
+Set that `PATH` in each new shell: step 3 puts the `openshell` CLI into the
+same directory.
 
 One command: it clones Substrate at `SUBSTRATE_REF` (default the commit in
 `substrate.rev`) under `WORK` (default `$HOME/openshell-substrate`, which
@@ -486,6 +522,11 @@ tag, so the digest comes from the registry. Knob: `REGISTRY` (default
 ```sh
 harness/scripts/gateway-up.sh     # a first run builds the openshell CLI, the gateway and the front
 ```
+
+A pass ends with a line `gateway https://…`, a line `front pod …` for each
+front, and a last line that starts with `front openshell-front.`. The
+output of the two long builds goes to `$WORK/gateway/cli-build.log` and
+`$WORK/gateway/gateway-build.log`.
 
 This runs `openshell-gateway-substrate` as one pod in the atespace. It
 serves the gateway on one port, the endpoint of the agents on a second and
@@ -570,6 +611,10 @@ openshell sandbox stop alice           # the actor is checkpointed and its worke
 openshell sandbox start alice          # booted from its snapshot, new credentials, a new workload
 openshell sandbox delete alice
 ```
+
+The create returns before the sandbox is Ready: repeat `openshell sandbox
+get alice` until it shows Ready. `gateway-test.sh` waits up to 180 s for
+that.
 
 With `OPENSHELL_GATEWAY_INSECURE=true` each `openshell` command warns that
 TLS certificate verification is disabled: the harness CA is self-signed.
@@ -726,7 +771,8 @@ does the mode 666 of the host's `/dev/kvm`, until a reboot: Substrate's kind
 setup sets it through the bind mount of the node.
 
 `harness/scripts/rerun-all.sh` does that teardown and then steps 1 to 4 in
-one run. Each step must leave its evidence line in `$WORK/logs`, and the last
+one run, without `pool-test.sh` and `image-test.sh`. Each step must leave
+its evidence line in `$WORK/logs`, and the last
 line is `RERUN_PASS` or `RERUN_FAIL <step>`. `WITH_MODEL=1` adds the model
 and a lifecycle run with it.
 
@@ -950,10 +996,16 @@ member reach the DNS of the cluster for their names.
 
 The worker pod forwards actor logs, each line labelled with the actor and
 container; `kubectl-ate logs actor <name> -a <atespace>` filters them, and
-`gateway-test.sh` prints the matching lines when a step fails:
+`gateway-test.sh` prints the matching lines when a step fails. The name of
+an actor is the id of its sandbox, and not the name of the sandbox. The
+`openshell` line needs the port-forward and the two variables of step 3:
 
 ```sh
-kubectl logs -n "${ATESPACE}" <worker-pod> | grep -i openshell
+ATESPACE=ate-openshell-microvm
+id=$(openshell sandbox get alice -o json | grep -v 'TLS certificate verification' | jq -r .id)
+kubectl-ate logs actor "$id" -a "$ATESPACE"
+pod=$(kubectl-ate get actors -a "$ATESPACE" "$id" -o json | jq -r '.status.workerAssignment.workerPod // empty')
+kubectl logs -n "$ATESPACE" "$pod" | grep -i openshell          # the worker pod of a running sandbox
 kubectl logs -n "${ATESPACE}" deploy/openshell-gateway            # the gateway and the driver
 kubectl logs -n openshell-supervisor -l app=openshell-supervisor --prefix  # the members
 kubectl logs -n openshell-supervisor -l app=openshell-front --prefix       # the fronts
@@ -973,6 +1025,9 @@ in OpenShell or Substrate. The ones that matter most: nothing keeps the
 memory of a workload, each create and each start is a cold boot, a member
 of the pool is one trust domain for all the sandboxes that it supervises,
 and no test ends a member or a front.
+
+[`docs/handoff.md`](docs/handoff.md#open-work-in-order) has the open work
+in order.
 
 ## License
 
