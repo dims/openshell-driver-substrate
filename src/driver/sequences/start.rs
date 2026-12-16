@@ -190,8 +190,8 @@ async fn a_start_that_comes_again_keeps_the_boot_of_its_generation() {
 async fn a_start_that_comes_again_after_a_restart_of_the_driver_keeps_its_boot() {
     let f = fixture();
     let boot = boot_of_a_start(&f).await;
-    // The gateway restarts with the sandbox in Starting, and the driver
-    // with it. The gateway then sends the start again.
+    // The driver starts again with the sandbox in Starting. A second
+    // `openshell sandbox start` then comes.
     let again = f.again().await;
     f.fake.take_calls();
     again.start("s1", "generation-2").await.unwrap();

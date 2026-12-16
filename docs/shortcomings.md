@@ -158,21 +158,23 @@ needs a change upstream and what to fix first here.
    with the gateway's generation of the `launched` launch of a record with
    no explicit stop, for an actor that runs with the activation of that
    launch, sends no suspend and no resume (`Launches::started`). The
-   gateway sends a start with the generation that the sandbox has in three
-   cases, each for a sandbox that it shows as Starting. A second
-   `openshell sandbox start`: the boot of the first start goes on. A
-   gateway that starts again with a sandbox in Starting: the boot goes on
-   when its launch is `launched` and names its activation, and a launch
-   that the restart left `launching` is the case of State and recovery 11.
-   One of these two while the gateway waits to start the sandbox again
-   after the end of its main process (item 15): the boot goes on, and the
-   gateway's own restart then replaces it with a boot of the next
-   generation. Each other start of an actor that runs pays, for example
+   gateway sends such a start for a second `openshell sandbox start` of a
+   sandbox that it shows as Starting, after the driver answered the first
+   start: the boot of the first start goes on. The same holds while the
+   gateway waits to start the sandbox again after the end of its main
+   process (item 15), and the gateway's own restart then replaces the boot
+   with one of the next generation. A gateway that starts again with a
+   sandbox in Starting sends this driver a start with no launch
+   authentication. The driver refuses it before its first call
+   (`require_launch_authentication`), so the boot goes on. A launch that a
+   restart of the driver left `launching` is the case of State and
+   recovery 11. Each other start of an actor that runs pays, for example
    the start of a new generation that the gateway takes from Completed or
    from an Error of the main process (item 15), and a start of the same
    generation whose launch names no activation, as after a resume whose
-   answer the driver lost. The first case was seen on a cluster. Known from
-   the gateway's code only: the two other cases, that a second start that
+   answer the driver lost. The second start was seen on a cluster. Known
+   from the gateway's code only: the second start during the wait of item
+   15, the start of a gateway that starts again, that a second start that
    finds Ready does nothing, and that one that finds Provisioning is
    refused. The
    suspend frees the worker. When another actor
