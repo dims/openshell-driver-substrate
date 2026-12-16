@@ -392,9 +392,13 @@ needs a change upstream and what to fix first here.
     member began to remove a withdrawn instance. Each of the 16 other ones
     was admitted more than 20 s after the last such removal began. In a
     trace of 6 cycles with one member, each of the 10 transitions took about
-    22 s. A stop can fail while the same boot is still running, so an
-    earlier withdrawal could remove the supervisor instance that the boot
-    still needs.
+    22 s. A later OpenShell commit (`a176d8455`, after the pin) begins the
+    stop of an instance without the wait for a reconnect to a workload that
+    is gone. With OpenShell at `d8707611f`, a trace of 12 cycles with two
+    members had one transition of 22 that took 10 s or more, and a trace of
+    6 cycles with one member had none. A stop can fail while the same boot
+    is still running, so an earlier withdrawal could remove the supervisor
+    instance that the boot still needs.
 
 ## State and recovery
 
