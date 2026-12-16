@@ -27,7 +27,7 @@ step() { printf '\n== %s %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
 
 step "packages"
 apt-get update -q
-apt-get install -y -q build-essential cmake pkg-config libssl-dev git curl jq gettext-base openssl ca-certificates zstd rsync >/dev/null
+apt-get install -y -q build-essential cmake pkg-config libssl-dev git curl jq gettext-base openssl ca-certificates zstd rsync python3 openssh-client >/dev/null
 
 step "docker"
 if ! command -v docker >/dev/null; then
@@ -60,6 +60,7 @@ step "rust"
 if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
   curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null
 fi
+"$HOME/.cargo/bin/rustup" component add rustfmt clippy >/dev/null
 ln -sf "$HOME/.cargo/bin/cargo" "$HOME/.cargo/bin/rustc" /usr/local/bin/  # on PATH for every shell
 cargo --version
 
