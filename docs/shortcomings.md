@@ -369,7 +369,10 @@ needs a change upstream and what to fix first here.
     and before the first question of the new boot, it counts for that
     start, and the start fails. A start of an actor that runs stops that
     boot first (item 3), so this needs a request that was on its way then,
-    for example one that waited for a key of the IdP (Security 6).
+    for example one that waited for a key of the IdP (Security 6). When the
+    late question got the manifest, the start fails only when the wakeup
+    probe gives up, 120 s after the activation began. A late failure report
+    fails it at once.
 17. **A start right after a stop, and a create right after a delete, can
     take about 20 s more.** On a normal stop or delete of a running actor,
     the driver withdraws the route after Substrate confirms the operation
@@ -383,8 +386,13 @@ needs a change upstream and what to fix first here.
     retries with a delay that doubles from 100 ms up to 2 s. In one series
     of 50 cycles of create, stop, start and delete with one sandbox and
     two members, 33 starts and 30 creates took about 16 to 22 s, and each
-    other one took about 2 s. The series did not trace each sample to a
-    removal. A stop can fail while the same boot is still running, so an
+    other one took about 2 s. Two traces of 12 cycles each, with two
+    members, joined each sample to the log lines of its member. Each of the
+    28 transitions that took 10 s or more was admitted 20.0 s after its
+    member began to remove a withdrawn instance. Each of the 16 other ones
+    was admitted more than 20 s after the last such removal began. In a
+    trace of 6 cycles with one member, each of the 10 transitions took about
+    22 s. A stop can fail while the same boot is still running, so an
     earlier withdrawal could remove the supervisor instance that the boot
     still needs.
 
@@ -506,8 +514,14 @@ needs a change upstream and what to fix first here.
    places: in the pass of the start for actors that are gone, in a delete,
    and at a later boot. The launch of a later boot takes the place of the
    one before it in the record, and the driver withdraws the old route
-   after that write (`launch` in `src/launches.rs`). The instance of the
-   old boot then stays in its member until the pool ends it.
+   after that write (`launch` in `src/launches.rs`). The instance of the old
+   boot then stays in its member until the pool ends it. When the write that
+   ends a launch fails, the driver still withdraws the route in that process
+   (`retire_route` in `src/launches.rs`), and the record keeps its state. A
+   later process does not send that withdrawal again at its start. It
+   withdraws the route when the actor is gone (`reap_orphans`), at a later
+   boot (`launch`), or when a list of the actors shows that the boot is over
+   and the write of that end works (`reconcile`).
 9. **An actor that no sandbox names can stay, and the driver
    assumes that it is the only writer of its names.**
    The record names the uid of the actor that a `CreateActor` of the
