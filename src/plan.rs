@@ -61,6 +61,11 @@ pub struct Launch {
     registration: SandboxInstanceRegistration,
 }
 
+/// The gateway's generation in `generation`, the generation of a launch.
+pub(crate) fn gateway_generation(generation: &str) -> Option<&str> {
+    generation.rsplit_once('-').map(|(gateway, _)| gateway)
+}
+
 /// The manifest of the sandbox container but for its relay. The driver
 /// signs the certificate of the relay for the key that the question of the
 /// agent names.
