@@ -195,6 +195,11 @@ has a row for each.
 
 ### The supervisor pool
 
+The driver has one mode: the supervisor of each sandbox is in the pool. No
+setting selects another mode: `uses_shared_supervision` in
+`gateway/src/main.rs` answers true each time, and the configuration of the
+driver has no key for a mode.
+
 The pool is OpenShell's. The gateway hosts it, and each member is stock
 `openshell-supervisor` in shared mode. The driver gets the pool from the
 gateway as a `SharedSupervision`, and uses these calls of it

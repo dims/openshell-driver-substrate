@@ -86,7 +86,8 @@ Each document has one job:
 6. The driver keeps a record of each sandbox with the launch of its current
    boot, and at its start it ends each launch that did not finish.
 
-Nothing in OpenShell or in Substrate is patched.
+Nothing in OpenShell or in Substrate is patched. The driver has this one
+mode, and no setting selects another one.
 
 ![The parts: one actor with openshell-sandbox and the agent, Substrate's egress, the gateway pod with the driver, the fronts, the members with the Secret of the supervisor token, and the hosts that a policy allows. The numbers give the order of a boot: 1 the launch, 2 the tunnel.](img/overview.svg)
 

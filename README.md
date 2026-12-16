@@ -13,8 +13,9 @@ from `openshell-sandbox` to that instance goes through the relay of the
 agent, Substrate's egress and a front (`front/`). Nothing in OpenShell or
 in Substrate is patched.
 
-The earlier mode of the driver, with a supervisor in each actor, is the git
-tag `dedicated-supervisor`.
+The driver has one mode: shared supervisors. No setting selects another
+mode. OpenShell documents the supervisor pool as
+[(Experimental) Multi-tenant supervisor](https://github.com/ai-openshell/openshell/blob/2b9b535669d7348d109ca3193a8114eb30d53435/docs/kubernetes/high-availability.mdx).
 
 Start here: [`docs/handoff.md`](docs/handoff.md) has the reading order, the
 words of these docs and the open work.
