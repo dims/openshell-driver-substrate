@@ -217,9 +217,11 @@ push to `main` and on each pull request. It runs no cluster.
 Sixteen checks ran on clusters beside the tests of the harness. Most have
 a control: a changed setup that the check must fail on. The scripts of
 these checks are not in this repository yet (item 2 of the open work), so
-this table says what each one did. Each check ran before `98615d9`. Where
-the result names no host, the check ran on amd64 and on arm64 with 4 KiB
-pages.
+this table says what each one did. Where the result names no host, the
+check ran on amd64 and on arm64 with 4 KiB pages. On amd64, N3 to N13 and
+N15 ran one more time at `98615d9`, with the same results and without the
+member memory kill of N8. N1, N2, N14, N16 and each arm64 run are from
+before that commit.
 
 | # | Check | What it showed | Result |
 |---|---|---|---|
@@ -245,7 +247,8 @@ pages.
 - No run used OpenShell `v0.1.13`.
 - The 64 KiB host did not run the head of `main`.
 - No check cut the egress hard, and none ran 16 sandboxes at one time.
-- No fault check ran at the last commit of driver code (`98615d9`).
+- N1, N2, N14, N16, the member memory kill of N8 and each arm64 run of a
+  fault check are from before `98615d9`, the last commit of driver code.
 - No test showed how a sandbox comes back after the control of N2.
 - A cluster with more than one node, a second gateway replica, and a run
   of many hours were not tried.
